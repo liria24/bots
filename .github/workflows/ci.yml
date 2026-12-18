@@ -25,15 +25,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build CGO builder target and run CGO tests
         run: |
-          docker build --target builder -t liria-bots:builder .
-          docker run --rm -e CGO_ENABLED=1 liria-bots:builder go vet ./...
-          docker run --rm -e CGO_ENABLED=1 liria-bots:builder go test -count=1 ./...
+          docker build --target builder -t bots:builder .
+          docker run --rm -e CGO_ENABLED=1 bots:builder go vet ./...
+          docker run --rm -e CGO_ENABLED=1 bots:builder go test -count=1 ./...
       - name: Build slim runtime image and verify linkage
         run: |
-          docker build -t liria-bots:ci .
-          docker run --rm --entrypoint sh liria-bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
-          docker run --rm --entrypoint sh liria-bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
-          docker run --rm liria-bots:ci import-booth-kv --help || true
+          docker build -t bots:ci .
+          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
+          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
+          docker run --rm bots:ci import-booth-kv --help || true
 
   railway-iac:
     runs-on: ubuntu-latest

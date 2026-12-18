@@ -8,7 +8,7 @@ export default defineRailway(() => {
     });
 
     const bots = service("bots", {
-        source: github("liria24/liria-bots", {
+        source: github("liria24/bots", {
             branch: "main",
         }),
         build: {
