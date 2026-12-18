@@ -26,6 +26,8 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 
 	minSpeed := 0.5
 	maxSpeed := 2.0
+	minVolume := speech.MinVolumePercent
+	maxVolume := speech.MaxVolumePercent
 
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
@@ -74,6 +76,19 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 			},
 		},
 		discord.SlashCommandCreate{
+			Name:        "volume",
+			Description: "読み上げ音量を変更します (10%〜200%、標準100%)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{
+					Name:        "percent",
+					Description: "音量パーセント (10〜200、標準: 100)",
+					Required:    true,
+					MinValue:    &minVolume,
+					MaxValue:    &maxVolume,
+				},
+			},
+		},
+		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "TTS Bot のコマンド一覧を表示します",
 		},
@@ -92,7 +107,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 
 	switch data.CommandName() {
-	case "join", "leave", "skip", "voice", "speed":
+	case "join", "leave", "skip", "voice", "speed", "volume":
 		b.handleTTSCommand(e, data, data.CommandName())
 	case "help":
 		embed := discord.NewEmbed().
@@ -101,7 +116,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 			WithColor(0x22C55E).
 			AddField("`/join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
 			AddField("`/leave` / `/skip`", "切断または読み上げスキップを行います。", false).
-			AddField("`/voice` / `/speed`", "話者スタイル（3/1/7/5）と速度（0.5〜2.0）を設定します。", false)
+			AddField("`/voice` / `/speed` / `/volume`", "話者スタイル（3/1/7/5）、速度（0.5〜2.0）、音量（10〜200%、標準100%）を設定します。", false)
 		_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 	}
 }
@@ -209,6 +224,24 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("✅ 読み上げ速度を `%.2fx` に設定しました。", rate))
+
+	case "volume":
+		percent := data.Int("percent")
+		if percent < speech.MinVolumePercent || percent > speech.MaxVolumePercent {
+			b.editDeferred(e, fmt.Sprintf("⚠️ 音量は `%d` 〜 `%d` (%%) の範囲で指定してください。", speech.MinVolumePercent, speech.MaxVolumePercent))
+			return
+		}
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			return
+		}
+		cfg.VolumePercent = percent
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の保存に失敗しました: %v", err))
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("🔊 このサーバーの読み上げ音量を `%d%%` に設定しました（標準: 100%%）。", percent))
 	}
 }
 

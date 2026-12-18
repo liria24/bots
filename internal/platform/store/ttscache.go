@@ -26,6 +26,7 @@ type TTSGuildSettings struct {
 	GuildID             string
 	StyleID             int
 	SpeedScale          float64
+	VolumePercent       int
 	MaxChars            int
 	AutoReadTextInVoice bool
 	UpdatedAt           time.Time
@@ -152,6 +153,7 @@ func (s *Store) GetTTSGuildSettings(ctx context.Context, guildID string) (TTSGui
 		GuildID:             guildID,
 		StyleID:             3, // ずんだもん（ノーマル）
 		SpeedScale:          1.0,
+		VolumePercent:       100,
 		MaxChars:            90,
 		AutoReadTextInVoice: true,
 	}
@@ -159,16 +161,19 @@ func (s *Store) GetTTSGuildSettings(ctx context.Context, guildID string) (TTSGui
 	var autoRead int
 	var updatedAt int64
 	err := s.bots.reader.QueryRowContext(ctx,
-		`SELECT guild_id, style_id, speed_scale, max_chars, auto_read_text_in_voice, updated_at
+		`SELECT guild_id, style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice, updated_at
 		 FROM tts_guild_settings
 		 WHERE guild_id = ?;`,
 		guildID,
-	).Scan(&st.GuildID, &st.StyleID, &st.SpeedScale, &st.MaxChars, &autoRead, &updatedAt)
+	).Scan(&st.GuildID, &st.StyleID, &st.SpeedScale, &st.VolumePercent, &st.MaxChars, &autoRead, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return def, nil
 	}
 	if err != nil {
 		return TTSGuildSettings{}, fmt.Errorf("get tts guild settings: %w", err)
+	}
+	if st.VolumePercent <= 0 {
+		st.VolumePercent = 100
 	}
 	st.AutoReadTextInVoice = autoRead != 0
 	st.UpdatedAt = time.Unix(updatedAt, 0).UTC()
@@ -181,21 +186,25 @@ func (s *Store) UpsertTTSGuildSettings(ctx context.Context, st TTSGuildSettings)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if st.VolumePercent <= 0 {
+		st.VolumePercent = 100
+	}
 	autoRead := 0
 	if st.AutoReadTextInVoice {
 		autoRead = 1
 	}
 	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO tts_guild_settings (guild_id, style_id, speed_scale, max_chars, auto_read_text_in_voice, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
+			`INSERT INTO tts_guild_settings (guild_id, style_id, speed_scale, volume_percent, max_chars, auto_read_text_in_voice, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(guild_id) DO UPDATE SET
 			   style_id = excluded.style_id,
 			   speed_scale = excluded.speed_scale,
+			   volume_percent = excluded.volume_percent,
 			   max_chars = excluded.max_chars,
 			   auto_read_text_in_voice = excluded.auto_read_text_in_voice,
 			   updated_at = excluded.updated_at;`,
-			st.GuildID, st.StyleID, st.SpeedScale, st.MaxChars, autoRead, now.Unix(),
+			st.GuildID, st.StyleID, st.SpeedScale, st.VolumePercent, st.MaxChars, autoRead, now.Unix(),
 		)
 		return err
 	})

@@ -7,20 +7,26 @@ import (
 )
 
 func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
+	if defaultStatusMessage != "Let me in with /join" {
+		t.Fatalf("unexpected default status message: %q", defaultStatusMessage)
+	}
+
 	cmds := buildSlashCommands()
-	if len(cmds) != 6 {
-		t.Fatalf("expected 6 commands (/join, /leave, /skip, /voice, /speed, /help), got %d", len(cmds))
+	if len(cmds) != 7 {
+		t.Fatalf("expected 7 commands (/join, /leave, /skip, /voice, /speed, /volume, /help), got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
-		"join":  false,
-		"leave": false,
-		"skip":  false,
-		"voice": false,
-		"speed": false,
-		"help":  false,
+		"join":   false,
+		"leave":  false,
+		"skip":   false,
+		"voice":  false,
+		"speed":  false,
+		"volume": false,
+		"help":   false,
 	}
 	var voiceCmd *discord.SlashCommandCreate
+	var volumeCmd *discord.SlashCommandCreate
 
 	for _, cmd := range cmds {
 		sc, ok := cmd.(discord.SlashCommandCreate)
@@ -40,6 +46,10 @@ func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
 		if sc.Name == "voice" {
 			copied := sc
 			voiceCmd = &copied
+		}
+		if sc.Name == "volume" {
+			copied := sc
+			volumeCmd = &copied
 		}
 	}
 
@@ -65,5 +75,16 @@ func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
 	}
 	if len(expected) != 0 {
 		t.Fatalf("missing expected voice choices: %+v", expected)
+	}
+
+	if volumeCmd == nil || len(volumeCmd.Options) != 1 {
+		t.Fatalf("volume command missing option: %+v", volumeCmd)
+	}
+	volOpt, ok := volumeCmd.Options[0].(discord.ApplicationCommandOptionInt)
+	if !ok || volOpt.Name != "percent" || !volOpt.Required {
+		t.Fatalf("unexpected volume percent option: %+v", volumeCmd.Options[0])
+	}
+	if volOpt.MinValue == nil || *volOpt.MinValue != 10 || volOpt.MaxValue == nil || *volOpt.MaxValue != 200 {
+		t.Fatalf("unexpected volume bounds: min=%v max=%v", volOpt.MinValue, volOpt.MaxValue)
 	}
 }

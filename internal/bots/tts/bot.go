@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo"
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/rest"
@@ -20,6 +21,8 @@ import (
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
+
+const defaultStatusMessage = "Let me in with /join"
 
 // Bot implements the private owner VC reader module (`tts`).
 type Bot struct {
@@ -83,6 +86,10 @@ func (b *Bot) Start(ctx context.Context) error {
 				gateway.IntentGuildVoiceStates,
 				gateway.IntentGuildMessages,
 				gateway.IntentMessageContent,
+			),
+			gateway.WithPresenceOpts(
+				gateway.WithCustomActivity(defaultStatusMessage),
+				gateway.WithOnlineStatus(discord.OnlineStatusOnline),
 			),
 		),
 		bot.WithCacheConfigOpts(
@@ -196,10 +203,11 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 	if err != nil {
 		cfg.StyleID = speech.DefaultStyleID
 		cfg.SpeedScale = 1.0
+		cfg.VolumePercent = speech.DefaultVolumePercent
 		cfg.MaxChars = speech.DefaultMaxChunkRunes
 	}
 
-	if _, err := b.pipeline.EnqueueText(e.GuildID, e.ChannelID, content, cfg.StyleID, cfg.SpeedScale, cfg.MaxChars); err != nil {
+	if _, err := b.pipeline.EnqueueText(e.GuildID, e.ChannelID, content, cfg.StyleID, cfg.SpeedScale, cfg.VolumePercent, cfg.MaxChars); err != nil {
 		b.logger.Warn("failed to enqueue tts text",
 			slog.String("guild_id", e.GuildID.String()),
 			slog.Any("err", err),

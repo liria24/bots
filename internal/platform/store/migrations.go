@@ -102,6 +102,12 @@ var botsMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 2,
+		stmts: []string{
+			`ALTER TABLE tts_guild_settings ADD COLUMN volume_percent INTEGER NOT NULL DEFAULT 100;`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{
