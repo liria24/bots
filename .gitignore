@@ -8,3 +8,11 @@ dist
 .env.*
 .vscode
 data
+bin/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+railway-plan.json
+.railway/.cac-migration.json
+coverage.out

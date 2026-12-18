@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 -v ./...
+
+  docker-cgo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build CGO builder target and run CGO tests
+        run: |
+          docker build --target builder -t liria-bots:builder .
+          docker run --rm -e CGO_ENABLED=1 liria-bots:builder go vet ./...
+          docker run --rm -e CGO_ENABLED=1 liria-bots:builder go test -count=1 ./...
+      - name: Build slim runtime image and verify linkage
+        run: |
+          docker build -t liria-bots:ci .
+          docker run --rm --entrypoint sh liria-bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
+          docker run --rm --entrypoint sh liria-bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
+          docker run --rm liria-bots:ci import-booth-kv --help || true
+
+  railway-iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Evaluate .railway/railway.ts
+        run: |
+          node --experimental-strip-types --input-type=module -e '
+            import mod from "./.railway/railway.ts";
+            const g = await mod({});
+            if (!g || !Array.isArray(g.resources)) throw new Error("invalid graph");
+            const names = g.resources.map((r) => `${r.type}:${r.name}`);
+            console.log("Evaluated resources:", names.join(", "));
+          '

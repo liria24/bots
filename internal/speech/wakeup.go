@@ -1,0 +1,265 @@
+package speech
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	// MaxGuildQueueSize bounds per-guild pending utterances during Serverless cold start.
+	MaxGuildQueueSize = 32
+
+	defaultWakeupInitialDelay = 250 * time.Millisecond
+	defaultWakeupMaxDelay     = 2 * time.Second
+	defaultWakeupTimeout      = 20 * time.Second
+	defaultIdleConnTimeout    = 15 * time.Second
+)
+
+var (
+	ErrGuildQueueFull = errors.New("speech: guild utterance queue full (32)")
+)
+
+// NewVoicevoxHTTPClient builds an HTTP client configured specifically for Railway Serverless
+// sleep protection: IdleConnTimeout=15s closes sockets promptly when idle, and DialContext
+// fails fast (2s) so WireGuard cold-start `connection refused` errors retry cleanly.
+func NewVoicevoxHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		KeepAlive: 15 * time.Second,
+	}
+	tr := &http.Transport{
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     defaultIdleConnTimeout,
+	}
+	return &http.Client{
+		Timeout:   25 * time.Second,
+		Transport: tr,
+	}
+}
+
+// WakeupGate handles Railway Serverless VOICEVOX cold-start waking via GET /version
+// with exponential backoff absorbing initial WireGuard TCP `connection refused` responses.
+// Periodic background health checks are deliberately NEVER executed so VOICEVOX can sleep.
+type WakeupGate struct {
+	baseURL      string
+	httpClient   *http.Client
+	initialDelay time.Duration
+	maxDelay     time.Duration
+	maxWait      time.Duration
+	logger       *slog.Logger
+	sf           singleflight.Group
+}
+
+// WakeupOption configures WakeupGate.
+type WakeupOption func(*WakeupGate)
+
+// WithWakeupBackoff overrides cold-start backoff timings (primarily for tests).
+func WithWakeupBackoff(initial, maxDelay, maxWait time.Duration) WakeupOption {
+	return func(w *WakeupGate) {
+		if initial > 0 {
+			w.initialDelay = initial
+		}
+		if maxDelay > 0 {
+			w.maxDelay = maxDelay
+		}
+		if maxWait > 0 {
+			w.maxWait = maxWait
+		}
+	}
+}
+
+// WithWakeupHTTPClient overrides the HTTP client used by WakeupGate.
+func WithWakeupHTTPClient(client *http.Client) WakeupOption {
+	return func(w *WakeupGate) {
+		if client != nil {
+			w.httpClient = client
+		}
+	}
+}
+
+// NewWakeupGate creates a cold-start WakeupGate for VOICEVOX.
+func NewWakeupGate(baseURL string, logger *slog.Logger, opts ...WakeupOption) *WakeupGate {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	w := &WakeupGate{
+		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		httpClient:   NewVoicevoxHTTPClient(),
+		initialDelay: defaultWakeupInitialDelay,
+		maxDelay:     defaultWakeupMaxDelay,
+		maxWait:      defaultWakeupTimeout,
+		logger:       logger.With(slog.String("component", "speech-wakeup")),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
+	}
+	return w
+}
+
+// EnsureAwake probes GET /version with exponential backoff until VOICEVOX responds HTTP 200
+// or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe.
+func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
+	if w.baseURL == "" {
+		return errors.New("speech: VOICEVOX_URL is not configured")
+	}
+
+	_, err, _ := w.sf.Do("wakeup", func() (any, error) {
+		probeCtx, cancel := context.WithTimeout(ctx, w.maxWait)
+		defer cancel()
+
+		delay := w.initialDelay
+		attempts := 0
+		var lastErr error
+
+		for {
+			attempts++
+			if err := w.probeVersion(probeCtx); err == nil {
+				if attempts > 1 {
+					w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
+				}
+				return nil, nil
+			} else {
+				lastErr = err
+			}
+
+			if probeCtx.Err() != nil {
+				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+			}
+
+			timer := time.NewTimer(delay)
+			select {
+			case <-probeCtx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+			case <-timer.C:
+			}
+
+			delay *= 2
+			if delay > w.maxDelay {
+				delay = w.maxDelay
+			}
+		}
+	})
+	return err
+}
+
+func (w *WakeupGate) probeVersion(ctx context.Context) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, w.baseURL+"/version", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// UtteranceTask represents a queued TTS synthesis/playback item.
+type UtteranceTask struct {
+	Text       string
+	StyleID    int
+	SpeedScale float64
+}
+
+// GuildQueue is a per-guild bounded FIFO queue (capacity 32) that buffers incoming chat utterances
+// while Serverless VOICEVOX is waking up or prior audio is playing.
+type GuildQueue struct {
+	mu       sync.Mutex
+	capacity int
+	items    []UtteranceTask
+	signalCh chan struct{}
+}
+
+// NewGuildQueue initializes a GuildQueue with capacity (default 32).
+func NewGuildQueue(capacity int) *GuildQueue {
+	if capacity <= 0 {
+		capacity = MaxGuildQueueSize
+	}
+	return &GuildQueue{
+		capacity: capacity,
+		items:    make([]UtteranceTask, 0, capacity),
+		signalCh: make(chan struct{}, 1),
+	}
+}
+
+// Push appends task if below capacity; returns ErrGuildQueueFull when full.
+func (q *GuildQueue) Push(task UtteranceTask) error {
+	q.mu.Lock()
+	if len(q.items) >= q.capacity {
+		q.mu.Unlock()
+		return ErrGuildQueueFull
+	}
+	q.items = append(q.items, task)
+	q.mu.Unlock()
+
+	select {
+	case q.signalCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Pop removes and returns the oldest queued item, or (UtteranceTask{}, false) if empty.
+func (q *GuildQueue) Pop() (UtteranceTask, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return UtteranceTask{}, false
+	}
+	item := q.items[0]
+	// Shift and clear trailing slot to allow GC.
+	copy(q.items, q.items[1:])
+	q.items[len(q.items)-1] = UtteranceTask{}
+	q.items = q.items[:len(q.items)-1]
+	return item, true
+}
+
+// Clear drops all queued items (used on /tts skip or VC disconnect).
+func (q *GuildQueue) Clear() {
+	q.mu.Lock()
+	clear(q.items)
+	q.items = q.items[:0]
+	q.mu.Unlock()
+}
+
+// Len returns the number of currently buffered items.
+func (q *GuildQueue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
+}
+
+// Wait blocks until an item is available or ctx is cancelled.
+func (q *GuildQueue) Wait(ctx context.Context) (UtteranceTask, bool) {
+	for {
+		if item, ok := q.Pop(); ok {
+			return item, true
+		}
+		select {
+		case <-ctx.Done():
+			return UtteranceTask{}, false
+		case <-q.signalCh:
+		}
+	}
+}

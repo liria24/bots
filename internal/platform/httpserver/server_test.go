@@ -1,0 +1,239 @@
+package httpserver
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/liria24/bots/internal/bots/liria"
+	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/oidc"
+	"github.com/liria24/bots/internal/platform/services"
+	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/vrcitems"
+)
+
+type fakeOnboardingRest struct {
+	mu              sync.Mutex
+	deletedWebhooks []string
+	sent            map[snowflake.ID]int
+	tokenResp       *discord.AccessTokenResponse
+	channelType     discord.ChannelType
+}
+
+func (f *fakeOnboardingRest) GetAccessToken(_ snowflake.ID, _ string, _ string, _ string, _ ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+	return f.tokenResp, nil
+}
+func (f *fakeOnboardingRest) DeleteWebhookWithToken(id snowflake.ID, tok string, _ ...rest.RequestOpt) error {
+	f.mu.Lock()
+	f.deletedWebhooks = append(f.deletedWebhooks, id.String()+":"+tok)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeOnboardingRest) GetChannel(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	var ch discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"777","type":%d,"name":"items"}`, id, f.channelType)), &ch)
+	return ch, nil
+}
+func (f *fakeOnboardingRest) GetGuildChannels(_ snowflake.ID, _ ...rest.RequestOpt) ([]discord.GuildChannel, error) {
+	return nil, nil
+}
+func (f *fakeOnboardingRest) CreateMessage(channelID snowflake.ID, _ discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+	f.mu.Lock()
+	if f.sent == nil {
+		f.sent = make(map[snowflake.ID]int)
+	}
+	f.sent[channelID]++
+	f.mu.Unlock()
+	return &discord.Message{}, nil
+}
+
+func newTestOIDCServer(t *testing.T) (*httptest.Server, *ecdsa.PrivateKey) {
+	t.Helper()
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen ec key: %v", err)
+	}
+	byteLen := (ecKey.Curve.Params().BitSize + 7) / 8
+	xPad := make([]byte, byteLen)
+	yPad := make([]byte, byteLen)
+	copy(xPad[byteLen-len(ecKey.X.Bytes()):], ecKey.X.Bytes())
+	copy(yPad[byteLen-len(ecKey.Y.Bytes()):], ecKey.Y.Bytes())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{
+				map[string]any{
+					"kty": "EC",
+					"kid": "k1",
+					"use": "sig",
+					"alg": "ES256",
+					"crv": "P-256",
+					"x":   base64.RawURLEncoding.EncodeToString(xPad),
+					"y":   base64.RawURLEncoding.EncodeToString(yPad),
+				},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, ecKey
+}
+
+func signBearer(t *testing.T, key *ecdsa.PrivateKey, iss, jti string) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+		"iss":       iss,
+		"aud":       oidc.DefaultAudience,
+		"sub":       "worker:avatio-1",
+		"execution": "deployed",
+		"jti":       jti,
+		"exp":       time.Now().Add(time.Minute).Unix(),
+	})
+	tok.Header["kid"] = "k1"
+	s, err := tok.SignedString(key)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	return "Bearer " + s
+}
+
+func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	jwksSrv, key := newTestOIDCServer(t)
+	reg, err := services.NewRegistry([]services.ServiceProfile{
+		{
+			ServiceID:   "avatio",
+			DisplayName: "Avatio",
+			Issuer:      jwksSrv.URL,
+			Subject:     "worker:avatio-1",
+		},
+	}, services.WithAllowLocalhostHTTP(true))
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	verifier := oidc.NewVerifier(reg, oidc.DefaultAudience)
+	az := authz.NewAuthorizer(st, []snowflake.ID{1}, nil)
+	disp := liria.NewDispatcher(st, az, nil, 16)
+
+	onboard := vrcitems.NewOnboardingManager(st, 999, "sec", "https://bot.example/oauth/vrc-items/callback", "state-sec", nil)
+	defer onboard.Shutdown()
+	fakeRest := &fakeOnboardingRest{channelType: discord.ChannelTypeGuildText}
+	var tok discord.AccessTokenResponse
+	_ = json.Unmarshal([]byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600,"refresh_token":"rt","scope":"bot applications.commands webhook.incoming","webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}}`), &tok)
+	fakeRest.tokenResp = &tok
+	onboard.SetRestClient(fakeRest)
+
+	srv := NewServer(
+		Config{PublicBaseURL: "https://bot.example"},
+		verifier,
+		az,
+		disp,
+		onboard,
+		func() map[string]bool { return map[string]bool{"liria": true, "vrc-items": true, "tts": true} },
+		nil,
+	)
+	handler := srv.Handler()
+
+	// 1. /health returns 200 OK.
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /health 200, got %d", rec.Code)
+	}
+
+	// 2. Private bots MUST NOT have /install routes.
+	for _, p := range []string{"/install/liria", "/install/tts"} {
+		r := httptest.NewRequest(http.MethodGet, p, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("expected %s to return 404, got %d", p, w.Code)
+		}
+	}
+
+	// 3. POST /v1/notify rejects >64 KiB payload with 413.
+	bigBody := bytes.Repeat([]byte("a"), int(oidc.MaxPayloadBytes)+128)
+	reqBig := httptest.NewRequest(http.MethodPost, "/v1/notify", bytes.NewReader(bigBody))
+	reqBig.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-big"))
+	recBig := httptest.NewRecorder()
+	handler.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >64KiB body, got %d", recBig.Code)
+	}
+
+	// 4. POST /v1/notify returns 202 Accepted immediately.
+	reqNotify := httptest.NewRequest(http.MethodPost, "/v1/notify", strings.NewReader(`{"topic":"feedback","title":"Hi","body":"msg"}`))
+	reqNotify.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-notify-1"))
+	recNotify := httptest.NewRecorder()
+	handler.ServeHTTP(recNotify, reqNotify)
+	if recNotify.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d (%s)", recNotify.Code, recNotify.Body.String())
+	}
+
+	// 5. PUT /v1/service/admins applies rev 5, ignores stale rev 4.
+	reqAdm5 := httptest.NewRequest(http.MethodPut, "/v1/service/admins", strings.NewReader(`{"revision":5,"admins":[{"discord_user_id":"123456","display_name":"admin"}]}`))
+	reqAdm5.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-adm-5"))
+	recAdm5 := httptest.NewRecorder()
+	handler.ServeHTTP(recAdm5, reqAdm5)
+	if recAdm5.Code != http.StatusOK || !strings.Contains(recAdm5.Body.String(), `"applied":true`) {
+		t.Fatalf("expected rev 5 applied, got %d %s", recAdm5.Code, recAdm5.Body.String())
+	}
+
+	reqAdm4 := httptest.NewRequest(http.MethodPut, "/v1/service/admins", strings.NewReader(`{"revision":4,"admins":[]}`))
+	reqAdm4.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-adm-4"))
+	recAdm4 := httptest.NewRecorder()
+	handler.ServeHTTP(recAdm4, reqAdm4)
+	if recAdm4.Code != http.StatusOK || !strings.Contains(recAdm4.Body.String(), `"status":"ignored_stale"`) {
+		t.Fatalf("expected rev 4 ignored_stale, got %d %s", recAdm4.Code, recAdm4.Body.String())
+	}
+
+	// 6. GET /install/vrc-items sets state cookie + redirects, callback verifies CSRF & cleans webhook.
+	reqInst := httptest.NewRequest(http.MethodGet, "/install/vrc-items", nil)
+	recInst := httptest.NewRecorder()
+	handler.ServeHTTP(recInst, reqInst)
+	if recInst.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect from /install/vrc-items, got %d", recInst.Code)
+	}
+	loc := recInst.Header().Get("Location")
+	if !strings.Contains(loc, "webhook.incoming") {
+		t.Fatalf("expected webhook.incoming scope in redirect URL, got %s", loc)
+	}
+	cookies := recInst.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected CSRF state cookie")
+	}
+
+	reqCB := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB.AddCookie(cookies[0])
+	recCB := httptest.NewRecorder()
+	handler.ServeHTTP(recCB, reqCB)
+	if recCB.Code != http.StatusOK {
+		t.Fatalf("expected 200 callback, got %d: %s", recCB.Code, recCB.Body.String())
+	}
+	if len(fakeRest.deletedWebhooks) != 1 || fakeRest.deletedWebhooks[0] != "888:wh-tok" {
+		t.Fatalf("expected incoming webhook deleted on callback, got %+v", fakeRest.deletedWebhooks)
+	}
+}

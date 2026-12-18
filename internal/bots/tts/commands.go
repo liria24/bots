@@ -1,0 +1,236 @@
+package tts
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/speech"
+)
+
+func buildSlashCommands() []discord.ApplicationCommandCreate {
+	styleChoices := make([]discord.ApplicationCommandOptionChoiceInt, 0, 4)
+	for _, st := range speech.AllowedStyles() {
+		styleChoices = append(styleChoices, discord.ApplicationCommandOptionChoiceInt{
+			Name:  st.Name,
+			Value: st.ID,
+		})
+	}
+
+	minSpeed := 0.5
+	maxSpeed := 2.0
+
+	cmds := []discord.ApplicationCommandCreate{
+		discord.SlashCommandCreate{
+			Name:        "tts",
+			Description: "VC 読み上げ操作（オーナー専用）",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "join",
+					Description: "現在参加中のボイスチャンネルへ接続し、テキストチャットを読み上げます",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionChannel{
+							Name:         "text_channel",
+							Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
+							Required:     false,
+							ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "leave",
+					Description: "ボイスチャンネルから切断します",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "skip",
+					Description: "現在再生中・待機中の読み上げをスキップします",
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "voice",
+					Description: "話者スタイルを変更します（0.vvm ずんだもん基本4種）",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionInt{
+							Name:        "style",
+							Description: "話者スタイル",
+							Required:    true,
+							Choices:     styleChoices,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "speed",
+					Description: "読み上げ速度を変更します (0.5〜2.0)",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionFloat{
+							Name:        "rate",
+							Description: "速度倍率 (0.5〜2.0)",
+							Required:    true,
+							MinValue:    &minSpeed,
+							MaxValue:    &maxSpeed,
+						},
+					},
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "help",
+			Description: "TTS Bot のコマンド一覧を表示します",
+		},
+	}
+	return guildguard.EnforceGuildOnlyCommands(cmds)
+}
+
+func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
+	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このボットは許可されたサーバー内でのみ利用できます。").WithEphemeral(true))
+		return
+	}
+	data, ok := e.Data.(discord.SlashCommandInteractionData)
+	if !ok {
+		return
+	}
+
+	switch data.CommandName() {
+	case "tts":
+		b.handleTTSCommand(e, data)
+	case "help":
+		embed := discord.NewEmbed().
+			WithTitle("🗣️ TTS Voice Reader Help").
+			WithDescription("VOICEVOX（0.vvm ずんだもん基本4スタイル）+ DAVE E2EE 読み上げ Bot").
+			WithColor(0x22C55E).
+			AddField("`/tts join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
+			AddField("`/tts leave` / `skip`", "切断または読み上げスキップを行います。", false).
+			AddField("`/tts voice` / `speed`", "話者スタイル（3/1/7/5）と速度（0.5〜2.0）を設定します。", false)
+		_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
+	}
+}
+
+func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	guildID := *e.GuildID()
+	sub := ""
+	if data.SubCommandName != nil {
+		sub = *data.SubCommandName
+	}
+
+	switch sub {
+	case "join":
+		vs, ok := e.Client().Caches.VoiceState(guildID, e.User().ID)
+		if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
+			b.editDeferred(e, "⚠️ 先にボイスチャンネルへ参加してから `/tts join` を実行してください。")
+			return
+		}
+		vcID := *vs.ChannelID
+		if ch, found := e.Client().Caches.Channel(vcID); found && ch.Type() == discord.ChannelTypeGuildStageVoice {
+			b.editDeferred(e, "⚠️ ステージチャンネルは非 E2EE かつ Speaker 昇格が必要なため読み上げ対象外です。通常のボイスチャンネルをご利用ください。")
+			return
+		}
+
+		textChID := e.Channel().ID()
+		if optCh, ok := data.OptChannel("text_channel"); ok {
+			if optCh.Type == discord.ChannelTypeGuildStageVoice {
+				b.editDeferred(e, "⚠️ ステージチャンネルは選択できません。")
+				return
+			}
+			textChID = optCh.ID
+		}
+
+		initialMembers := make(map[snowflake.ID]struct{})
+		for memberVS := range e.Client().Caches.VoiceStates(guildID) {
+			if memberVS.ChannelID == nil || *memberVS.ChannelID != vcID || memberVS.UserID == e.Client().ID() {
+				continue
+			}
+			if m, mOK := e.Client().Caches.Member(guildID, memberVS.UserID); mOK && m.User.Bot {
+				continue
+			}
+			initialMembers[memberVS.UserID] = struct{}{}
+		}
+		initialMembers[e.User().ID] = struct{}{}
+
+		if err := b.pipeline.Join(context.Background(), guildID, vcID, textChID, initialMembers, func(openErr error) {
+			if openErr != nil {
+				b.logger.Error("async voice open failed", slog.String("guild_id", guildID.String()), slog.Any("err", openErr))
+			}
+		}); err != nil {
+			b.editDeferred(e, fmt.Sprintf("❌ ボイス接続の開始に失敗しました: %v", err))
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("🔊 <#%s> へ接続します（読み上げ対象: <#%s>）。", vcID.String(), textChID.String()))
+
+	case "leave":
+		if !b.pipeline.Leave(ctx, guildID) {
+			b.editDeferred(e, "現在ボイスチャンネルに接続していません。")
+			return
+		}
+		b.editDeferred(e, "👋 ボイスチャンネルから切断しました。")
+
+	case "skip":
+		if !b.pipeline.Skip(guildID) {
+			b.editDeferred(e, "現在ボイスチャンネルに接続していません。")
+			return
+		}
+		b.editDeferred(e, "⏭️ 現在の読み上げと待機キューをスキップしました。")
+
+	case "voice":
+		styleID := data.Int("style")
+		st, ok := speech.ValidateStyleID(styleID)
+		if !ok {
+			b.editDeferred(e, "⚠️ 0.vvm 内のずんだもん基本4スタイル（ID: 3, 1, 7, 5）のみ選択できます。")
+			return
+		}
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			return
+		}
+		cfg.StyleID = st.ID
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の保存に失敗しました: %v", err))
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("✅ 話者スタイルを **%s** (`ID: %s`) に設定しました。", st.Name, strconv.Itoa(st.ID)))
+
+	case "speed":
+		rate := data.Float("rate")
+		if rate < 0.5 || rate > 2.0 {
+			b.editDeferred(e, "⚠️ 速度は `0.5` 〜 `2.0` の範囲で指定してください。")
+			return
+		}
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			return
+		}
+		cfg.SpeedScale = rate
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の保存に失敗しました: %v", err))
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("✅ 読み上げ速度を `%.2fx` に設定しました。", rate))
+	}
+}
+
+func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, content string) {
+	if _, err := e.Client().Rest.UpdateInteractionResponse(
+		e.ApplicationID(),
+		e.Token(),
+		discord.NewMessageUpdate().WithContent(content),
+	); err != nil {
+		b.logger.Debug("failed to edit deferred response", slog.Any("err", err))
+	}
+}
+
+// Keep rest referenced cleanly when needed.
+var _ = rest.WithCtx
