@@ -54,7 +54,13 @@ export default defineRailway(() => {
             TTS_DISCORD_TOKEN: preserve(),
             OAUTH_STATE_SECRET: preserve(),
             OIDC_SERVICES_JSON: preserve(),
+            OIDC_SERVICES_FILE: preserve(),
             ALLOWED_GUILD_IDS: preserve(),
+            LOG_LEVEL: preserve(),
+            VRCITEMS_BLOCKED_SHOPS: preserve(),
+            VRCITEMS_BLOCKED_ITEMS: preserve(),
+            VRCITEMS_USE_SHARD_MANAGER: preserve(),
+            VRCITEMS_SHARDS: preserve(),
         },
     });
 
@@ -74,6 +80,8 @@ export default defineRailway(() => {
             // Empty VV_HOST binds Uvicorn to both IPv4 and IPv6 on Railway private networking.
             VV_HOST: "",
             VV_PORT: "50021",
+            VV_CPU_NUM_THREADS: "2",
+            VV_DISABLE_MUTABLE_API: "1",
         },
     });
 

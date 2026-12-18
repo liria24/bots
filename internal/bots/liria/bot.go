@@ -11,9 +11,12 @@ import (
 	"github.com/disgoorg/disgo"
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/services"
@@ -61,6 +64,9 @@ func NewBot(
 // Name returns the supervisor module name.
 func (b *Bot) Name() string { return "liria" }
 
+// ShutdownPriority ensures liria's dispatcher and Gateway shut down after HTTP ingress and workers.
+func (b *Bot) ShutdownPriority() int { return platform.ShutdownPriorityDispatcher }
+
 // Dispatcher exposes the async notification queue for HTTP /v1/notify and system alerts.
 func (b *Bot) Dispatcher() *Dispatcher { return b.dispatcher }
 
@@ -86,7 +92,12 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagGuilds),
 		),
+		bot.WithEventManagerConfigOpts(
+			bot.WithAsyncEventsEnabled(),
+		),
 		bot.WithEventListenerFunc(b.onReady),
+		bot.WithEventListenerFunc(b.onGuildReady),
+		bot.WithEventListenerFunc(b.onGuildAvailable),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
 	)
@@ -97,6 +108,19 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		shouldClose := b.client == client
+		if shouldClose {
+			b.client = nil
+		}
+		b.mu.Unlock()
+		if shouldClose {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			client.Close(cCtx)
+			cCancel()
+		}
+	}()
 	b.dispatcher.SetClient(client.Rest)
 
 	app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
@@ -130,6 +154,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.mu.Lock()
 	client := b.client
+	b.client = nil
 	b.mu.Unlock()
 	if client != nil {
 		client.Close(ctx)
@@ -147,9 +172,7 @@ func (b *Bot) onReady(e *events.Ready) {
 		b.authz.SyncApplication(app)
 	}
 
-	for g := range e.Client().Caches.Guilds() {
-		b.guard.EnforceGuildMembership(ctx, e.Client().Rest, g.ID)
-	}
+	b.enforceReadyGuilds(e.Client(), e.Guilds)
 
 	if latest, err := b.store.LatestBotStatus(ctx, "liria"); err == nil && latest != nil {
 		if err := b.applyPresence(ctx, e.Client(), latest.Message, latest.ActivityType); err != nil {
@@ -158,8 +181,44 @@ func (b *Bot) onReady(e *events.Ready) {
 	}
 }
 
+func (b *Bot) onGuildReady(e *events.GuildReady) {
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+}
+
+func (b *Bot) onGuildAvailable(e *events.GuildAvailable) {
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+}
+
 func (b *Bot) onGuildJoin(e *events.GuildJoin) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	b.guard.EnforceGuildMembership(ctx, e.Client().Rest, e.Guild.ID)
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+}
+
+func (b *Bot) enforceReadyGuilds(client *bot.Client, readyGuilds []discord.UnavailableGuild) {
+	if client == nil || b.guard == nil {
+		return
+	}
+	guilds := make([]discord.UnavailableGuild, 0, len(readyGuilds))
+	guilds = append(guilds, readyGuilds...)
+	for g := range client.Caches.Guilds() {
+		guilds = append(guilds, discord.UnavailableGuild{ID: g.ID})
+	}
+	if len(guilds) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		b.guard.EnforceUnavailableGuilds(ctx, client.Rest, guilds)
+	}()
+}
+
+func (b *Bot) enforceGuildAsync(client *bot.Client, guildID snowflake.ID) {
+	if client == nil || b.guard == nil || b.guard.IsAllowed(guildID) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		b.guard.EnforceGuildMembership(ctx, client.Rest, guildID)
+	}()
 }

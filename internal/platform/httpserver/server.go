@@ -16,6 +16,7 @@ import (
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/bots/liria"
+	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/oidc"
 	"github.com/liria24/bots/internal/platform/store"
@@ -95,6 +96,9 @@ func NewServer(
 
 // Name returns the supervisor module name.
 func (s *Server) Name() string { return "http" }
+
+// ShutdownPriority stops HTTP ingress before worker and dispatcher tiers drain.
+func (s *Server) ShutdownPriority() int { return platform.ShutdownPriorityIngress }
 
 // Healthy reports whether the HTTP server is currently listening.
 func (s *Server) Healthy() bool { return s.healthy.Load() }
@@ -185,8 +189,8 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 
 	jobID, err := s.dispatcher.Enqueue(id.Service, payload)
 	if err != nil {
-		if errors.Is(err, liria.ErrQueueFull) {
-			writeJSONError(w, http.StatusServiceUnavailable, "queue_full", "notification queue is full")
+		if errors.Is(err, liria.ErrQueueFull) || errors.Is(err, liria.ErrDispatcherClosed) {
+			writeJSONError(w, http.StatusServiceUnavailable, "queue_unavailable", err.Error())
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, "invalid_payload", err.Error())
@@ -235,6 +239,10 @@ func (s *Server) handleServiceAdmins(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Revision <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "invalid_revision", "revision must be a positive integer")
+		return
+	}
+	if req.Admins == nil {
+		writeJSONError(w, http.StatusBadRequest, "missing_admins", "admins field is required (use [] to clear all admins)")
 		return
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,12 +16,12 @@ import (
 )
 
 const (
-	// MaxGuildQueueSize bounds per-guild pending utterances during Serverless cold start.
+	// MaxGuildQueueSize bounds per-guild pending messages during Serverless cold start.
 	MaxGuildQueueSize = 32
 
 	defaultWakeupInitialDelay = 250 * time.Millisecond
 	defaultWakeupMaxDelay     = 2 * time.Second
-	defaultWakeupTimeout      = 20 * time.Second
+	defaultWakeupTimeout      = 35 * time.Second
 	defaultIdleConnTimeout    = 15 * time.Second
 	defaultWakeupAwakeTTL     = 5 * time.Minute
 )
@@ -171,7 +172,8 @@ func (w *WakeupGate) now() time.Time {
 }
 
 // EnsureAwake probes GET /version with exponential backoff until VOICEVOX responds HTTP 200
-// or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe.
+// or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe whose
+// timeout is decoupled from the first caller's context.
 func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
@@ -180,11 +182,11 @@ func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 		return nil
 	}
 
-	_, err, _ := w.sf.Do("wakeup", func() (any, error) {
+	ch := w.sf.DoChan("wakeup", func() (any, error) {
 		if w.IsRecentlyAwake() {
 			return nil, nil
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, w.maxWait)
+		probeCtx, cancel := context.WithTimeout(context.Background(), w.maxWait)
 		defer cancel()
 
 		delay := w.initialDelay
@@ -221,7 +223,13 @@ func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 			}
 		}
 	})
-	return err
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case res := <-ch:
+		return res.Err
+	}
 }
 
 func (w *WakeupGate) probeVersion(ctx context.Context) error {
@@ -236,16 +244,20 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	return nil
 }
 
-// UtteranceTask represents a queued TTS synthesis/playback item.
+// UtteranceTask represents a queued TTS message (one or more prosody chunks) for synthesis/playback.
 type UtteranceTask struct {
 	Text          string
+	Chunks        []string
 	StyleID       int
 	SpeedScale    float64
 	VolumePercent int

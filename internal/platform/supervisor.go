@@ -6,10 +6,25 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const (
+	// ShutdownPriorityIngress stops HTTP ingress before workers and async dispatchers drain.
+	ShutdownPriorityIngress = 10
+	// ShutdownPriorityWorkers stops background pollers and voice pipelines after ingress closes.
+	ShutdownPriorityWorkers = 20
+	// ShutdownPriorityDispatcher drains outbound notifications and closes the primary gateway last.
+	ShutdownPriorityDispatcher = 30
+)
+
+// ShutdownPriorityProvider allows a Module to declare its shutdown phase (lower numbers shut down first).
+type ShutdownPriorityProvider interface {
+	ShutdownPriority() int
+}
 
 // Module represents a long-running subsystem managed by the Supervisor.
 type Module interface {
@@ -82,16 +97,42 @@ func NewSupervisor(logger *slog.Logger, modules []Module, opts ...SupervisorOpti
 }
 
 // Run starts all modules in isolated goroutines and blocks until ctx is cancelled,
-// then gracefully shuts down all modules within the configured drain timeout.
+// then gracefully shuts down modules in ascending ShutdownPriority phases within the drain timeout.
 func (s *Supervisor) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
+	tiers := make(map[int][]Module)
+	var priorities []int
 	for _, m := range s.modules {
-		mod := m
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.superviseModule(ctx, mod)
-		}()
+		prio := moduleShutdownPriority(m)
+		if _, exists := tiers[prio]; !exists {
+			priorities = append(priorities, prio)
+		}
+		tiers[prio] = append(tiers[prio], m)
+	}
+	slices.Sort(priorities)
+
+	type tierHandle struct {
+		modules []Module
+		cancel  context.CancelFunc
+		wg      *sync.WaitGroup
+	}
+	handles := make(map[int]*tierHandle, len(priorities))
+	for _, prio := range priorities {
+		tierCtx, tierCancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		mods := tiers[prio]
+		handles[prio] = &tierHandle{
+			modules: mods,
+			cancel:  tierCancel,
+			wg:      &wg,
+		}
+		for _, m := range mods {
+			mod := m
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.superviseModule(ctx, tierCtx, mod)
+			}()
+		}
 	}
 
 	<-ctx.Done()
@@ -102,46 +143,59 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	var shutdownErrs []error
 	var errMu sync.Mutex
-	var shutdownWG sync.WaitGroup
-	for _, m := range s.modules {
-		mod := m
-		shutdownWG.Add(1)
-		go func() {
-			defer shutdownWG.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					s.logger.Error("module panicked during shutdown",
-						slog.String("module", mod.Name()),
-						slog.Any("panic", r),
-						slog.String("stack", string(debug.Stack())),
-					)
+
+	for _, prio := range priorities {
+		h := handles[prio]
+		var shutdownWG sync.WaitGroup
+		for _, m := range h.modules {
+			mod := m
+			shutdownWG.Add(1)
+			go func() {
+				defer shutdownWG.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						s.logger.Error("module panicked during shutdown",
+							slog.String("module", mod.Name()),
+							slog.Any("panic", r),
+							slog.String("stack", string(debug.Stack())),
+						)
+					}
+				}()
+				if err := mod.Shutdown(drainCtx); err != nil {
+					errMu.Lock()
+					shutdownErrs = append(shutdownErrs, fmt.Errorf("%s shutdown: %w", mod.Name(), err))
+					errMu.Unlock()
 				}
 			}()
-			if err := mod.Shutdown(drainCtx); err != nil {
-				errMu.Lock()
-				shutdownErrs = append(shutdownErrs, fmt.Errorf("%s shutdown: %w", mod.Name(), err))
-				errMu.Unlock()
-			}
-		}()
+		}
+		shutdownWG.Wait()
+		h.cancel()
+		h.wg.Wait()
 	}
-	shutdownWG.Wait()
-	wg.Wait()
+
 	return errors.Join(shutdownErrs...)
 }
 
-func (s *Supervisor) superviseModule(ctx context.Context, mod Module) {
+func moduleShutdownPriority(m Module) int {
+	if p, ok := m.(ShutdownPriorityProvider); ok {
+		return p.ShutdownPriority()
+	}
+	return ShutdownPriorityWorkers
+}
+
+func (s *Supervisor) superviseModule(rootCtx, tierCtx context.Context, mod Module) {
 	backoff := s.initialBackoff
 	for {
-		if ctx.Err() != nil {
+		if rootCtx.Err() != nil || tierCtx.Err() != nil || s.stopped.Load() {
 			s.setRunning(mod.Name(), false)
 			return
 		}
 
 		startTime := time.Now()
-		err := s.runOnce(ctx, mod)
+		err := s.runOnce(tierCtx, mod)
 		s.setRunning(mod.Name(), false)
 
-		if ctx.Err() != nil {
+		if rootCtx.Err() != nil || tierCtx.Err() != nil || s.stopped.Load() {
 			return
 		}
 
@@ -161,7 +215,10 @@ func (s *Supervisor) superviseModule(ctx context.Context, mod Module) {
 
 		timer := time.NewTimer(backoff)
 		select {
-		case <-ctx.Done():
+		case <-rootCtx.Done():
+			timer.Stop()
+			return
+		case <-tierCtx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:

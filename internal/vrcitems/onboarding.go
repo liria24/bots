@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ const (
 
 var (
 	ErrUnsupportedChannelType = errors.New("vrcitems: channel must be a guild text or announcement channel")
+	ErrChannelGuildMismatch   = errors.New("vrcitems: channel does not belong to target guild")
 	ErrInvalidOAuthState      = errors.New("vrcitems: invalid or expired oauth state")
 )
 
@@ -60,14 +62,15 @@ type OAuthResult struct {
 //   - Path B: Profile-direct bot invite with 15-20s (18s) GUILD_CREATE debounce so OAuth2
 //     callbacks never collide with duplicate setup cards.
 type OnboardingManager struct {
-	store         *store.Store
-	clientID      snowflake.ID
-	clientSecret  string
-	redirectURI   string
-	stateSecret   []byte
-	debounceDelay time.Duration
-	logger        *slog.Logger
-	nowFn         func() time.Time
+	store          *store.Store
+	clientID       snowflake.ID
+	clientSecret   string
+	redirectURI    string
+	stateSecret    []byte
+	debounceDelay  time.Duration
+	defaultSources []string
+	logger         *slog.Logger
+	nowFn          func() time.Time
 
 	restMu sync.RWMutex
 	rest   OnboardingRestClient
@@ -84,6 +87,21 @@ func WithDebounceDelay(d time.Duration) OnboardingOption {
 	return func(m *OnboardingManager) {
 		if d > 0 {
 			m.debounceDelay = d
+		}
+	}
+}
+
+// WithDefaultSources sets the default catalog source IDs assigned to newly onboarded guilds.
+func WithDefaultSources(sources []string) OnboardingOption {
+	return func(m *OnboardingManager) {
+		var clean []string
+		for _, s := range sources {
+			if t := strings.TrimSpace(s); t != "" {
+				clean = append(clean, t)
+			}
+		}
+		if len(clean) > 0 {
+			m.defaultSources = clean
 		}
 	}
 }
@@ -108,15 +126,16 @@ func NewOnboardingManager(
 		logger.Warn("OAUTH_STATE_SECRET not configured; using ephemeral signing key (OAuth state invalid across restarts)")
 	}
 	m := &OnboardingManager{
-		store:         st,
-		clientID:      clientID,
-		clientSecret:  clientSecret,
-		redirectURI:   strings.TrimRight(strings.TrimSpace(redirectURI), "/"),
-		stateSecret:   secret,
-		debounceDelay: defaultDebounceDelay,
-		logger:        logger.With(slog.String("component", "vrcitems-onboarding")),
-		nowFn:         time.Now,
-		pending:       make(map[snowflake.ID]*time.Timer),
+		store:          st,
+		clientID:       clientID,
+		clientSecret:   clientSecret,
+		redirectURI:    strings.TrimRight(strings.TrimSpace(redirectURI), "/"),
+		stateSecret:    secret,
+		debounceDelay:  defaultDebounceDelay,
+		defaultSources: []string{"booth"},
+		logger:         logger.With(slog.String("component", "vrcitems-onboarding")),
+		nowFn:          time.Now,
+		pending:        make(map[snowflake.ID]*time.Timer),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -252,6 +271,9 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 	if err != nil {
 		return res, fmt.Errorf("inspect selected channel: %w", err)
 	}
+	if guildCh, ok := ch.(discord.GuildChannel); !ok || guildCh.GuildID() != guildID {
+		return res, ErrChannelGuildMismatch
+	}
 	res.ChannelType = ch.Type()
 
 	if !IsAllowedNotificationChannelType(ch.Type()) {
@@ -261,11 +283,22 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 		return res, ErrUnsupportedChannelType
 	}
 
+	existing, _ := m.store.GetSubscription(ctx, guildID.String())
+	imageMode := ImageModeSafe
+	sources := slices.Clone(m.defaultSources)
+	if existing != nil {
+		if IsValidImageMode(existing.ImageMode) {
+			imageMode = existing.ImageMode
+		}
+		if len(existing.Sources) > 0 {
+			sources = slices.Clone(existing.Sources)
+		}
+	}
 	if _, err := m.store.UpsertSubscription(ctx, store.Subscription{
 		GuildID:   guildID.String(),
 		ChannelID: channelID.String(),
-		Sources:   []string{"booth"},
-		ImageMode: ImageModeSafe,
+		Sources:   sources,
+		ImageMode: imageMode,
 	}); err != nil {
 		return res, fmt.Errorf("save subscription: %w", err)
 	}

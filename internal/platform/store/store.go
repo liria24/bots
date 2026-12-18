@@ -10,14 +10,26 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
+
+func init() {
+	// Enable Linux OFD file locks before opening any SQLite connection so reader/writer pools
+	// in the same process never strip each other's POSIX fcntl record locks on descriptor close.
+	_, _ = sqlite.OFDLocking(true)
+}
 
 type dbPair struct {
 	writer *sql.DB
 	reader *sql.DB
 	path   string
+}
+
+type pendingCacheTouch struct {
+	hits         int
+	lastAccessed time.Time
 }
 
 // Store manages two separated SQLite databases (bots.db and tts_cache.db),
@@ -27,6 +39,10 @@ type Store struct {
 	dataDir  string
 	bots     dbPair
 	ttsCache dbPair
+
+	touchMu       sync.Mutex
+	pendingTouch  map[string]pendingCacheTouch
+	lastTouchSync map[string]time.Time
 
 	closeOnce sync.Once
 	closeErr  error
@@ -60,9 +76,11 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	}
 
 	return &Store{
-		dataDir:  absDir,
-		bots:     botsPair,
-		ttsCache: ttsPair,
+		dataDir:       absDir,
+		bots:          botsPair,
+		ttsCache:      ttsPair,
+		pendingTouch:  make(map[string]pendingCacheTouch),
+		lastTouchSync: make(map[string]time.Time),
 	}, nil
 }
 
@@ -117,9 +135,10 @@ func buildSQLiteDSN(dbPath string, isWriter bool) string {
 	if isWriter {
 		q.Add("_txlock", "immediate")
 	}
+	// Configure busy_timeout BEFORE journal_mode(WAL) so initial WAL transition respects the lock wait.
+	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
-	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	if !isWriter {
 		q.Add("_pragma", "query_only(ON)")
@@ -147,11 +166,14 @@ func (s *Store) TTSCacheWriter() *sql.DB {
 	return s.ttsCache.writer
 }
 
-// Close closes reader pools, runs PRAGMA wal_checkpoint(TRUNCATE) on both writers,
-// and closes writer pools.
+// Close flushes pending audio cache hit metadata, closes reader pools,
+// runs PRAGMA wal_checkpoint(TRUNCATE) on both writers, and closes writer pools.
 func (s *Store) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {
 		var errs []error
+		if err := s.flushPendingCacheTouches(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("tts_cache.db flush touches: %w", err))
+		}
 		if err := closePair(ctx, &s.bots); err != nil {
 			errs = append(errs, fmt.Errorf("bots.db: %w", err))
 		}

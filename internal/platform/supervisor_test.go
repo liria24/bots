@@ -2,6 +2,8 @@ package platform
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,5 +96,77 @@ func TestSupervisorPanicIsolationAndShutdown(t *testing.T) {
 
 	if !panicker.shutdownCall.Load() || !steady.shutdownCall.Load() {
 		t.Fatal("expected Shutdown called on all modules")
+	}
+}
+
+type prioritizedModule struct {
+	name       string
+	prio       int
+	onShutdown func()
+}
+
+func (m *prioritizedModule) Name() string          { return m.name }
+func (m *prioritizedModule) ShutdownPriority() int { return m.prio }
+func (m *prioritizedModule) Start(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+func (m *prioritizedModule) Shutdown(_ context.Context) error {
+	if m.onShutdown != nil {
+		m.onShutdown()
+	}
+	return nil
+}
+func (m *prioritizedModule) Healthy() bool { return true }
+
+func TestSupervisorPhasedShutdownOrder(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	record := func(name string) {
+		mu.Lock()
+		order = append(order, name)
+		mu.Unlock()
+	}
+
+	httpMod := &prioritizedModule{
+		name: "http",
+		prio: ShutdownPriorityIngress,
+		onShutdown: func() {
+			time.Sleep(25 * time.Millisecond)
+			record("http")
+		},
+	}
+	workerMod := &prioritizedModule{
+		name: "vrc-items",
+		prio: ShutdownPriorityWorkers,
+		onShutdown: func() {
+			time.Sleep(15 * time.Millisecond)
+			record("vrc-items")
+		},
+	}
+	dispatchMod := &prioritizedModule{
+		name: "liria",
+		prio: ShutdownPriorityDispatcher,
+		onShutdown: func() {
+			record("liria")
+		},
+	}
+
+	sup := NewSupervisor(nil, []Module{dispatchMod, workerMod, httpMod}, WithShutdownTimeout(2*time.Second))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- sup.Run(ctx)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("supervisor Run returned error: %v", err)
+	}
+
+	want := []string{"http", "vrc-items", "liria"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("expected shutdown order %v, got %v", want, order)
 	}
 }

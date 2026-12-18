@@ -51,6 +51,17 @@ func TestGuardFailClosedAndMembership(t *testing.T) {
 	if len(leaver.left) != 1 {
 		t.Fatal("did not expect LeaveGuild for allowed guild")
 	}
+
+	readyLeaver := &fakeLeaver{}
+	g.EnforceUnavailableGuilds(context.Background(), readyLeaver, []discord.UnavailableGuild{
+		{ID: 1001, Unavailable: true},
+		{ID: 3003, Unavailable: true},
+		{ID: 3003, Unavailable: true},
+		{ID: 4004, Unavailable: false},
+	})
+	if len(readyLeaver.left) != 2 || readyLeaver.left[0] != 3003 || readyLeaver.left[1] != 4004 {
+		t.Fatalf("expected READY unavailable guilds [3003, 4004] left, got %+v", readyLeaver.left)
+	}
 }
 
 func TestEnforceGuildOnlyCommands(t *testing.T) {

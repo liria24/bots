@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	maxEmbedsPerMessage   = 10
-	defaultBroadcastRPS   = 25.0
-	channelNSFWCacheTTL   = 10 * time.Minute
-	channelNSFWCacheLimit = 4096
+	maxEmbedsPerMessage         = 10
+	defaultBroadcastRPS         = 25.0
+	defaultBroadcastWorkers     = 6
+	defaultForbiddenStrikeLimit = 3
+	channelNSFWCacheTTL         = 6 * time.Hour
+	channelNSFWCacheLimit       = 4096
 )
 
 // DiscordMessenger abstracts Discord REST calls needed by Broadcaster.
@@ -38,16 +40,22 @@ type channelNSFWCacheEntry struct {
 // Broadcaster delivers batched new-item Embeds exclusively via the vrc-items Bot token,
 // isolating rate limits (dedicated 25 req/s limiter) and immediately purging 404/10003 targets.
 type Broadcaster struct {
-	store   *store.Store
-	limiter *rate.Limiter
-	logger  *slog.Logger
-	nowFn   func() time.Time
+	store                *store.Store
+	limiter              *rate.Limiter
+	logger               *slog.Logger
+	nowFn                func() time.Time
+	nsfwTTL              time.Duration
+	workers              int
+	forbiddenStrikeLimit int
 
 	clientMu sync.RWMutex
 	client   DiscordMessenger
 
 	nsfwMu    sync.RWMutex
 	nsfwCache map[string]channelNSFWCacheEntry
+
+	strikeMu         sync.Mutex
+	forbiddenStrikes map[string]int
 }
 
 // BroadcasterOption configures Broadcaster.
@@ -62,17 +70,48 @@ func WithBroadcastRate(rps float64) BroadcasterOption {
 	}
 }
 
+// WithBroadcastWorkers overrides the parallel channel delivery worker count (default 6).
+func WithBroadcastWorkers(n int) BroadcasterOption {
+	return func(b *Broadcaster) {
+		if n > 0 {
+			b.workers = n
+		}
+	}
+}
+
+// WithNSFWCacheTTL overrides the channel NSFW cache TTL (default 6h).
+func WithNSFWCacheTTL(d time.Duration) BroadcasterOption {
+	return func(b *Broadcaster) {
+		if d > 0 {
+			b.nsfwTTL = d
+		}
+	}
+}
+
+// WithForbiddenStrikeLimit overrides consecutive 403 failures before purging a subscription (default 3).
+func WithForbiddenStrikeLimit(limit int) BroadcasterOption {
+	return func(b *Broadcaster) {
+		if limit > 0 {
+			b.forbiddenStrikeLimit = limit
+		}
+	}
+}
+
 // NewBroadcaster creates a new Bot-token Broadcaster.
 func NewBroadcaster(st *store.Store, logger *slog.Logger, opts ...BroadcasterOption) *Broadcaster {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	b := &Broadcaster{
-		store:     st,
-		limiter:   rate.NewLimiter(rate.Limit(defaultBroadcastRPS), 5),
-		logger:    logger.With(slog.String("component", "vrcitems-broadcaster")),
-		nowFn:     time.Now,
-		nsfwCache: make(map[string]channelNSFWCacheEntry),
+		store:                st,
+		limiter:              rate.NewLimiter(rate.Limit(defaultBroadcastRPS), 5),
+		logger:               logger.With(slog.String("component", "vrcitems-broadcaster")),
+		nowFn:                time.Now,
+		nsfwTTL:              channelNSFWCacheTTL,
+		workers:              defaultBroadcastWorkers,
+		forbiddenStrikeLimit: defaultForbiddenStrikeLimit,
+		nsfwCache:            make(map[string]channelNSFWCacheEntry),
+		forbiddenStrikes:     make(map[string]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -80,6 +119,34 @@ func NewBroadcaster(st *store.Store, logger *slog.Logger, opts ...BroadcasterOpt
 		}
 	}
 	return b
+}
+
+// UpdateChannelNSFW refreshes the cached NSFW flag for channelID (e.g. from GUILD_CHANNEL_UPDATE).
+func (b *Broadcaster) UpdateChannelNSFW(channelID snowflake.ID, isNSFW bool) {
+	if channelID == 0 {
+		return
+	}
+	key := channelID.String()
+	now := b.nowFn()
+	b.nsfwMu.Lock()
+	if len(b.nsfwCache) >= channelNSFWCacheLimit {
+		clear(b.nsfwCache)
+	}
+	b.nsfwCache[key] = channelNSFWCacheEntry{
+		isNSFW:    isNSFW,
+		expiresAt: now.Add(b.nsfwTTL),
+	}
+	b.nsfwMu.Unlock()
+}
+
+// InvalidateChannelNSFW deletes any cached NSFW state for channelID.
+func (b *Broadcaster) InvalidateChannelNSFW(channelID snowflake.ID) {
+	if channelID == 0 {
+		return
+	}
+	b.nsfwMu.Lock()
+	delete(b.nsfwCache, channelID.String())
+	b.nsfwMu.Unlock()
 }
 
 // SetClient attaches the vrc-items REST client.
@@ -115,16 +182,46 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 	}
 
 	sourceID := source.ID()
+	targets := make([]store.Subscription, 0, len(subs))
 	for _, sub := range subs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if len(sub.Sources) > 0 && !slices.Contains(sub.Sources, sourceID) {
 			continue
 		}
-		b.sendToSubscription(ctx, client, sub, source, items)
+		targets = append(targets, sub)
 	}
-	return nil
+	if len(targets) == 0 {
+		return nil
+	}
+
+	hasCaution := slices.ContainsFunc(items, IsNSFWWarning)
+	workerCount := min(max(1, b.workers), len(targets))
+	jobs := make(chan store.Subscription)
+	var wg sync.WaitGroup
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for sub := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				b.sendToSubscription(ctx, client, sub, source, items, hasCaution)
+			}
+		}()
+	}
+
+	for _, sub := range targets {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return ctx.Err()
+		case jobs <- sub:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return ctx.Err()
 }
 
 func (b *Broadcaster) sendToSubscription(
@@ -133,6 +230,7 @@ func (b *Broadcaster) sendToSubscription(
 	sub store.Subscription,
 	source ItemSource,
 	items []CatalogItem,
+	hasCaution bool,
 ) {
 	channelID, err := snowflake.Parse(sub.ChannelID)
 	if err != nil {
@@ -141,9 +239,13 @@ func (b *Broadcaster) sendToSubscription(
 		return
 	}
 
-	channelIsNSFW, purged := b.resolveChannelNSFW(ctx, client, sub.GuildID, channelID)
-	if purged {
-		return
+	channelIsNSFW := false
+	if hasCaution && (sub.ImageMode == "" || sub.ImageMode == ImageModeSafe) {
+		var purged bool
+		channelIsNSFW, purged = b.resolveChannelNSFW(ctx, client, sub.GuildID, channelID)
+		if purged {
+			return
+		}
 	}
 
 	batches := chunkItems(items, maxEmbedsPerMessage)
@@ -174,6 +276,9 @@ func (b *Broadcaster) sendToSubscription(
 			if b.purgeIfMissingTarget(ctx, sub.GuildID, sub.ChannelID, err) {
 				return
 			}
+			if b.recordForbiddenStrikeAndMaybePurge(ctx, sub.GuildID, sub.ChannelID, err) {
+				return
+			}
 			b.logger.Error("failed to send vrc-items batch",
 				slog.String("guild_id", sub.GuildID),
 				slog.String("channel_id", sub.ChannelID),
@@ -181,6 +286,7 @@ func (b *Broadcaster) sendToSubscription(
 			)
 			return
 		}
+		b.clearForbiddenStrike(sub.ChannelID)
 	}
 }
 
@@ -219,7 +325,7 @@ func (b *Broadcaster) resolveChannelNSFW(ctx context.Context, client DiscordMess
 	}
 	b.nsfwCache[key] = channelNSFWCacheEntry{
 		isNSFW:    isNSFW,
-		expiresAt: now.Add(channelNSFWCacheTTL),
+		expiresAt: now.Add(b.nsfwTTL),
 	}
 	b.nsfwMu.Unlock()
 	return isNSFW, false
@@ -240,7 +346,68 @@ func (b *Broadcaster) purgeIfMissingTarget(ctx context.Context, guildID, channel
 	b.nsfwMu.Lock()
 	delete(b.nsfwCache, channelID)
 	b.nsfwMu.Unlock()
+	b.clearForbiddenStrike(channelID)
 	return true
+}
+
+func (b *Broadcaster) clearForbiddenStrike(channelID string) {
+	b.strikeMu.Lock()
+	delete(b.forbiddenStrikes, channelID)
+	b.strikeMu.Unlock()
+}
+
+func (b *Broadcaster) recordForbiddenStrikeAndMaybePurge(ctx context.Context, guildID, channelID string, err error) bool {
+	if !isForbiddenDiscordErr(err) {
+		return false
+	}
+	b.strikeMu.Lock()
+	b.forbiddenStrikes[channelID]++
+	strikes := b.forbiddenStrikes[channelID]
+	limit := b.forbiddenStrikeLimit
+	if strikes >= limit {
+		delete(b.forbiddenStrikes, channelID)
+	}
+	b.strikeMu.Unlock()
+
+	if strikes < limit {
+		b.logger.Warn("channel delivery forbidden (403); strike recorded",
+			slog.String("guild_id", guildID),
+			slog.String("channel_id", channelID),
+			slog.Int("strikes", strikes),
+			slog.Int("limit", limit),
+			slog.Any("err", err),
+		)
+		return false
+	}
+
+	b.logger.Warn("purging channel subscription after consecutive 403 strikes",
+		slog.String("guild_id", guildID),
+		slog.String("channel_id", channelID),
+		slog.Int("strikes", strikes),
+	)
+	if _, delErr := b.store.DeleteSubscriptionByChannel(ctx, channelID); delErr != nil {
+		b.logger.Error("failed to purge subscription after 403 strikes", slog.String("channel_id", channelID), slog.Any("err", delErr))
+	}
+	b.nsfwMu.Lock()
+	delete(b.nsfwCache, channelID)
+	b.nsfwMu.Unlock()
+	return true
+}
+
+func isForbiddenDiscordErr(err error) bool {
+	var rErr *rest.Error
+	if !errors.As(err, &rErr) {
+		return false
+	}
+	if rErr.Response != nil && rErr.Response.StatusCode == http.StatusForbidden {
+		return true
+	}
+	switch rErr.Code {
+	case rest.JSONErrorCodeMissingAccess, rest.JSONErrorCodeLackPermissionsToPerformAction:
+		return true
+	default:
+		return false
+	}
 }
 
 func isMissingDiscordTargetErr(err error) bool {

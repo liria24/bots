@@ -2,14 +2,17 @@ package vrcitemsbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
@@ -17,6 +20,26 @@ import (
 )
 
 func buildSlashCommands() []discord.ApplicationCommandCreate {
+	return buildSlashCommandsForSources(nil)
+}
+
+func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.ApplicationCommandCreate {
+	var sourceChoices []discord.ApplicationCommandOptionChoiceString
+	for _, src := range sources {
+		if src == nil || src.ID() == "" {
+			continue
+		}
+		sourceChoices = append(sourceChoices, discord.ApplicationCommandOptionChoiceString{
+			Name:  src.DisplayName(),
+			Value: src.ID(),
+		})
+	}
+	if len(sourceChoices) == 0 {
+		sourceChoices = []discord.ApplicationCommandOptionChoiceString{
+			{Name: "BOOTH", Value: "booth"},
+		}
+	}
+
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
 			Name:        "setup",
@@ -28,7 +51,15 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "check",
-			Description: "BOOTH の新着アイテムを手動チェックします（ManageGuild限定・3分キャッシュ）",
+			Description: "新着アイテムを手動チェックします（ManageGuild限定・3分キャッシュ）",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "source",
+					Description: "対象ソース（省略時は登録済み全ソース）",
+					Required:    false,
+					Choices:     sourceChoices,
+				},
+			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "unregister",
@@ -73,6 +104,12 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 							Required:    true,
 						},
 						discord.ApplicationCommandOptionString{
+							Name:        "source",
+							Description: "対象ソース（省略時は既定ソース）",
+							Required:    false,
+							Choices:     sourceChoices,
+						},
+						discord.ApplicationCommandOptionString{
 							Name:        "reason",
 							Description: "理由（任意）",
 							Required:    false,
@@ -96,6 +133,12 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 							Name:        "target_id",
 							Description: "ショップID または 商品ID",
 							Required:    true,
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "source",
+							Description: "対象ソース（省略時は既定ソース）",
+							Required:    false,
+							Choices:     sourceChoices,
 						},
 					},
 				},
@@ -168,7 +211,6 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
 			return
 		}
-		state, _ := b.store.GetSourceState(ctx, "booth")
 
 		chText := "未設定（`/setup` または招待リンクから設定できます）"
 		modeText := vrcitems.ImageModeSafe
@@ -176,19 +218,24 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			chText = fmt.Sprintf("<#%s>", subCfg.ChannelID)
 			modeText = subCfg.ImageMode
 		}
-		lastCheck := "未実行"
-		totalItems := "不明"
-		if state != nil {
-			if state.LastCheckAt != nil {
-				lastCheck = fmt.Sprintf("<t:%d:R>", state.LastCheckAt.Unix())
+		var sourceLines []string
+		for _, src := range b.sources {
+			state, _ := b.store.GetSourceState(ctx, src.ID())
+			lastCheck := "未実行"
+			totalItems := "不明"
+			if state != nil {
+				if state.LastCheckAt != nil {
+					lastCheck = fmt.Sprintf("<t:%d:R>", state.LastCheckAt.Unix())
+				}
+				if state.TotalCount != nil {
+					totalItems = formatComma(*state.TotalCount) + " 件"
+				}
 			}
-			if state.TotalCount != nil {
-				totalItems = formatComma(*state.TotalCount) + " 件"
-			}
+			sourceLines = append(sourceLines, fmt.Sprintf("- **%s** (`%s`): 最終巡回 %s / 対象 %s", src.DisplayName(), src.ID(), lastCheck, totalItems))
 		}
 		b.editDeferred(e, fmt.Sprintf(
-			"**通知先チャンネル**: %s\n**画像表示モード**: `%s`\n**最終巡回**: %s\n**BOOTH VRChat 対象件数**: %s",
-			chText, modeText, lastCheck, totalItems,
+			"**通知先チャンネル**: %s\n**画像表示モード**: `%s`\n**監視ソース状態**:\n%s",
+			chText, modeText, strings.Join(sourceLines, "\n"),
 		))
 
 	case "check":
@@ -196,27 +243,47 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			b.editDeferred(e, "⛔ 手動チェックは `サーバー管理 (ManageGuild)` 権限を持つメンバーのみ実行できます。")
 			return
 		}
-		if b.poller == nil {
-			b.editDeferred(e, "ポーラーが初期化されていません。")
-			return
+		targetSource, _ := data.OptString("source")
+		targetSource = strings.TrimSpace(targetSource)
+		var targets []vrcitems.ItemSource
+		if targetSource != "" {
+			src, ok := b.sourceMap[targetSource]
+			if !ok {
+				b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のソースです: `%s`", targetSource))
+				return
+			}
+			targets = []vrcitems.ItemSource{src}
+		} else {
+			targets = b.sources
 		}
-		summary, err := b.poller.CheckNow(ctx)
-		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("❌ チェック中にエラーが発生しました: %v", err))
-			return
+
+		var lines []string
+		for _, src := range targets {
+			poller := b.getPoller(src.ID())
+			if poller == nil {
+				lines = append(lines, fmt.Sprintf("- **%s**: ポーラー未初期化", src.DisplayName()))
+				continue
+			}
+			summary, err := poller.CheckNow(ctx)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					lines = append(lines, fmt.Sprintf("- **%s**: ⏳ チェックと配信をバックグラウンドで継続中です", src.DisplayName()))
+					continue
+				}
+				lines = append(lines, fmt.Sprintf("- **%s**: ❌ エラー (%v)", src.DisplayName(), err))
+				continue
+			}
+			cacheNote := ""
+			if summary.Cached {
+				cacheNote = "（3分キャッシュ）"
+			}
+			dryNote := ""
+			if summary.DryRun {
+				dryNote = " [DRY-RUN]"
+			}
+			lines = append(lines, fmt.Sprintf("- **%s**%s%s: 取得 %d 件 / 新着 %d 件", src.DisplayName(), cacheNote, dryNote, summary.FetchedCount, summary.NewCount))
 		}
-		cacheNote := ""
-		if summary.Cached {
-			cacheNote = "（3分以内キャッシュ応答）"
-		}
-		dryNote := ""
-		if summary.DryRun {
-			dryNote = " [DRY-RUN]"
-		}
-		b.editDeferred(e, fmt.Sprintf(
-			"✅ チェック完了%s%s: 取得 %d 件 / 新着 %d 件",
-			cacheNote, dryNote, summary.FetchedCount, summary.NewCount,
-		))
+		b.editDeferred(e, "✅ 手動チェック結果:\n"+strings.Join(lines, "\n"))
 
 	case "unregister":
 		if !hasManageGuild(e.Member()) {
@@ -268,22 +335,32 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 	case "add":
 		kind := data.String("kind")
 		target := strings.TrimSpace(data.String("target_id"))
+		sourceID := b.resolveCommandSource(data)
+		if _, ok := b.sourceMap[sourceID]; !ok {
+			b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のソースです: `%s`", sourceID))
+			return
+		}
 		reason, _ := data.OptString("reason")
 		if err := b.store.AddBlocklistEntry(ctx, store.BlocklistEntry{
 			Kind:     kind,
-			SourceID: "booth",
+			SourceID: sourceID,
 			TargetID: target,
 			Reason:   reason,
 		}); err != nil {
 			b.editDeferred(e, fmt.Sprintf("追加に失敗しました: %v", err))
 			return
 		}
-		b.editDeferred(e, fmt.Sprintf("✅ ブロックリストに追加しました: `%s` / `%s`", kind, target))
+		b.editDeferred(e, fmt.Sprintf("✅ ブロックリストに追加しました: `[%s] %s:%s`", kind, sourceID, target))
 
 	case "remove":
 		kind := data.String("kind")
 		target := strings.TrimSpace(data.String("target_id"))
-		removed, err := b.store.RemoveBlocklistEntry(ctx, kind, "booth", target)
+		sourceID := b.resolveCommandSource(data)
+		if _, ok := b.sourceMap[sourceID]; !ok {
+			b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のソースです: `%s`", sourceID))
+			return
+		}
+		removed, err := b.store.RemoveBlocklistEntry(ctx, kind, sourceID, target)
 		if err != nil {
 			b.editDeferred(e, fmt.Sprintf("削除に失敗しました: %v", err))
 			return
@@ -292,7 +369,7 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 			b.editDeferred(e, "該当エントリが見つかりませんでした。")
 			return
 		}
-		b.editDeferred(e, fmt.Sprintf("🗑️ ブロックリストから削除しました: `%s` / `%s`", kind, target))
+		b.editDeferred(e, fmt.Sprintf("🗑️ ブロックリストから削除しました: `[%s] %s:%s`", kind, sourceID, target))
 
 	case "list":
 		entries, err := b.store.ListBlocklist(ctx, "")
@@ -332,31 +409,34 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			return
 		}
 		chID := d.Values[0]
-		ch, err := e.Client().Rest.GetChannel(chID, rest.WithCtx(ctx))
-		if err != nil {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⚠️ チャンネル情報の取得に失敗しました。").WithEphemeral(true))
-			return
-		}
-		if !vrcitems.IsAllowedNotificationChannelType(ch.Type()) {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⚠️ テキストチャンネルまたはアナウンスチャンネルのみ選択できます（Forum/Media 等は非対応）。").WithEphemeral(true))
+		if err := validateGuildNotificationChannel(ctx, e.Client().Rest, guildID, chID); err != nil {
+			_ = e.CreateMessage(discord.NewMessageCreate().WithContent(err.Error()).WithEphemeral(true))
 			return
 		}
 
 		existing, _ := b.store.GetSubscription(ctx, guildID.String())
 		mode := vrcitems.ImageModeSafe
-		if existing != nil && vrcitems.IsValidImageMode(existing.ImageMode) {
-			mode = existing.ImageMode
+		sources := b.sourceIDs()
+		if existing != nil {
+			if vrcitems.IsValidImageMode(existing.ImageMode) {
+				mode = existing.ImageMode
+			}
+			if len(existing.Sources) > 0 {
+				sources = slices.Clone(existing.Sources)
+			}
 		}
 		if _, err := b.store.UpsertSubscription(ctx, store.Subscription{
 			GuildID:   guildID.String(),
 			ChannelID: chID.String(),
-			Sources:   []string{"booth"},
+			Sources:   sources,
 			ImageMode: mode,
 		}); err != nil {
 			_ = e.CreateMessage(discord.NewMessageCreate().WithContent(fmt.Sprintf("保存に失敗しました: %v", err)).WithEphemeral(true))
 			return
 		}
-		b.onboarding.CancelPendingOnboarding(guildID)
+		if b.onboarding != nil {
+			b.onboarding.CancelPendingOnboarding(guildID)
+		}
 
 		_ = e.UpdateMessage(discord.NewMessageUpdate().WithContent(fmt.Sprintf("✅ 通知先を <#%s> に設定しました（画像モード: `%s`）。", chID.String(), mode)))
 
@@ -392,6 +472,38 @@ func (b *Bot) handleHelp(e *events.ApplicationCommandInteractionCreate) {
 		AddField("`/mode`", "非 NSFW チャンネルでの画像安全保護モードを切り替えます。", false).
 		AddField("`/check` / `/unregister`", "手動チェック（3分キャッシュ）や配信解除を行います。", false)
 	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
+}
+
+func (b *Bot) resolveCommandSource(data discord.SlashCommandInteractionData) string {
+	if s, ok := data.OptString("source"); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return b.defaultSourceID()
+}
+
+type guildChannelGetter interface {
+	GetChannel(channelID snowflake.ID, opts ...rest.RequestOpt) (discord.Channel, error)
+}
+
+func validateGuildNotificationChannel(ctx context.Context, rc guildChannelGetter, guildID, chID snowflake.ID) error {
+	if guildID == 0 || chID == 0 {
+		return errors.New("⚠️ 無効なチャンネル指定です。")
+	}
+	if rc == nil {
+		return errors.New("⚠️ Discord REST クライアントが初期化されていません。")
+	}
+	ch, err := rc.GetChannel(chID, rest.WithCtx(ctx))
+	if err != nil {
+		return errors.New("⚠️ チャンネル情報の取得に失敗しました。")
+	}
+	guildCh, ok := ch.(discord.GuildChannel)
+	if !ok || guildCh.GuildID() != guildID {
+		return errors.New("⚠️ このサーバーに属するチャンネルのみ選択できます。")
+	}
+	if !vrcitems.IsAllowedNotificationChannelType(ch.Type()) {
+		return errors.New("⚠️ テキストチャンネルまたはアナウンスチャンネルのみ選択できます（Forum/Media 等は非対応）。")
+	}
+	return nil
 }
 
 func hasManageGuild(member *discord.ResolvedMember) bool {

@@ -20,13 +20,16 @@ const (
 	DefaultAudience = "https://discord.liria.me"
 	// ClockSkewTolerance handles minor worker/server clock drift (±30s).
 	ClockSkewTolerance = 30 * time.Second
+	// DefaultMaxTokenLifetime rejects abnormally long-lived OIDC tokens to bound JTI retention.
+	DefaultMaxTokenLifetime = 10 * time.Minute
 )
 
 var (
-	ErrUnauthorizedIssuer = errors.New("oidc: untrusted or unregistered issuer")
-	ErrUnknownService     = errors.New("oidc: unregistered (issuer, subject) service identity")
-	ErrInvalidExecution   = errors.New("oidc: execution claim must be deployed")
-	ErrTokenReplayed      = errors.New("oidc: token jti already used (replay detected)")
+	ErrUnauthorizedIssuer   = errors.New("oidc: untrusted or unregistered issuer")
+	ErrUnknownService       = errors.New("oidc: unregistered (issuer, subject) service identity")
+	ErrInvalidExecution     = errors.New("oidc: execution claim must be deployed")
+	ErrTokenReplayed        = errors.New("oidc: token jti already used (replay detected)")
+	ErrTokenLifetimeTooLong = errors.New("oidc: token exp exceeds maximum allowed lifetime")
 )
 
 var allowedSigningAlgs = []string{
@@ -55,23 +58,26 @@ type cloudflareClaims struct {
 // JWKS key cache, strict claims (`iss`, `aud`, exact `sub`, `execution=deployed`, ±30s skew),
 // and a bounded post-auth JTI replay cache.
 type Verifier struct {
-	registry *services.Registry
-	audience string
-	jwks     *JWKSCache
-	jtiCache *JTICache
-	nowFn    func() time.Time
+	registry         *services.Registry
+	audience         string
+	jwks             *JWKSCache
+	jtiCache         *JTICache
+	jtiMinTTL        time.Duration
+	maxTokenLifetime time.Duration
+	nowFn            func() time.Time
 }
 
 // VerifierOption customizes Verifier behavior.
 type VerifierOption func(*verifierConfig)
 
 type verifierConfig struct {
-	httpClient   *http.Client
-	jwksCooldown time.Duration
-	jtiMax       int
-	jtiTTL       time.Duration
-	nowFn        func() time.Time
-	logger       *slog.Logger
+	httpClient       *http.Client
+	jwksCooldown     time.Duration
+	jtiMax           int
+	jtiTTL           time.Duration
+	maxTokenLifetime time.Duration
+	nowFn            func() time.Time
+	logger           *slog.Logger
 }
 
 // WithHTTPClient sets a custom HTTP client for JWKS fetching.
@@ -92,7 +98,7 @@ func WithJWKSCooldown(d time.Duration) VerifierOption {
 	}
 }
 
-// WithJTICache overrides JTI cache bounds (default 10,000 entries, 5m TTL).
+// WithJTICache overrides JTI cache bounds (default 10,000 entries, 5m minimum TTL).
 func WithJTICache(maxEntries int, ttl time.Duration) VerifierOption {
 	return func(c *verifierConfig) {
 		if maxEntries > 0 {
@@ -100,6 +106,15 @@ func WithJTICache(maxEntries int, ttl time.Duration) VerifierOption {
 		}
 		if ttl > 0 {
 			c.jtiTTL = ttl
+		}
+	}
+}
+
+// WithMaxTokenLifetime overrides the maximum allowed `exp - now` window (default 10m).
+func WithMaxTokenLifetime(d time.Duration) VerifierOption {
+	return func(c *verifierConfig) {
+		if d > 0 {
+			c.maxTokenLifetime = d
 		}
 	}
 }
@@ -128,11 +143,12 @@ func NewVerifier(registry *services.Registry, audience string, opts ...VerifierO
 		audience = DefaultAudience
 	}
 	cfg := verifierConfig{
-		jwksCooldown: defaultJWKSRefreshCooldown,
-		jtiMax:       10000,
-		jtiTTL:       5 * time.Minute,
-		nowFn:        time.Now,
-		logger:       slog.Default(),
+		jwksCooldown:     defaultJWKSRefreshCooldown,
+		jtiMax:           10000,
+		jtiTTL:           5 * time.Minute,
+		maxTokenLifetime: DefaultMaxTokenLifetime,
+		nowFn:            time.Now,
+		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -140,11 +156,13 @@ func NewVerifier(registry *services.Registry, audience string, opts ...VerifierO
 		}
 	}
 	return &Verifier{
-		registry: registry,
-		audience: audience,
-		jwks:     NewJWKSCache(cfg.httpClient, cfg.jwksCooldown, cfg.nowFn, cfg.logger),
-		jtiCache: NewJTICache(cfg.jtiMax, cfg.jtiTTL, cfg.nowFn),
-		nowFn:    cfg.nowFn,
+		registry:         registry,
+		audience:         audience,
+		jwks:             NewJWKSCache(cfg.httpClient, cfg.jwksCooldown, cfg.nowFn, cfg.logger),
+		jtiCache:         NewJTICache(cfg.jtiMax, cfg.jtiTTL, cfg.nowFn),
+		jtiMinTTL:        cfg.jtiTTL,
+		maxTokenLifetime: cfg.maxTokenLifetime,
+		nowFn:            cfg.nowFn,
 	}
 }
 
@@ -209,6 +227,13 @@ func (v *Verifier) Verify(ctx context.Context, bearerToken string) (VerifiedIden
 	if strings.TrimSpace(claims.ID) == "" {
 		return VerifiedIdentity{}, errors.New("oidc: missing jti claim")
 	}
+	if claims.ExpiresAt == nil {
+		return VerifiedIdentity{}, errors.New("oidc: missing exp claim")
+	}
+	now := v.nowFn()
+	if v.maxTokenLifetime > 0 && claims.ExpiresAt.Time.After(now.Add(v.maxTokenLifetime)) {
+		return VerifiedIdentity{}, ErrTokenLifetimeTooLong
+	}
 
 	// Exact (issuer, subject) lookup — prefix matching is never performed.
 	profile, ok := v.registry.LookupByIdentity(verifiedIssuer, claims.Subject)
@@ -216,8 +241,14 @@ func (v *Verifier) Verify(ctx context.Context, bearerToken string) (VerifiedIden
 		return VerifiedIdentity{}, fmt.Errorf("%w: (%s, %s)", ErrUnknownService, verifiedIssuer, claims.Subject)
 	}
 
-	// Step 4: Record JTI ONLY after signature and all claims pass to prevent unauthenticated cache pollution.
-	if !v.jtiCache.CheckAndRecord(claims.ID) {
+	// Step 4: Record issuer-scoped JTI ONLY after signature and all claims pass to prevent
+	// unauthenticated cache pollution, retaining at least until exp + ClockSkewTolerance + 1s.
+	jtiKey := verifiedIssuer + "\x00" + claims.ID
+	retainUntil := claims.ExpiresAt.Time.Add(ClockSkewTolerance + time.Second)
+	if minUntil := now.Add(v.jtiMinTTL); minUntil.After(retainUntil) {
+		retainUntil = minUntil
+	}
+	if !v.jtiCache.CheckAndRecordUntil(jtiKey, retainUntil) {
 		return VerifiedIdentity{}, ErrTokenReplayed
 	}
 

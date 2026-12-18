@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/disgo/sharding"
+	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/vrcitems"
@@ -30,10 +32,11 @@ type Config struct {
 	ShardCount         int
 	StaticBlockedShops []string
 	StaticBlockedItems []string
+	Sources            []vrcitems.ItemSource
 }
 
 // Bot manages the public vrc-items Discord client (zero privileged intents, minimal cache),
-// BOOTH adaptive poller, isolated Bot-token broadcaster, and OAuth2/debounced onboarding.
+// catalog adaptive pollers, isolated Bot-token broadcaster, and OAuth2/debounced onboarding.
 type Bot struct {
 	cfg         Config
 	store       *store.Store
@@ -41,11 +44,13 @@ type Bot struct {
 	safety      *vrcitems.SafetyFilter
 	broadcaster *vrcitems.Broadcaster
 	onboarding  *vrcitems.OnboardingManager
-	poller      *vrcitems.Poller
+	sources     []vrcitems.ItemSource
+	sourceMap   map[string]vrcitems.ItemSource
 	alertFn     vrcitems.AlertFunc
 	logger      *slog.Logger
 
 	mu      sync.Mutex
+	pollers map[string]*vrcitems.Poller
 	client  *bot.Client
 	healthy atomic.Bool
 }
@@ -62,6 +67,23 @@ func NewBot(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	rawSources := cfg.Sources
+	if len(rawSources) == 0 {
+		rawSources = []vrcitems.ItemSource{booth.NewSource()}
+	}
+	sources := make([]vrcitems.ItemSource, 0, len(rawSources))
+	sourceMap := make(map[string]vrcitems.ItemSource, len(rawSources))
+	for _, src := range rawSources {
+		if src == nil || src.ID() == "" {
+			continue
+		}
+		if _, dup := sourceMap[src.ID()]; dup {
+			continue
+		}
+		sources = append(sources, src)
+		sourceMap[src.ID()] = src
+	}
+
 	safety := vrcitems.NewSafetyFilter(st, cfg.StaticBlockedShops, cfg.StaticBlockedItems)
 	broadcaster := vrcitems.NewBroadcaster(st, logger)
 	return &Bot{
@@ -71,6 +93,9 @@ func NewBot(
 		safety:      safety,
 		broadcaster: broadcaster,
 		onboarding:  onboarding,
+		sources:     sources,
+		sourceMap:   sourceMap,
+		pollers:     make(map[string]*vrcitems.Poller, len(sources)),
 		alertFn:     alertFn,
 		logger:      logger.With(slog.String("module", "vrc-items")),
 	}
@@ -79,37 +104,44 @@ func NewBot(
 // Name returns the supervisor module name.
 func (b *Bot) Name() string { return "vrc-items" }
 
+// ShutdownPriority places vrc-items poller/onboarding teardown in the workers phase.
+func (b *Bot) ShutdownPriority() int { return platform.ShutdownPriorityWorkers }
+
 // Healthy reports whether the vrc-items bot module is active.
 func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
 // Start connects the vrc-items Discord bot (Gateway or ShardManager) with zero privileged intents
-// and starts the adaptive polling loop.
+// and starts the adaptive polling loops for all registered sources.
 func (b *Bot) Start(ctx context.Context) error {
-	poller, err := vrcitems.NewPoller(
-		ctx,
-		booth.NewSource(),
-		b.store,
-		b.safety,
-		b.logger,
-		vrcitems.WithMode(b.cfg.Mode),
-		vrcitems.WithBroadcaster(b.broadcaster.Broadcast),
-		vrcitems.WithAlertFunc(b.alertFn),
-		vrcitems.WithPresenceUpdateFunc(func(pCtx context.Context, total int64) {
-			b.updatePresence(pCtx, &total)
-		}),
-	)
-	if err != nil {
-		return fmt.Errorf("init vrc-items poller: %w", err)
+	pollers := make(map[string]*vrcitems.Poller, len(b.sources))
+	for _, src := range b.sources {
+		poller, err := vrcitems.NewPoller(
+			ctx,
+			src,
+			b.store,
+			b.safety,
+			b.logger,
+			vrcitems.WithMode(b.cfg.Mode),
+			vrcitems.WithBroadcaster(b.broadcaster.Broadcast),
+			vrcitems.WithAlertFunc(b.alertFn),
+			vrcitems.WithPresenceUpdateFunc(func(pCtx context.Context, _ int64) {
+				b.refreshAggregatedPresence(pCtx)
+			}),
+		)
+		if err != nil {
+			return fmt.Errorf("init vrc-items poller (%s): %w", src.ID(), err)
+		}
+		pollers[src.ID()] = poller
 	}
 	b.mu.Lock()
-	b.poller = poller
+	b.pollers = pollers
 	b.mu.Unlock()
 
 	if b.cfg.Token == "" {
 		b.logger.Warn("VRCITEMS_DISCORD_TOKEN not set; vrc-items Discord client disabled")
 		b.healthy.Store(true)
 		defer b.healthy.Store(false)
-		poller.Run(ctx)
+		b.runPollers(ctx, pollers)
 		return nil
 	}
 
@@ -118,9 +150,13 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagsNone),
 		),
+		bot.WithEventManagerConfigOpts(
+			bot.WithAsyncEventsEnabled(),
+		),
 		bot.WithEventListenerFunc(b.onReady),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.onGuildLeave),
+		bot.WithEventListenerFunc(b.onGuildChannelUpdate),
 		bot.WithEventListenerFunc(b.handleCommand),
 		bot.WithEventListenerFunc(b.handleComponent),
 	}
@@ -147,6 +183,19 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		shouldClose := b.client == client
+		if shouldClose {
+			b.client = nil
+		}
+		b.mu.Unlock()
+		if shouldClose {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			client.Close(cCtx)
+			cCancel()
+		}
+	}()
 	b.broadcaster.SetClient(client.Rest)
 	if b.onboarding != nil {
 		b.onboarding.SetRestClient(client.Rest)
@@ -156,7 +205,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("vrc-items GetCurrentApplication: %w", err)
 	}
-	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
+	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommandsForSources(b.sources), rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("vrc-items SetGlobalCommands: %w", err)
 	}
 
@@ -173,19 +222,47 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.healthy.Store(true)
 	defer b.healthy.Store(false)
 
-	poller.Run(ctx)
+	b.runPollers(ctx, pollers)
 	return nil
 }
 
-// Shutdown cancels pending onboarding debounces and closes the Discord connection.
+func (b *Bot) runPollers(ctx context.Context, pollers map[string]*vrcitems.Poller) {
+	if len(pollers) == 0 {
+		<-ctx.Done()
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range pollers {
+		poller := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			poller.Run(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+// Shutdown cancels pending onboarding debounces, waits for active poller broadcasts,
+// and closes the Discord connection.
 func (b *Bot) Shutdown(ctx context.Context) error {
 	b.healthy.Store(false)
 	if b.onboarding != nil {
 		b.onboarding.Shutdown()
 	}
+
 	b.mu.Lock()
+	pollers := make([]*vrcitems.Poller, 0, len(b.pollers))
+	for _, p := range b.pollers {
+		pollers = append(pollers, p)
+	}
 	client := b.client
+	b.client = nil
 	b.mu.Unlock()
+
+	for _, p := range pollers {
+		p.Shutdown(ctx)
+	}
 	if client != nil {
 		client.Close(ctx)
 	}
@@ -196,12 +273,57 @@ func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("vrc-items logged in", slog.String("user", e.User.Tag()))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	b.refreshAggregatedPresence(ctx)
+}
 
-	var total *int64
-	if st, err := b.store.GetSourceState(ctx, "booth"); err == nil && st != nil {
-		total = st.TotalCount
+func (b *Bot) refreshAggregatedPresence(ctx context.Context) {
+	if b.store == nil {
+		b.updatePresence(ctx, nil)
+		return
 	}
-	b.updatePresence(ctx, total)
+	var sum int64
+	var hasTotal bool
+	for _, src := range b.sources {
+		if st, err := b.store.GetSourceState(ctx, src.ID()); err == nil && st != nil && st.TotalCount != nil {
+			sum += *st.TotalCount
+			hasTotal = true
+		}
+	}
+	if hasTotal {
+		b.updatePresence(ctx, &sum)
+	} else {
+		b.updatePresence(ctx, nil)
+	}
+}
+
+func (b *Bot) onGuildChannelUpdate(e *events.GuildChannelUpdate) {
+	if gmc, ok := e.Channel.(discord.GuildMessageChannel); ok {
+		b.broadcaster.UpdateChannelNSFW(e.ChannelID, gmc.NSFW())
+	}
+}
+
+func (b *Bot) defaultSourceID() string {
+	if len(b.sources) > 0 {
+		return b.sources[0].ID()
+	}
+	return "booth"
+}
+
+func (b *Bot) sourceIDs() []string {
+	ids := make([]string, 0, len(b.sources))
+	for _, s := range b.sources {
+		ids = append(ids, s.ID())
+	}
+	if len(ids) == 0 {
+		return []string{"booth"}
+	}
+	return slices.Clone(ids)
+}
+
+func (b *Bot) getPoller(sourceID string) *vrcitems.Poller {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pollers[sourceID]
 }
 
 func (b *Bot) onGuildJoin(e *events.GuildJoin) {

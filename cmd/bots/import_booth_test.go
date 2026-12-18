@@ -70,4 +70,14 @@ func TestImportBoothKVConsolidatedJSONAndDirectory(t *testing.T) {
 	if err != nil || sub2 == nil || sub2.ChannelID != "666" {
 		t.Fatalf("expected guild 555 -> channel 666, got %+v err=%v", sub2, err)
 	}
+
+	// 3. Input with zero recognized keys must return an error (exit 1).
+	emptyJSON := filepath.Join(t.TempDir(), "empty.json")
+	_ = os.WriteFile(emptyJSON, []byte(`{"unrelated":"value"}`), 0o600)
+	if err := runImportBoothKV([]string{"--data-dir", t.TempDir(), emptyJSON}); err == nil {
+		t.Fatal("expected error when JSON has 0 matching BOOTH KV keys")
+	}
+	if err := runImportBoothKV([]string{"--data-dir", t.TempDir(), t.TempDir()}); err == nil {
+		t.Fatal("expected error when directory has 0 matching BOOTH KV files")
+	}
 }

@@ -27,7 +27,13 @@ var nsfwCautionKeywords = []string{
 	"セクシー下着",
 	"露出",
 	"全裸",
-	"裸",
+	"半裸",
+	"素裸",
+	"丸裸",
+	"裸体",
+	"裸素体",
+	"裸差分",
+	"裸エプロン",
 	"乳首",
 	"局部",
 	"性器",
@@ -50,18 +56,42 @@ func IsValidImageMode(mode string) bool {
 	}
 }
 
+func normalizeCautionText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == 0x3000:
+			b.WriteByte(' ')
+		case r >= 0xFF01 && r <= 0xFF5E:
+			r -= 0xFEE0
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteRune(r)
+		case r == '‐' || r == '‑' || r == '‒' || r == '–' || r == '—' || r == '―' || r == '−':
+			b.WriteByte('-')
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // IsNSFWWarning checks whether item metadata triggers the pre-moderation R-18 caution guard.
 func IsNSFWWarning(item CatalogItem) bool {
 	if item.IsAdult {
 		return true
 	}
 	var haystack strings.Builder
-	haystack.WriteString(strings.ToLower(item.Title))
+	haystack.WriteString(normalizeCautionText(item.Title))
 	haystack.WriteByte(' ')
-	haystack.WriteString(strings.ToLower(item.ShopName))
+	haystack.WriteString(normalizeCautionText(item.ShopName))
 	for _, tag := range item.Tags {
 		haystack.WriteByte(' ')
-		haystack.WriteString(strings.ToLower(tag))
+		haystack.WriteString(normalizeCautionText(tag))
 	}
 	s := haystack.String()
 	for _, kw := range nsfwCautionKeywords {

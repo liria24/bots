@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -241,5 +242,141 @@ func TestLiriaCommandsGuildLockedAndFlattened(t *testing.T) {
 		if !subCmds["route"][s] {
 			t.Fatalf("route command missing subcommand %q", s)
 		}
+	}
+}
+
+type fakeRouteRest struct {
+	channels map[snowflake.ID]discord.Channel
+	webhooks map[snowflake.ID]discord.Webhook
+}
+
+func (f *fakeRouteRest) GetChannel(channelID snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	ch, ok := f.channels[channelID]
+	if !ok {
+		return nil, fmt.Errorf("channel %s not found", channelID)
+	}
+	return ch, nil
+}
+
+func (f *fakeRouteRest) GetWebhookWithToken(webhookID snowflake.ID, _ string, _ ...rest.RequestOpt) (discord.Webhook, error) {
+	wh, ok := f.webhooks[webhookID]
+	if !ok {
+		return nil, fmt.Errorf("webhook %s not found", webhookID)
+	}
+	return wh, nil
+}
+
+func makeLiriaTextChannel(id, guildID snowflake.ID, chType discord.ChannelType) discord.GuildTextChannel {
+	var ch discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"%s","type":%d,"name":"notify"}`, id, guildID, chType)), &ch)
+	return ch
+}
+
+func makeIncomingWebhook(id, guildID, channelID snowflake.ID) discord.IncomingWebhook {
+	var wh discord.IncomingWebhook
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","type":1,"guild_id":"%s","channel_id":"%s","name":"wh","token":"tok"}`, id, guildID, channelID)), &wh)
+	return wh
+}
+
+func TestValidateRouteTargetCrossGuildAndWebhookBounds(t *testing.T) {
+	ctx := context.Background()
+	rc := &fakeRouteRest{
+		channels: map[snowflake.ID]discord.Channel{
+			2001: makeLiriaTextChannel(2001, 1000, discord.ChannelTypeGuildText),
+			2002: makeLiriaTextChannel(2002, 1000, discord.ChannelTypeGuildText),
+			3001: makeLiriaTextChannel(3001, 9999, discord.ChannelTypeGuildText),
+		},
+		webhooks: map[snowflake.ID]discord.Webhook{
+			5001: makeIncomingWebhook(5001, 1000, 2001),
+			5002: makeIncomingWebhook(5002, 1000, 2002),
+			5003: makeIncomingWebhook(5003, 9999, 3001),
+		},
+	}
+
+	if _, _, err := validateRouteTarget(ctx, rc, 1000, 0, ""); err == nil {
+		t.Fatal("expected zero channel ID rejected")
+	}
+	if _, _, err := validateRouteTarget(ctx, rc, 1000, 3001, ""); err == nil {
+		t.Fatal("expected cross-guild channel rejected")
+	}
+	if _, _, err := validateRouteTarget(ctx, rc, 1000, 2001, "https://discord.com/api/webhooks/5003/tok"); err == nil {
+		t.Fatal("expected external guild webhook rejected")
+	}
+	if _, _, err := validateRouteTarget(ctx, rc, 1000, 2001, "https://discord.com/api/webhooks/5002/tok"); err == nil {
+		t.Fatal("expected mismatched channel webhook rejected")
+	}
+	wid, tok, err := validateRouteTarget(ctx, rc, 1000, 2001, "https://discord.com/api/webhooks/5001/tok")
+	if err != nil || wid != "5001" || tok != "tok" {
+		t.Fatalf("expected matching guild/channel webhook accepted, got wid=%s tok=%s err=%v", wid, tok, err)
+	}
+}
+
+func TestFilterVisibleRoutesGuildScoping(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	az := authz.NewAuthorizer(st, []snowflake.ID{1}, nil)
+	if _, err := az.ApplyAdminSnapshot(ctx, "avatio", 1, []store.ServiceAdminInput{
+		{DiscordUserID: "200", DisplayName: "svc-admin"},
+	}, 24*time.Hour); err != nil {
+		t.Fatalf("ApplyAdminSnapshot: %v", err)
+	}
+
+	routes := []store.NotificationRoute{
+		{ServiceID: "avatio", Topic: "t1", GuildID: "1000", ChannelID: "11"},
+		{ServiceID: "avatio", Topic: "t2", GuildID: "2000", ChannelID: "22"},
+		{ServiceID: "other", Topic: "t3", GuildID: "1000", ChannelID: "33"},
+	}
+
+	ownerVisible := filterVisibleRoutes(ctx, az, 1, 1000, routes)
+	if len(ownerVisible) != 3 {
+		t.Fatalf("expected owner to see all 3 routes, got %d", len(ownerVisible))
+	}
+
+	adminVisible := filterVisibleRoutes(ctx, az, 200, 1000, routes)
+	if len(adminVisible) != 1 || adminVisible[0].ChannelID != "11" {
+		t.Fatalf("expected service admin in guild 1000 to see only avatio route in guild 1000, got %+v", adminVisible)
+	}
+}
+
+func TestEnvelopeStamperEnforces6000RuneEmbedCap(t *testing.T) {
+	prof := services.ServiceProfile{
+		ServiceID:   "avatio",
+		DisplayName: strings.Repeat("A", 120),
+		BrandColor:  0x3B82F6,
+	}
+	var fields []NotificationField
+	for i := 0; i < 10; i++ {
+		fields = append(fields, NotificationField{
+			Name:  fmt.Sprintf("Field-%d-%s", i, strings.Repeat("N", 50)),
+			Value: strings.Repeat("X", 950),
+		})
+	}
+	p, err := NormalizeAndValidatePayload(NotificationPayload{
+		Topic:  "feedback",
+		Title:  strings.Repeat("T", 256),
+		Body:   strings.Repeat("B", 4000),
+		Fields: fields,
+	}, prof)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidatePayload: %v", err)
+	}
+	stamped := StampMessage(prof, p)
+	total := utf8.RuneCountInString(stamped.Embed.Title) + utf8.RuneCountInString(stamped.Embed.Description)
+	if stamped.Embed.Author != nil {
+		total += utf8.RuneCountInString(stamped.Embed.Author.Name)
+	}
+	if stamped.Embed.Footer != nil {
+		total += utf8.RuneCountInString(stamped.Embed.Footer.Text)
+	}
+	for _, f := range stamped.Embed.Fields {
+		total += utf8.RuneCountInString(f.Name) + utf8.RuneCountInString(f.Value)
+	}
+	if total > maxEmbedTotalRunes {
+		t.Fatalf("expected total embed runes <= %d, got %d", maxEmbedTotalRunes, total)
 	}
 }

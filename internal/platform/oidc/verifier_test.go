@@ -254,6 +254,108 @@ func TestOIDCVerifierStrictClaimsAndAlgorithms(t *testing.T) {
 	}
 }
 
+func TestOIDCJTIWindowCoversClockSkewAndMaxLifetimeAndColdStartBackoff(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ec key: %v", err)
+	}
+
+	var return503 atomic.Bool
+	var jwksHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jwksHits.Add(1)
+		if return503.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{ecToJWK("ec-1", &ecKey.PublicKey)},
+		})
+	}))
+	defer srv.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{ecToJWK("ec-1", &ecKey.PublicKey)},
+		})
+	}))
+	defer srv2.Close()
+
+	now := time.Unix(1750000000, 0).UTC()
+	reg, err := services.NewRegistry([]services.ServiceProfile{
+		{ServiceID: "svc1", DisplayName: "S1", Issuer: srv.URL, Subject: "worker:s1"},
+		{ServiceID: "svc2", DisplayName: "S2", Issuer: srv2.URL, Subject: "worker:s2"},
+	}, services.WithAllowLocalhostHTTP(true))
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	// 1. Cold-start 503 backoff prevents hammering JWKS when no keys are cached yet.
+	return503.Store(true)
+	verifier := NewVerifier(reg, DefaultAudience,
+		WithClock(func() time.Time { return now }),
+		WithJTICache(100, 5*time.Minute),
+	)
+	coldTok := signToken(t, jwt.SigningMethodES256, ecKey, "ec-1", jwt.MapClaims{
+		"iss":       srv.URL,
+		"aud":       DefaultAudience,
+		"sub":       "worker:s1",
+		"execution": "deployed",
+		"jti":       "cold-1",
+		"exp":       now.Add(5 * time.Minute).Unix(),
+	})
+	for i := 0; i < 5; i++ {
+		if _, err := verifier.Verify(context.Background(), coldTok); err == nil {
+			t.Fatal("expected cold-start 503 failure")
+		}
+	}
+	if jwksHits.Load() != 1 {
+		t.Fatalf("expected 1 cold-start JWKS attempt within 5s backoff, got %d", jwksHits.Load())
+	}
+
+	// Advance 6s -> cold-start backoff expires and succeeds.
+	return503.Store(false)
+	now = now.Add(6 * time.Second)
+	if _, err := verifier.Verify(context.Background(), coldTok); err != nil {
+		t.Fatalf("expected Verify success after cold-start recovery, got %v", err)
+	}
+
+	// 2. Replay inside [exp, exp + ClockSkewTolerance] MUST still be rejected!
+	// coldTok had exp = t0 + 5m; at t0 + 5m + 20s it is still within 30s leeway, yet >5m since issuance!
+	now = time.Unix(1750000000, 0).UTC().Add(5*time.Minute + 20*time.Second)
+	if _, err := verifier.Verify(context.Background(), coldTok); !errors.Is(err, ErrTokenReplayed) {
+		t.Fatalf("expected ErrTokenReplayed during clock-skew leeway window, got %v", err)
+	}
+
+	// 3. Same JTI from a different issuer must be isolated (accepted).
+	otherIssTok := signToken(t, jwt.SigningMethodES256, ecKey, "ec-1", jwt.MapClaims{
+		"iss":       srv2.URL,
+		"aud":       DefaultAudience,
+		"sub":       "worker:s2",
+		"execution": "deployed",
+		"jti":       "cold-1",
+		"exp":       now.Add(2 * time.Minute).Unix(),
+	})
+	if _, err := verifier.Verify(context.Background(), otherIssTok); err != nil {
+		t.Fatalf("expected same jti on different issuer to be accepted, got %v", err)
+	}
+
+	// 4. Abnormally long exp (> DefaultMaxTokenLifetime) must be rejected.
+	longTok := signToken(t, jwt.SigningMethodES256, ecKey, "ec-1", jwt.MapClaims{
+		"iss":       srv.URL,
+		"aud":       DefaultAudience,
+		"sub":       "worker:s1",
+		"execution": "deployed",
+		"jti":       "long-exp",
+		"exp":       now.Add(30 * time.Minute).Unix(),
+	})
+	if _, err := verifier.Verify(context.Background(), longTok); !errors.Is(err, ErrTokenLifetimeTooLong) {
+		t.Fatalf("expected ErrTokenLifetimeTooLong, got %v", err)
+	}
+}
+
 func TestJTICacheBoundedCapacityAndExpiry(t *testing.T) {
 	now := time.Unix(1750000000, 0).UTC()
 	cache := NewJTICache(2, 5*time.Minute, func() time.Time { return now })
