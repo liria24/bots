@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -145,7 +146,7 @@ func TestWakeupGateAndCacheHitBypassAnd48kHzQuery(t *testing.T) {
 	vv := NewVoicevoxClient(srv.URL, wakeup, st, nil, WithOpusEncoder(&fakeOpusEncoder{}))
 
 	// Cold start miss wakes VOICEVOX via /version retries, requests 48kHz stereo, caches Opus blob.
-	blob1, hit1, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0)
+	blob1, hit1, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0, DefaultVolumePercent)
 	if err != nil || hit1 || len(blob1) == 0 {
 		t.Fatalf("expected cold miss synthesis success, got hit=%v len=%d err=%v", hit1, len(blob1), err)
 	}
@@ -156,9 +157,9 @@ func TestWakeupGateAndCacheHitBypassAnd48kHzQuery(t *testing.T) {
 		t.Fatal("expected /synthesis request to carry outputSamplingRate:48000 and outputStereo:true")
 	}
 
-	// Second call with identical text+style+speed MUST hit tts_cache.db WITHOUT touching VOICEVOX!
+	// Second call with identical text+style+speed+volume MUST hit tts_cache.db WITHOUT touching VOICEVOX!
 	callsBeforeHit := versionCalls.Load()
-	blob2, hit2, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0)
+	blob2, hit2, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0, DefaultVolumePercent)
 	if err != nil || !hit2 || !bytes.Equal(blob1, blob2) {
 		t.Fatalf("expected cache hit with matching blob, got hit=%v err=%v", hit2, err)
 	}
@@ -167,7 +168,7 @@ func TestWakeupGateAndCacheHitBypassAnd48kHzQuery(t *testing.T) {
 	}
 
 	// Disallowed style ID must error immediately.
-	if _, _, err := vv.Synthesize(ctx, "だめ", 22, 1.0); !errors.Is(err, ErrUnsupportedStyle) {
+	if _, _, err := vv.Synthesize(ctx, "だめ", 22, 1.0, DefaultVolumePercent); !errors.Is(err, ErrUnsupportedStyle) {
 		t.Fatalf("expected ErrUnsupportedStyle for style 22, got %v", err)
 	}
 }
@@ -287,5 +288,262 @@ func TestVoiceStateEmptyLeaveAndMoveFollow(t *testing.T) {
 	}
 	if _, _, connected := p.MonitoredChannels(guildID); connected {
 		t.Fatal("expected session removed after empty VC auto-leave")
+	}
+}
+
+func TestSanitizeDiscordTextStripsUnicodeEmojiAndPreservesJapanese(t *testing.T) {
+	raw := "おはよう👍 🎉今日は☀️晴れ❗❗ まじ⁉️ 本当❓❔ 1️⃣ ｶﾀｶﾅｱｲｳ test123"
+	got := SanitizeDiscordText(raw)
+	want := "おはよう 今日は晴れ！ まじ！ 本当？ 1 ｶﾀｶﾅｱｲｳ test123"
+	if got != want {
+		t.Fatalf("SanitizeDiscordText(%q) = %q, want %q", raw, got, want)
+	}
+
+	if got2 := SanitizeDiscordText("すごい！！！ ほんと？？？ えっ⁉️❓ <:zunda:123456>"); got2 != "すごい！ ほんと？ えっ！？ zunda" {
+		t.Fatalf("unexpected punctuation/custom-emoji sanitize: %q", got2)
+	}
+
+	emojiOnly := "👍 🎉 🇯🇵 ☀️ ➡️ ⌚ 🤷‍♂️ 🏃🏽‍♀️"
+	sanitizedEmpty := SanitizeDiscordText(emojiOnly)
+	if sanitizedEmpty != "" {
+		t.Fatalf("expected empty sanitized text for emoji-only input, got %q", sanitizedEmpty)
+	}
+	if chunks := ChunkText(sanitizedEmpty, DefaultMaxChunkRunes); chunks != nil {
+		t.Fatalf("expected nil chunks for emoji-only input, got %#v", chunks)
+	}
+}
+
+func TestWakeupGateAwakeTTLAndRetryOnSleepingQuery(t *testing.T) {
+	var (
+		versionCalls atomic.Int32
+		queryCalls   atomic.Int32
+		queryMode    atomic.Int32 // 0: 200 OK, 1: 503 once then 200, 2: 400 Bad Request
+		nowOffsetNs  atomic.Int64
+	)
+
+	baseTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		return baseTime.Add(time.Duration(nowOffsetNs.Load()))
+	}
+
+	wav := makeTestWAV48kStereo(100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/version":
+			versionCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.25.1"`))
+		case r.Method == http.MethodPost && r.URL.Path == "/audio_query":
+			queryCalls.Add(1)
+			switch queryMode.Load() {
+			case 1:
+				if queryMode.CompareAndSwap(1, 0) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("sleeping"))
+					return
+				}
+			case 2:
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("bad request"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"speedScale":1.0}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/synthesis":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wav)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		_ = st.Close(ctx)
+	}()
+
+	gate := NewWakeupGate(
+		srv.URL,
+		nil,
+		WithWakeupAwakeTTL(5*time.Minute),
+		WithWakeupClock(nowFn),
+		WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second),
+	)
+	vv := NewVoicevoxClient(srv.URL, gate, st, nil, WithOpusEncoder(&fakeOpusEncoder{}))
+
+	// 1. Cold first request probes GET /version once.
+	if _, hit, err := vv.Synthesize(ctx, "はじめまして", 3, 1.0, DefaultVolumePercent); err != nil || hit {
+		t.Fatalf("first synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 1 || queryCalls.Load() != 1 {
+		t.Fatalf("after 1st call: version=%d query=%d, want 1/1", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 2. Cache-miss synthesis within 5m TTL skips GET /version.
+	nowOffsetNs.Store(int64(2 * time.Minute))
+	if _, hit, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0, DefaultVolumePercent); err != nil || hit {
+		t.Fatalf("second synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 1 || queryCalls.Load() != 2 {
+		t.Fatalf("within TTL: version=%d query=%d, want 1/2", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 3. After TTL expires (>= 5m), EnsureAwake probes GET /version again.
+	nowOffsetNs.Store(int64(8 * time.Minute))
+	if _, hit, err := vv.Synthesize(ctx, "こんばんは", 3, 1.0, DefaultVolumePercent); err != nil || hit {
+		t.Fatalf("third synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 2 || queryCalls.Load() != 3 {
+		t.Fatalf("after TTL expiry: version=%d query=%d, want 2/3", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 4. Container sleeps early within TTL -> /audio_query 503 triggers MarkPossiblySleeping + EnsureAwake + retry once.
+	nowOffsetNs.Store(int64(9 * time.Minute))
+	queryMode.Store(1)
+	if _, hit, err := vv.Synthesize(ctx, "おやすみ", 3, 1.0, DefaultVolumePercent); err != nil || hit {
+		t.Fatalf("fourth synthesis retry failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 3 || queryCalls.Load() != 5 {
+		t.Fatalf("after 503 recovery: version=%d query=%d, want 3/5", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 5. Non-retryable 400 error does NOT trigger wakeup probe or retry.
+	queryMode.Store(2)
+	if _, _, err := vv.Synthesize(ctx, "エラー", 3, 1.0, DefaultVolumePercent); err == nil {
+		t.Fatal("expected error on 400 Bad Request")
+	}
+	if versionCalls.Load() != 3 || queryCalls.Load() != 6 {
+		t.Fatalf("after non-retryable 400: version=%d query=%d, want 3/6", versionCalls.Load(), queryCalls.Load())
+	}
+}
+
+type capturingOpusEncoder struct {
+	fakeOpusEncoder
+	lastPCM []byte
+}
+
+func (e *capturingOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
+	e.lastPCM = append([]byte(nil), pcm...)
+	return e.fakeOpusEncoder.EncodePCM48kStereo(pcm)
+}
+
+func TestScalePCM16LEAndVolumeGain(t *testing.T) {
+	cases := []struct {
+		pct  int
+		want float64
+	}{
+		{100, 0.40},
+		{200, 0.80},
+		{10, 0.04},
+		{0, 0.40},
+		{5, 0.40},
+		{250, 0.40},
+	}
+	for _, tc := range cases {
+		got := EffectiveVolumeGain(tc.pct)
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("EffectiveVolumeGain(%d) = %v, want %v", tc.pct, got, tc.want)
+		}
+	}
+
+	in := make([]byte, 4)
+	pos10k, neg10k := int16(10000), int16(-10000)
+	binary.LittleEndian.PutUint16(in[0:2], uint16(pos10k))
+	binary.LittleEndian.PutUint16(in[2:4], uint16(neg10k))
+
+	scaled := ScalePCM16LE(in, 0.40)
+	s0 := int16(binary.LittleEndian.Uint16(scaled[0:2]))
+	s1 := int16(binary.LittleEndian.Uint16(scaled[2:4]))
+	if s0 != 4000 || s1 != -4000 {
+		t.Fatalf("ScalePCM16LE(0.40) got [%d, %d], want [4000, -4000]", s0, s1)
+	}
+
+	loud := make([]byte, 4)
+	pos30k, neg30k := int16(30000), int16(-30000)
+	binary.LittleEndian.PutUint16(loud[0:2], uint16(pos30k))
+	binary.LittleEndian.PutUint16(loud[2:4], uint16(neg30k))
+
+	clamped := ScalePCM16LE(loud, 2.0)
+	c0 := int16(binary.LittleEndian.Uint16(clamped[0:2]))
+	c1 := int16(binary.LittleEndian.Uint16(clamped[2:4]))
+	if c0 != math.MaxInt16 || c1 != math.MinInt16 {
+		t.Fatalf("ScalePCM16LE clamp got [%d, %d], want [%d, %d]", c0, c1, math.MaxInt16, math.MinInt16)
+	}
+
+	muted := ScalePCM16LE(loud, 0)
+	if !bytes.Equal(muted, make([]byte, 4)) {
+		t.Fatalf("ScalePCM16LE(0) expected silence, got %x", muted)
+	}
+}
+
+func TestSynthesizeVolumeScalingAndCacheIsolation(t *testing.T) {
+	var synthCalls atomic.Int32
+	wav := makeTestWAV48kStereo(4)
+	// Write non-zero 16-bit PCM sample (+10000 / -10000) into the first frame.
+	pos10k, neg10k := int16(10000), int16(-10000)
+	binary.LittleEndian.PutUint16(wav[44:46], uint16(pos10k))
+	binary.LittleEndian.PutUint16(wav[46:48], uint16(neg10k))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.25.1"`))
+		case "/audio_query":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"speedScale":1.0}`))
+		case "/synthesis":
+			synthCalls.Add(1)
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wav)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close(ctx) }()
+
+	enc := &capturingOpusEncoder{}
+	gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
+	vv := NewVoicevoxClient(srv.URL, gate, st, nil, WithOpusEncoder(enc))
+
+	// 1. Default 100% scales 10000 -> 4000 (0.40 base gain).
+	blob100, hit1, err := vv.Synthesize(ctx, "音量テスト", 3, 1.0, 100)
+	if err != nil || hit1 || len(blob100) == 0 {
+		t.Fatalf("100%% synthesis failed: hit=%v err=%v", hit1, err)
+	}
+	if got := int16(binary.LittleEndian.Uint16(enc.lastPCM[0:2])); got != 4000 {
+		t.Fatalf("expected 100%% scaled sample 4000, got %d", got)
+	}
+
+	// 2. 150% must miss cache and scale 10000 -> 6000 (0.60 gain).
+	if _, hit2, err := vv.Synthesize(ctx, "音量テスト", 3, 1.0, 150); err != nil || hit2 {
+		t.Fatalf("150%% synthesis expected miss & success: hit=%v err=%v", hit2, err)
+	}
+	if got := int16(binary.LittleEndian.Uint16(enc.lastPCM[0:2])); got != 6000 {
+		t.Fatalf("expected 150%% scaled sample 6000, got %d", got)
+	}
+	if synthCalls.Load() != 2 {
+		t.Fatalf("expected 2 VOICEVOX /synthesis calls, got %d", synthCalls.Load())
+	}
+
+	// 3. Repeating 100% must hit cache cleanly without calling VOICEVOX.
+	blob100Again, hit3, err := vv.Synthesize(ctx, "音量テスト", 3, 1.0, 100)
+	if err != nil || !hit3 || !bytes.Equal(blob100, blob100Again) {
+		t.Fatalf("expected cache hit for 100%%: hit=%v err=%v", hit3, err)
+	}
+	if synthCalls.Load() != 2 {
+		t.Fatalf("cache hit must not call /synthesis, got %d", synthCalls.Load())
 	}
 }

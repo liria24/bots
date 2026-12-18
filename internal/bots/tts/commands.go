@@ -26,56 +26,65 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 
 	minSpeed := 0.5
 	maxSpeed := 2.0
+	minVolume := speech.MinVolumePercent
+	maxVolume := speech.MaxVolumePercent
 
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
-			Name:        "tts",
-			Description: "VC 読み上げ操作（オーナー専用）",
+			Name:        "join",
+			Description: "現在参加中のボイスチャンネルへ接続し、テキストチャットを読み上げます",
 			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "join",
-					Description: "現在参加中のボイスチャンネルへ接続し、テキストチャットを読み上げます",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionChannel{
-							Name:         "text_channel",
-							Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
-							Required:     false,
-							ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
-						},
-					},
+				discord.ApplicationCommandOptionChannel{
+					Name:         "text_channel",
+					Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
+					Required:     false,
+					ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "leave",
-					Description: "ボイスチャンネルから切断します",
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "leave",
+			Description: "ボイスチャンネルから切断します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "skip",
+			Description: "現在再生中・待機中の読み上げをスキップします",
+		},
+		discord.SlashCommandCreate{
+			Name:        "voice",
+			Description: "話者スタイルを変更します（0.vvm ずんだもん基本4種）",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{
+					Name:        "style",
+					Description: "話者スタイル",
+					Required:    true,
+					Choices:     styleChoices,
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "skip",
-					Description: "現在再生中・待機中の読み上げをスキップします",
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "speed",
+			Description: "読み上げ速度を変更します (0.5〜2.0)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionFloat{
+					Name:        "rate",
+					Description: "速度倍率 (0.5〜2.0)",
+					Required:    true,
+					MinValue:    &minSpeed,
+					MaxValue:    &maxSpeed,
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "voice",
-					Description: "話者スタイルを変更します（0.vvm ずんだもん基本4種）",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionInt{
-							Name:        "style",
-							Description: "話者スタイル",
-							Required:    true,
-							Choices:     styleChoices,
-						},
-					},
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "speed",
-					Description: "読み上げ速度を変更します (0.5〜2.0)",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionFloat{
-							Name:        "rate",
-							Description: "速度倍率 (0.5〜2.0)",
-							Required:    true,
-							MinValue:    &minSpeed,
-							MaxValue:    &maxSpeed,
-						},
-					},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "volume",
+			Description: "読み上げ音量を変更します (10%〜200%、標準100%)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{
+					Name:        "percent",
+					Description: "音量パーセント (10〜200、標準: 100)",
+					Required:    true,
+					MinValue:    &minVolume,
+					MaxValue:    &maxVolume,
 				},
 			},
 		},
@@ -98,21 +107,21 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 
 	switch data.CommandName() {
-	case "tts":
-		b.handleTTSCommand(e, data)
+	case "join", "leave", "skip", "voice", "speed", "volume":
+		b.handleTTSCommand(e, data, data.CommandName())
 	case "help":
 		embed := discord.NewEmbed().
 			WithTitle("🗣️ TTS Voice Reader Help").
 			WithDescription("VOICEVOX（0.vvm ずんだもん基本4スタイル）+ DAVE E2EE 読み上げ Bot").
 			WithColor(0x22C55E).
-			AddField("`/tts join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
-			AddField("`/tts leave` / `skip`", "切断または読み上げスキップを行います。", false).
-			AddField("`/tts voice` / `speed`", "話者スタイル（3/1/7/5）と速度（0.5〜2.0）を設定します。", false)
+			AddField("`/join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
+			AddField("`/leave` / `/skip`", "切断または読み上げスキップを行います。", false).
+			AddField("`/voice` / `/speed` / `/volume`", "話者スタイル（3/1/7/5）、速度（0.5〜2.0）、音量（10〜200%、標準100%）を設定します。", false)
 		_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 	}
 }
 
-func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string) {
 	if err := e.DeferCreateMessage(true); err != nil {
 		return
 	}
@@ -120,16 +129,12 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 	defer cancel()
 
 	guildID := *e.GuildID()
-	sub := ""
-	if data.SubCommandName != nil {
-		sub = *data.SubCommandName
-	}
 
-	switch sub {
+	switch action {
 	case "join":
 		vs, ok := e.Client().Caches.VoiceState(guildID, e.User().ID)
 		if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-			b.editDeferred(e, "⚠️ 先にボイスチャンネルへ参加してから `/tts join` を実行してください。")
+			b.editDeferred(e, "⚠️ 先にボイスチャンネルへ参加してから `/join` を実行してください。")
 			return
 		}
 		vcID := *vs.ChannelID
@@ -219,6 +224,24 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("✅ 読み上げ速度を `%.2fx` に設定しました。", rate))
+
+	case "volume":
+		percent := data.Int("percent")
+		if percent < speech.MinVolumePercent || percent > speech.MaxVolumePercent {
+			b.editDeferred(e, fmt.Sprintf("⚠️ 音量は `%d` 〜 `%d` (%%) の範囲で指定してください。", speech.MinVolumePercent, speech.MaxVolumePercent))
+			return
+		}
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			return
+		}
+		cfg.VolumePercent = percent
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の保存に失敗しました: %v", err))
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("🔊 このサーバーの読み上げ音量を `%d%%` に設定しました（標準: 100%%）。", percent))
 	}
 }
 

@@ -285,7 +285,7 @@ func BuildItemEmbed(source ItemSource, item CatalogItem, channelIsNSFW bool, ima
 	if showImg && item.ThumbnailURL != "" {
 		embed = embed.WithImage(item.ThumbnailURL)
 	} else if suppressedReason == "nsfw_caution" {
-		embed = embed.WithFooter("※ 安全保護のためサムネイル画像を非表示にしています（NSFWチャンネルまたは /vrc-items mode で変更可）", "")
+		embed = embed.WithFooter("※ 安全保護のためサムネイル画像を非表示にしています（NSFWチャンネルまたは /mode で変更可）", "")
 	}
 	return embed
 }

@@ -358,11 +358,11 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	res, err := s.onboarding.HandleOAuthCallback(r.Context(), code)
 	if err != nil {
 		if errors.Is(err, vrcitems.ErrUnsupportedChannelType) {
-			s.renderCallbackHTML(w, http.StatusBadRequest, "チャンネル種別エラー", "テキストチャンネル以外は選択できません", "Forum / Media / Voice チャンネルは通知先として指定できません。Discord 上のセットアップカードまたは `/vrc-items setup` からテキスト／アナウンスチャンネルを再選択してください。")
+			s.renderCallbackHTML(w, http.StatusBadRequest, "チャンネル種別エラー", "テキストチャンネル以外は選択できません", "Forum / Media / Voice チャンネルは通知先として指定できません。Discord 上のセットアップカードまたは `/setup` からテキスト／アナウンスチャンネルを再選択してください。")
 			return
 		}
 		s.logger.Error("vrc-items oauth callback failed", slog.Any("err", err))
-		s.renderCallbackHTML(w, http.StatusBadGateway, "登録エラー", "連携処理中にエラーが発生しました", "しばらく待ってからサーバー上で `/vrc-items setup` を実行してください。")
+		s.renderCallbackHTML(w, http.StatusBadGateway, "登録エラー", "連携処理中にエラーが発生しました", "しばらく待ってからサーバー上で `/setup` を実行してください。")
 		return
 	}
 

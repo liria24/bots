@@ -239,7 +239,7 @@ func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 
 // EnqueueText chunks raw message content (<=100 runes) and queues utterances for the guild
 // ONLY if the bot is connected and monitoring textChannelID.
-func (p *Pipeline) EnqueueText(guildID, textChannelID snowflake.ID, rawText string, styleID int, speedScale float64, maxChunkRunes int) (int, error) {
+func (p *Pipeline) EnqueueText(guildID, textChannelID snowflake.ID, rawText string, styleID int, speedScale float64, volumePercent int, maxChunkRunes int) (int, error) {
 	p.mu.Lock()
 	sess, ok := p.sessions[guildID]
 	var monitoredCh snowflake.ID
@@ -256,12 +256,14 @@ func (p *Pipeline) EnqueueText(guildID, textChannelID snowflake.ID, rawText stri
 	if len(chunks) == 0 {
 		return 0, nil
 	}
+	volPct := NormalizeVolumePercent(volumePercent)
 	enqueued := 0
 	for _, c := range chunks {
 		if err := sess.queue.Push(UtteranceTask{
-			Text:       c,
-			StyleID:    styleID,
-			SpeedScale: speedScale,
+			Text:          c,
+			StyleID:       styleID,
+			SpeedScale:    speedScale,
+			VolumePercent: volPct,
 		}); err != nil {
 			return enqueued, err
 		}
@@ -448,7 +450,7 @@ func (p *Pipeline) runSessionWorker(ctx context.Context, sess *guildSession) {
 }
 
 func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task UtteranceTask) error {
-	opusBlob, cacheHit, err := p.synth.Synthesize(ctx, task.Text, task.StyleID, task.SpeedScale)
+	opusBlob, cacheHit, err := p.synth.Synthesize(ctx, task.Text, task.StyleID, task.SpeedScale, task.VolumePercent)
 	if err != nil {
 		return fmt.Errorf("synthesize: %w", err)
 	}

@@ -60,82 +60,43 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 			},
 		},
 		discord.SlashCommandCreate{
-			Name:        "notify",
-			Description: "マルチサービス通知ルーティングとテスト送信",
+			Name:        "whoami",
+			Description: "あなたの権限レベルと管理可能なサービス一覧を確認します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "route",
+			Description: "通知ルートを管理します",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "whoami",
-					Description: "あなたの権限レベルと管理可能なサービス一覧を確認します",
-				},
-				discord.ApplicationCommandOptionSubCommandGroup{
-					Name:        "route",
-					Description: "通知ルートを管理します",
-					Options: []discord.ApplicationCommandOptionSubCommand{
-						{
-							Name:        "add",
-							Description: "サービス通知の送信先チャンネルを登録します",
-							Options: []discord.ApplicationCommandOption{
-								discord.ApplicationCommandOptionString{
-									Name:        "service",
-									Description: "サービスID (例: avatio, *)",
-									Required:    true,
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "topic",
-									Description: "トピック名 (例: feedback, *)",
-									Required:    true,
-								},
-								discord.ApplicationCommandOptionChannel{
-									Name:         "channel",
-									Description:  "送信先チャンネル",
-									Required:     true,
-									ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews},
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "webhook_url",
-									Description: "相乗りチャンネル用の任意 Webhook URL",
-									Required:    false,
-								},
-							},
+					Name:        "add",
+					Description: "サービス通知の送信先チャンネルを登録します",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "service",
+							Description: "サービスID (例: avatio, *)",
+							Required:    true,
 						},
-						{
-							Name:        "remove",
-							Description: "通知ルートを削除します",
-							Options: []discord.ApplicationCommandOption{
-								discord.ApplicationCommandOptionString{
-									Name:        "service",
-									Description: "サービスID",
-									Required:    true,
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "topic",
-									Description: "トピック名",
-									Required:    true,
-								},
-								discord.ApplicationCommandOptionChannel{
-									Name:         "channel",
-									Description:  "削除対象チャンネル（省略時は同サーバー内の該当ルート全削除）",
-									Required:     false,
-									ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews},
-								},
-							},
+						discord.ApplicationCommandOptionString{
+							Name:        "topic",
+							Description: "トピック名 (例: feedback, *)",
+							Required:    true,
 						},
-						{
-							Name:        "list",
-							Description: "設定されている通知ルート一覧を表示します",
-							Options: []discord.ApplicationCommandOption{
-								discord.ApplicationCommandOptionString{
-									Name:        "service",
-									Description: "サービスIDで絞り込み",
-									Required:    false,
-								},
-							},
+						discord.ApplicationCommandOptionChannel{
+							Name:         "channel",
+							Description:  "送信先チャンネル",
+							Required:     true,
+							ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews},
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "webhook_url",
+							Description: "相乗りチャンネル用の任意 Webhook URL",
+							Required:    false,
 						},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "test",
-					Description: "テスト通知をキューに投入します",
+					Name:        "remove",
+					Description: "通知ルートを削除します",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
 							Name:        "service",
@@ -147,7 +108,40 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 							Description: "トピック名",
 							Required:    true,
 						},
+						discord.ApplicationCommandOptionChannel{
+							Name:         "channel",
+							Description:  "削除対象チャンネル（省略時は同サーバー内の該当ルート全削除）",
+							Required:     false,
+							ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews},
+						},
 					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "設定されている通知ルート一覧を表示します",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "service",
+							Description: "サービスIDで絞り込み",
+							Required:    false,
+						},
+					},
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "test",
+			Description: "テスト通知をキューに投入します",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "service",
+					Description: "サービスID",
+					Required:    true,
+				},
+				discord.ApplicationCommandOptionString{
+					Name:        "topic",
+					Description: "トピック名",
+					Required:    true,
 				},
 			},
 		},
@@ -173,8 +167,12 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	switch data.CommandName() {
 	case "status":
 		b.handleStatusCommand(e, data)
-	case "notify":
-		b.handleNotifyCommand(e, data)
+	case "whoami":
+		b.handleWhoamiCommand(e)
+	case "route":
+		b.handleRouteCommand(e, data)
+	case "test":
+		b.handleTestCommand(e, data)
 	case "help":
 		b.handleHelpCommand(e)
 	default:
@@ -256,193 +254,197 @@ func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate,
 	}
 }
 
-func (b *Bot) handleNotifyCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+func (b *Bot) handleWhoamiCommand(e *events.ApplicationCommandInteractionCreate) {
 	if err := e.DeferCreateMessage(true); err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	group := ""
-	if data.SubCommandGroupName != nil {
-		group = *data.SubCommandGroupName
+	isOwner, grants, err := b.authz.ListAuthorizedServices(ctx, e.User().ID)
+	if err != nil {
+		b.editDeferred(e, fmt.Sprintf("権限情報の取得に失敗しました: %v", err))
+		return
 	}
+	tierLabel := "権限なし (Guest)"
+	if isOwner {
+		tierLabel = "Tier 1: Application Owner (全サービス・グローバルルート管理可能)"
+	} else if len(grants) > 0 {
+		tierLabel = "Tier 2: Service Admin (担当サービス管理可能)"
+	}
+	var lines []string
+	if len(grants) > 0 {
+		for _, g := range grants {
+			lines = append(lines, fmt.Sprintf("- `%s` (rev %d, lease <t:%d:R>)", g.ServiceID, g.Revision, g.LeaseExpiresAt.Unix()))
+		}
+	} else if isOwner {
+		lines = append(lines, "- 全サービス (`*`)")
+	} else {
+		lines = append(lines, "- なし（連携されたサービスの管理画面で Discord をリンクしてください）")
+	}
+	b.editDeferred(e, fmt.Sprintf("**権限ティア**: %s\n**管理可能サービス**:\n%s", tierLabel, strings.Join(lines, "\n")))
+}
+
+func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	sub := ""
 	if data.SubCommandName != nil {
 		sub = *data.SubCommandName
 	}
 
-	if group == "" && sub == "whoami" {
-		isOwner, grants, err := b.authz.ListAuthorizedServices(ctx, e.User().ID)
-		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("権限情報の取得に失敗しました: %v", err))
+	switch sub {
+	case "add":
+		svc := strings.TrimSpace(data.String("service"))
+		topic := strings.TrimSpace(data.String("topic"))
+		ch := data.Channel("channel")
+		if ch.Type != discord.ChannelTypeGuildText && ch.Type != discord.ChannelTypeGuildNews {
+			b.editDeferred(e, "⚠️ テキストチャンネルまたはアナウンスチャンネルを指定してください。")
 			return
 		}
-		tierLabel := "権限なし (Guest)"
-		if isOwner {
-			tierLabel = "Tier 1: Application Owner (全サービス・グローバルルート管理可能)"
-		} else if len(grants) > 0 {
-			tierLabel = "Tier 2: Service Admin (担当サービス管理可能)"
+		_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
+		if err != nil || !allowed {
+			b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを管理する権限がありません。", svc))
+			return
 		}
-		var lines []string
-		if len(grants) > 0 {
-			for _, g := range grants {
-				lines = append(lines, fmt.Sprintf("- `%s` (rev %d, lease <t:%d:R>)", g.ServiceID, g.Revision, g.LeaseExpiresAt.Unix()))
-			}
-		} else if isOwner {
-			lines = append(lines, "- 全サービス (`*`)")
-		} else {
-			lines = append(lines, "- なし（連携されたサービスの管理画面で Discord をリンクしてください）")
+		member := e.Member()
+		if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+			b.editDeferred(e, "⛔ ルート先のサーバーで `サーバー管理 (ManageGuild)` 権限が必要です。")
+			return
 		}
-		b.editDeferred(e, fmt.Sprintf("**権限ティア**: %s\n**管理可能サービス**:\n%s", tierLabel, strings.Join(lines, "\n")))
-		return
-	}
-
-	if group == "route" {
-		switch sub {
-		case "add":
-			svc := strings.TrimSpace(data.String("service"))
-			topic := strings.TrimSpace(data.String("topic"))
-			ch := data.Channel("channel")
-			if ch.Type != discord.ChannelTypeGuildText && ch.Type != discord.ChannelTypeGuildNews {
-				b.editDeferred(e, "⚠️ テキストチャンネルまたはアナウンスチャンネルを指定してください。")
+		if svc != "*" {
+			if _, ok := b.registry.LookupByID(svc); !ok {
+				b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
 				return
 			}
-			_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
-			if err != nil || !allowed {
-				b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを管理する権限がありません。", svc))
-				return
-			}
-			member := e.Member()
-			if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
-				b.editDeferred(e, "⛔ ルート先のサーバーで `サーバー管理 (ManageGuild)` 権限が必要です。")
-				return
-			}
-			if svc != "*" {
-				if _, ok := b.registry.LookupByID(svc); !ok {
-					b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
-					return
-				}
-			}
-			var webhookID, webhookToken string
-			if rawWH, ok := data.OptString("webhook_url"); ok && strings.TrimSpace(rawWH) != "" {
-				wid, wtok, wErr := parseDiscordWebhookURL(rawWH)
-				if wErr != nil {
-					b.editDeferred(e, fmt.Sprintf("⚠️ webhook_url が不正です: %v", wErr))
-					return
-				}
-				webhookID = wid
-				webhookToken = wtok
-			}
-
-			guildID := *e.GuildID()
-			saved, err := b.store.UpsertNotificationRoute(ctx, store.NotificationRoute{
-				ServiceID:    svc,
-				Topic:        topic,
-				GuildID:      guildID.String(),
-				ChannelID:    ch.ID.String(),
-				WebhookID:    webhookID,
-				WebhookToken: webhookToken,
-				CreatedBy:    e.User().ID.String(),
-			})
-			if err != nil {
-				b.editDeferred(e, fmt.Sprintf("ルート登録に失敗しました: %v", err))
-				return
-			}
-			whNote := ""
-			if saved.WebhookID != "" {
-				whNote = "（Webhook ペルソナ配信有効）"
-			}
-			b.editDeferred(e, fmt.Sprintf("✅ 通知ルートを登録しました: `%s` / `%s` → <#%s> %s", saved.ServiceID, saved.Topic, saved.ChannelID, whNote))
-
-		case "remove":
-			svc := strings.TrimSpace(data.String("service"))
-			topic := strings.TrimSpace(data.String("topic"))
-			_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
-			if err != nil || !allowed {
-				b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを削除する権限がありません。", svc))
-				return
-			}
-			member := e.Member()
-			if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
-				b.editDeferred(e, "⛔ サーバー管理権限が必要です。")
-				return
-			}
-			chID := ""
-			if ch, ok := data.OptChannel("channel"); ok {
-				chID = ch.ID.String()
-			}
-			n, err := b.store.DeleteNotificationRoute(ctx, svc, topic, e.GuildID().String(), chID)
-			if err != nil {
-				b.editDeferred(e, fmt.Sprintf("ルート削除に失敗しました: %v", err))
-				return
-			}
-			b.editDeferred(e, fmt.Sprintf("🗑️ %d 件の通知ルートを削除しました (`%s` / `%s`)。", n, svc, topic))
-
-		case "list":
-			svcFilter, _ := data.OptString("service")
-			svcFilter = strings.TrimSpace(svcFilter)
-			isOwner := b.authz.IsOwner(e.User().ID)
-			if svcFilter != "" {
-				_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, svcFilter)
-				if !allowed {
-					b.editDeferred(e, "⛔ 指定したサービスを参照する権限がありません。")
-					return
-				}
-			}
-			routes, err := b.store.ListNotificationRoutes(ctx, svcFilter)
-			if err != nil {
-				b.editDeferred(e, fmt.Sprintf("ルート取得に失敗しました: %v", err))
-				return
-			}
-			var lines []string
-			for _, r := range routes {
-				if !isOwner {
-					_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, r.ServiceID)
-					if !allowed {
-						continue
-					}
-				}
-				wh := ""
-				if r.WebhookID != "" {
-					wh = " [webhook]"
-				}
-				lines = append(lines, fmt.Sprintf("- `%s` / `%s` → <#%s>%s", r.ServiceID, r.Topic, r.ChannelID, wh))
-			}
-			if len(lines) == 0 {
-				b.editDeferred(e, "閲覧可能な通知ルートはありません。")
-				return
-			}
-			b.editDeferred(e, "**通知ルート一覧**:\n"+strings.Join(lines, "\n"))
 		}
-		return
-	}
+		var webhookID, webhookToken string
+		if rawWH, ok := data.OptString("webhook_url"); ok && strings.TrimSpace(rawWH) != "" {
+			wid, wtok, wErr := parseDiscordWebhookURL(rawWH)
+			if wErr != nil {
+				b.editDeferred(e, fmt.Sprintf("⚠️ webhook_url が不正です: %v", wErr))
+				return
+			}
+			webhookID = wid
+			webhookToken = wtok
+		}
 
-	if group == "" && sub == "test" {
+		guildID := *e.GuildID()
+		saved, err := b.store.UpsertNotificationRoute(ctx, store.NotificationRoute{
+			ServiceID:    svc,
+			Topic:        topic,
+			GuildID:      guildID.String(),
+			ChannelID:    ch.ID.String(),
+			WebhookID:    webhookID,
+			WebhookToken: webhookToken,
+			CreatedBy:    e.User().ID.String(),
+		})
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("ルート登録に失敗しました: %v", err))
+			return
+		}
+		whNote := ""
+		if saved.WebhookID != "" {
+			whNote = "（Webhook ペルソナ配信有効）"
+		}
+		b.editDeferred(e, fmt.Sprintf("✅ 通知ルートを登録しました: `%s` / `%s` → <#%s> %s", saved.ServiceID, saved.Topic, saved.ChannelID, whNote))
+
+	case "remove":
 		svc := strings.TrimSpace(data.String("service"))
 		topic := strings.TrimSpace(data.String("topic"))
 		_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
 		if err != nil || !allowed {
-			b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のテスト通知を送信する権限がありません。", svc))
+			b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを削除する権限がありません。", svc))
 			return
 		}
-		profile, ok := b.registry.LookupByID(svc)
-		if !ok {
-			b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
+		member := e.Member()
+		if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+			b.editDeferred(e, "⛔ サーバー管理権限が必要です。")
 			return
 		}
-		jobID, err := b.dispatcher.Enqueue(profile, NotificationPayload{
-			Topic:    topic,
-			Severity: "info",
-			Title:    "テスト通知",
-			Body:     fmt.Sprintf("<@%s> から `/notify test` によりキュー投入されました。", e.User().ID.String()),
-		})
+		chID := ""
+		if ch, ok := data.OptChannel("channel"); ok {
+			chID = ch.ID.String()
+		}
+		n, err := b.store.DeleteNotificationRoute(ctx, svc, topic, e.GuildID().String(), chID)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("❌ テスト通知のキュー投入に失敗しました: %v", err))
+			b.editDeferred(e, fmt.Sprintf("ルート削除に失敗しました: %v", err))
 			return
 		}
-		b.editDeferred(e, fmt.Sprintf("✅ テスト通知をキューへ積みました (`%s`)。", jobID))
+		b.editDeferred(e, fmt.Sprintf("🗑️ %d 件の通知ルートを削除しました (`%s` / `%s`)。", n, svc, topic))
+
+	case "list":
+		svcFilter, _ := data.OptString("service")
+		svcFilter = strings.TrimSpace(svcFilter)
+		isOwner := b.authz.IsOwner(e.User().ID)
+		if svcFilter != "" {
+			_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, svcFilter)
+			if !allowed {
+				b.editDeferred(e, "⛔ 指定したサービスを参照する権限がありません。")
+				return
+			}
+		}
+		routes, err := b.store.ListNotificationRoutes(ctx, svcFilter)
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("ルート取得に失敗しました: %v", err))
+			return
+		}
+		var lines []string
+		for _, r := range routes {
+			if !isOwner {
+				_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, r.ServiceID)
+				if !allowed {
+					continue
+				}
+			}
+			wh := ""
+			if r.WebhookID != "" {
+				wh = " [webhook]"
+			}
+			lines = append(lines, fmt.Sprintf("- `%s` / `%s` → <#%s>%s", r.ServiceID, r.Topic, r.ChannelID, wh))
+		}
+		if len(lines) == 0 {
+			b.editDeferred(e, "閲覧可能な通知ルートはありません。")
+			return
+		}
+		b.editDeferred(e, "**通知ルート一覧**:\n"+strings.Join(lines, "\n"))
 	}
+}
+
+func (b *Bot) handleTestCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	svc := strings.TrimSpace(data.String("service"))
+	topic := strings.TrimSpace(data.String("topic"))
+	_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
+	if err != nil || !allowed {
+		b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のテスト通知を送信する権限がありません。", svc))
+		return
+	}
+	profile, ok := b.registry.LookupByID(svc)
+	if !ok {
+		b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
+		return
+	}
+	jobID, err := b.dispatcher.Enqueue(profile, NotificationPayload{
+		Topic:    topic,
+		Severity: "info",
+		Title:    "テスト通知",
+		Body:     fmt.Sprintf("<@%s> から `/test` によりキュー投入されました。", e.User().ID.String()),
+	})
+	if err != nil {
+		b.editDeferred(e, fmt.Sprintf("❌ テスト通知のキュー投入に失敗しました: %v", err))
+		return
+	}
+	b.editDeferred(e, fmt.Sprintf("✅ テスト通知をキューへ積みました (`%s`)。", jobID))
 }
 
 func (b *Bot) handleHelpCommand(e *events.ApplicationCommandInteractionCreate) {
@@ -450,9 +452,9 @@ func (b *Bot) handleHelpCommand(e *events.ApplicationCommandInteractionCreate) {
 		WithTitle("📚 Liria Notification Hub").
 		WithDescription("マルチサービス通知ハブ（オーナー／認可サービス管理者限定）").
 		WithColor(0x5865F2).
-		AddField("`/notify whoami`", "自身の RBAC 権限ティアと管理可能サービスを表示します。", false).
-		AddField("`/notify route add|remove|list`", "サービス・トピック別の通知チャンネル／Webhook ルートを設定します。", false).
-		AddField("`/notify test`", "指定サービス・トピックのテスト通知を非同期キューへ送信します。", false).
+		AddField("`/whoami`", "自身の RBAC 権限ティアと管理可能サービスを表示します。", false).
+		AddField("`/route add|remove|list`", "サービス・トピック別の通知チャンネル／Webhook ルートを設定します。", false).
+		AddField("`/test`", "指定サービス・トピックのテスト通知を非同期キューへ送信します。", false).
 		AddField("`/status set|history`", "（オーナー限定）Bot ステータスの変更と履歴表示を行います。", false)
 	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 }

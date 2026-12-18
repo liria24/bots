@@ -4,12 +4,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 )
 
 const (
 	ExpectedSampleRate    = 48000
 	ExpectedChannels      = 2
 	ExpectedBitsPerSample = 16
+
+	// DefaultVolumePercent is the standard calibrated guild volume (100% = BaseVolumeGain 0.40).
+	DefaultVolumePercent = 100
+	MinVolumePercent     = 10
+	MaxVolumePercent     = 200
+	// BaseVolumeGain calibrates 100% display volume to 0.40 linear PCM amplitude so VOICEVOX
+	// speech sits comfortably alongside typical Discord voice chat microphones.
+	BaseVolumeGain = 0.40
 )
 
 // ParsePCM48kStereoWAV parses a RIFF/WAVE payload and verifies it contains uncompressed
@@ -84,4 +93,42 @@ func ParsePCM48kStereoWAV(wav []byte) ([]byte, error) {
 		)
 	}
 	return pcmData, nil
+}
+
+// NormalizeVolumePercent clamps invalid or unset volume percentages to DefaultVolumePercent (100).
+func NormalizeVolumePercent(percent int) int {
+	if percent < MinVolumePercent || percent > MaxVolumePercent {
+		return DefaultVolumePercent
+	}
+	return percent
+}
+
+// EffectiveVolumeGain converts a display volume percentage (10..200, default 100)
+// to linear PCM gain anchored at BaseVolumeGain (0.40 at 100%).
+func EffectiveVolumeGain(percent int) float64 {
+	return BaseVolumeGain * (float64(NormalizeVolumePercent(percent)) / 100.0)
+}
+
+// ScalePCM16LE scales signed 16-bit little-endian PCM samples by linear gain with int16 clamping.
+func ScalePCM16LE(pcm []byte, gain float64) []byte {
+	out := make([]byte, len(pcm))
+	if gain == 1.0 {
+		copy(out, pcm)
+		return out
+	}
+	if gain <= 0 {
+		return out
+	}
+	limit := len(pcm) &^ 1
+	for i := 0; i < limit; i += 2 {
+		sample := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
+		scaled := math.Round(float64(sample) * gain)
+		if scaled > math.MaxInt16 {
+			scaled = math.MaxInt16
+		} else if scaled < math.MinInt16 {
+			scaled = math.MinInt16
+		}
+		binary.LittleEndian.PutUint16(out[i:i+2], uint16(int16(scaled)))
+	}
+	return out
 }

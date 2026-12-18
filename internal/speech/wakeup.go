@@ -22,6 +22,7 @@ const (
 	defaultWakeupMaxDelay     = 2 * time.Second
 	defaultWakeupTimeout      = 20 * time.Second
 	defaultIdleConnTimeout    = 15 * time.Second
+	defaultWakeupAwakeTTL     = 5 * time.Minute
 )
 
 var (
@@ -57,6 +58,10 @@ type WakeupGate struct {
 	initialDelay time.Duration
 	maxDelay     time.Duration
 	maxWait      time.Duration
+	awakeTTL     time.Duration
+	nowFn        func() time.Time
+	awakeMu      sync.Mutex
+	lastSuccess  time.Time
 	logger       *slog.Logger
 	sf           singleflight.Group
 }
@@ -88,6 +93,23 @@ func WithWakeupHTTPClient(client *http.Client) WakeupOption {
 	}
 }
 
+// WithWakeupAwakeTTL overrides how long VOICEVOX is assumed awake after a successful request,
+// skipping redundant GET /version probes during active conversations. Non-positive disables caching.
+func WithWakeupAwakeTTL(d time.Duration) WakeupOption {
+	return func(w *WakeupGate) {
+		w.awakeTTL = d
+	}
+}
+
+// WithWakeupClock overrides the clock used for awake-TTL tracking (primarily for tests).
+func WithWakeupClock(now func() time.Time) WakeupOption {
+	return func(w *WakeupGate) {
+		if now != nil {
+			w.nowFn = now
+		}
+	}
+}
+
 // NewWakeupGate creates a cold-start WakeupGate for VOICEVOX.
 func NewWakeupGate(baseURL string, logger *slog.Logger, opts ...WakeupOption) *WakeupGate {
 	if logger == nil {
@@ -99,6 +121,8 @@ func NewWakeupGate(baseURL string, logger *slog.Logger, opts ...WakeupOption) *W
 		initialDelay: defaultWakeupInitialDelay,
 		maxDelay:     defaultWakeupMaxDelay,
 		maxWait:      defaultWakeupTimeout,
+		awakeTTL:     defaultWakeupAwakeTTL,
+		nowFn:        time.Now,
 		logger:       logger.With(slog.String("component", "speech-wakeup")),
 	}
 	for _, opt := range opts {
@@ -109,14 +133,57 @@ func NewWakeupGate(baseURL string, logger *slog.Logger, opts ...WakeupOption) *W
 	return w
 }
 
+// MarkAwake records that VOICEVOX responded successfully just now.
+func (w *WakeupGate) MarkAwake() {
+	now := w.now()
+	w.awakeMu.Lock()
+	w.lastSuccess = now
+	w.awakeMu.Unlock()
+}
+
+// MarkPossiblySleeping clears the cached awake timestamp so the next EnsureAwake probes GET /version.
+func (w *WakeupGate) MarkPossiblySleeping() {
+	w.awakeMu.Lock()
+	w.lastSuccess = time.Time{}
+	w.awakeMu.Unlock()
+}
+
+// IsRecentlyAwake reports whether VOICEVOX responded within awakeTTL.
+func (w *WakeupGate) IsRecentlyAwake() bool {
+	if w.awakeTTL <= 0 {
+		return false
+	}
+	now := w.now()
+	w.awakeMu.Lock()
+	last := w.lastSuccess
+	w.awakeMu.Unlock()
+	if last.IsZero() {
+		return false
+	}
+	return now.Sub(last) < w.awakeTTL
+}
+
+func (w *WakeupGate) now() time.Time {
+	if w.nowFn != nil {
+		return w.nowFn()
+	}
+	return time.Now()
+}
+
 // EnsureAwake probes GET /version with exponential backoff until VOICEVOX responds HTTP 200
 // or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe.
 func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
 	}
+	if w.IsRecentlyAwake() {
+		return nil
+	}
 
 	_, err, _ := w.sf.Do("wakeup", func() (any, error) {
+		if w.IsRecentlyAwake() {
+			return nil, nil
+		}
 		probeCtx, cancel := context.WithTimeout(ctx, w.maxWait)
 		defer cancel()
 
@@ -127,6 +194,7 @@ func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 		for {
 			attempts++
 			if err := w.probeVersion(probeCtx); err == nil {
+				w.MarkAwake()
 				if attempts > 1 {
 					w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
 				}
@@ -177,9 +245,10 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 
 // UtteranceTask represents a queued TTS synthesis/playback item.
 type UtteranceTask struct {
-	Text       string
-	StyleID    int
-	SpeedScale float64
+	Text          string
+	StyleID       int
+	SpeedScale    float64
+	VolumePercent int
 }
 
 // GuildQueue is a per-guild bounded FIFO queue (capacity 32) that buffers incoming chat utterances
@@ -235,7 +304,7 @@ func (q *GuildQueue) Pop() (UtteranceTask, bool) {
 	return item, true
 }
 
-// Clear drops all queued items (used on /tts skip or VC disconnect).
+// Clear drops all queued items (used on /skip or VC disconnect).
 func (q *GuildQueue) Clear() {
 	q.mu.Lock()
 	clear(q.items)

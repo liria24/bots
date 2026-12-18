@@ -271,7 +271,7 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 	}
 
 	confirm := discord.NewMessageCreate().WithContent(
-		fmt.Sprintf("✅ **vrc-items** の通知先を <#%s> に登録しました！\n以後の新着配信は Bot トークン経由で行われます（`/vrc-items mode` で画像表示ポリシーを変更できます）。", channelID.String()),
+		fmt.Sprintf("✅ **vrc-items** の通知先を <#%s> に登録しました！\n以後の新着配信は Bot トークン経由で行われます（`/mode` で画像表示ポリシーを変更できます）。", channelID.String()),
 	)
 	if _, err := rc.CreateMessage(channelID, confirm, rest.WithCtx(ctx)); err != nil {
 		m.logger.Warn("failed to send onboarding confirmation message", slog.String("channel_id", channelID.String()), slog.Any("err", err))

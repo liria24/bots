@@ -23,16 +23,63 @@ var (
 	whitespacePattern  = regexp.MustCompile(`\s+`)
 )
 
-// SanitizeDiscordText cleans Discord-specific formatting (code blocks, URLs, custom emoji, mentions)
-// into natural spoken Japanese text before prosody chunking.
+// SanitizeDiscordText cleans Discord-specific formatting (code blocks, URLs, custom emoji, mentions,
+// Unicode emoji, variation selectors) into natural spoken Japanese text before prosody chunking.
 func SanitizeDiscordText(raw string) string {
 	s := codeBlockPattern.ReplaceAllString(raw, " コード省略 ")
 	s = inlineCodePattern.ReplaceAllString(s, " コード省略 ")
 	s = urlPattern.ReplaceAllString(s, " URL省略 ")
 	s = customEmojiPattern.ReplaceAllString(s, " $1 ")
 	s = mentionPattern.ReplaceAllString(s, " ")
+	s = stripEmojiAndSymbols(s)
 	s = whitespacePattern.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
+}
+
+func stripEmojiAndSymbols(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+
+	var lastWritten rune
+	writeRune := func(r rune) {
+		if (r == '！' || r == '？') && lastWritten == r {
+			return
+		}
+		b.WriteRune(r)
+		lastWritten = r
+	}
+
+	for _, r := range s {
+		switch r {
+		case '❗', '❕', '‼', '⁉':
+			writeRune('！')
+			continue
+		case '❓', '❔':
+			writeRune('？')
+			continue
+		}
+
+		if isStrippedEmojiOrModifier(r) {
+			continue
+		}
+		writeRune(r)
+	}
+
+	return b.String()
+}
+
+func isStrippedEmojiOrModifier(r rune) bool {
+	return (r >= 0xFE00 && r <= 0xFE0F) || // Variation Selectors
+		(r >= 0xE0100 && r <= 0xE01EF) || // Variation Selectors Supplement
+		r == 0x200D || // Zero Width Joiner
+		r == 0x20E3 || // Combining Enclosing Keycap
+		(r >= 0x1F3FB && r <= 0x1F3FF) || // Emoji Skin Tone Modifiers
+		(r >= 0x1F1E6 && r <= 0x1F1FF) || // Regional Indicator Symbols
+		(r >= 0x1F000 && r <= 0x1FAFF) || // Unicode Emoji / Pictographs / Extended-A
+		(r >= 0x2600 && r <= 0x27BF) || // Miscellaneous Symbols & Dingbats
+		(r >= 0x231A && r <= 0x231B) || // Watch / Hourglass
+		(r >= 0x23E9 && r <= 0x23FA) || // Misc Technical Media/Transport Emoji
+		(r >= 0x2B00 && r <= 0x2BFF) // Miscellaneous Symbols and Arrows
 }
 
 // ChunkText sanitizes Discord syntax and splits text into prosody-preserving chunks

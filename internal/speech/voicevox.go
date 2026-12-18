@@ -30,7 +30,7 @@ var ErrUnsupportedStyle = errors.New("speech: speaker style ID is outside the 0.
 
 // Synthesizer synthesizes short text chunks into length-prefixed Opus frame blobs.
 type Synthesizer interface {
-	Synthesize(ctx context.Context, text string, styleID int, speedScale float64) (opusBlob []byte, cacheHit bool, err error)
+	Synthesize(ctx context.Context, text string, styleID int, speedScale float64, volumePercent int) (opusBlob []byte, cacheHit bool, err error)
 }
 
 // VoicevoxClient synthesizes speech via VOICEVOX Engine requesting 48 kHz stereo PCM directly,
@@ -110,17 +110,18 @@ func NewVoicevoxClient(
 }
 
 // CacheKey computes the deterministic SHA-256 cache key for a chunk synthesis request.
-func CacheKey(text string, styleID int, speedScale float64) (cacheKey string, textHash string) {
+func CacheKey(text string, styleID int, speedScale float64, volumePercent int) (cacheKey string, textHash string) {
+	volPct := NormalizeVolumePercent(volumePercent)
 	th := sha256.Sum256([]byte(text))
 	textHash = hex.EncodeToString(th[:])
-	full := sha256.Sum256([]byte(fmt.Sprintf("v1|48k_stereo|%d|%.2f|%s", styleID, speedScale, text)))
+	full := sha256.Sum256([]byte(fmt.Sprintf("v2|48k_stereo|%d|%.2f|vol%d|%s", styleID, speedScale, volPct, text)))
 	cacheKey = hex.EncodeToString(full[:])
 	return cacheKey, textHash
 }
 
 // Synthesize converts a single chunk (strictly <= 100 runes) into 4-byte length-prefixed Opus frames.
 // Cache hits in tts_cache.db return immediately WITHOUT waking VOICEVOX.
-func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID int, speedScale float64) ([]byte, bool, error) {
+func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID int, speedScale float64, volumePercent int) ([]byte, bool, error) {
 	if _, ok := ValidateStyleID(styleID); !ok {
 		return nil, false, fmt.Errorf("%w: got %d", ErrUnsupportedStyle, styleID)
 	}
@@ -134,8 +135,9 @@ func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID in
 	if speedScale < 0.5 || speedScale > 2.0 {
 		speedScale = 1.0
 	}
+	volPct := NormalizeVolumePercent(volumePercent)
 
-	cacheKey, textHash := CacheKey(trimmed, styleID, speedScale)
+	cacheKey, textHash := CacheKey(trimmed, styleID, speedScale, volPct)
 	now := c.nowFn().UTC()
 
 	// Check tts_cache.db FIRST — cache hits play immediately without waking Serverless VOICEVOX.
@@ -156,16 +158,29 @@ func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID in
 
 	queryJSON, err := c.audioQuery(ctx, trimmed, styleID, speedScale)
 	if err != nil {
-		return nil, false, err
+		if _, ok := err.(*retryableWakeupError); ok && c.wakeup != nil {
+			c.wakeup.MarkPossiblySleeping()
+			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+				return nil, false, wakeErr
+			}
+			queryJSON, err = c.audioQuery(ctx, trimmed, styleID, speedScale)
+		}
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	wavBytes, err := c.synthesis(ctx, styleID, queryJSON)
 	if err != nil {
 		return nil, false, err
 	}
+	if c.wakeup != nil {
+		c.wakeup.MarkAwake()
+	}
 	pcm, err := ParsePCM48kStereoWAV(wavBytes)
 	if err != nil {
 		return nil, false, fmt.Errorf("voicevox wav decode: %w", err)
 	}
+	pcm = ScalePCM16LE(pcm, EffectiveVolumeGain(volPct))
 	opusBlob, err := c.encoder.EncodePCM48kStereo(pcm)
 	if err != nil {
 		return nil, false, fmt.Errorf("opus encode: %w", err)
@@ -204,13 +219,23 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("voicevox /audio_query: %w", err)
+		wrapped := fmt.Errorf("voicevox /audio_query: %w", err)
+		if ctx.Err() == nil {
+			return nil, &retryableWakeupError{err: wrapped}
+		}
+		return nil, wrapped
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("voicevox /audio_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("voicevox /audio_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, &retryableWakeupError{err: statusErr}
+		default:
+			return nil, statusErr
+		}
 	}
 
 	var payload map[string]any
@@ -227,6 +252,18 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 		return nil, fmt.Errorf("voicevox encode modified audio_query: %w", err)
 	}
 	return out, nil
+}
+
+type retryableWakeupError struct {
+	err error
+}
+
+func (e *retryableWakeupError) Error() string {
+	return e.err.Error()
+}
+
+func (e *retryableWakeupError) Unwrap() error {
+	return e.err
 }
 
 func (c *VoicevoxClient) synthesis(ctx context.Context, styleID int, queryJSON []byte) ([]byte, error) {

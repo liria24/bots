@@ -186,3 +186,60 @@ func TestParseDiscordWebhookURL(t *testing.T) {
 		t.Fatal("expected non-discord webhook URL rejected")
 	}
 }
+
+func TestLiriaCommandsGuildLockedAndFlattened(t *testing.T) {
+	cmds := buildSlashCommands()
+	if len(cmds) != 5 {
+		t.Fatalf("expected 5 commands (status, whoami, route, test, help), got %d", len(cmds))
+	}
+
+	expectedNames := map[string]bool{
+		"status": false,
+		"whoami": false,
+		"route":  false,
+		"test":   false,
+		"help":   false,
+	}
+	subCmds := make(map[string]map[string]bool)
+
+	for _, cmd := range cmds {
+		sc := cmd.(discord.SlashCommandCreate)
+		if _, known := expectedNames[sc.Name]; !known {
+			t.Fatalf("unexpected top-level command %q", sc.Name)
+		}
+		expectedNames[sc.Name] = true
+		if len(sc.IntegrationTypes) != 1 || sc.IntegrationTypes[0] != discord.ApplicationIntegrationTypeGuildInstall {
+			t.Fatalf("%s must force GuildInstall only", sc.Name)
+		}
+		if len(sc.Contexts) != 1 || sc.Contexts[0] != discord.InteractionContextTypeGuild {
+			t.Fatalf("%s must force Guild context only", sc.Name)
+		}
+		if len(sc.Options) > 0 {
+			m := make(map[string]bool)
+			for _, opt := range sc.Options {
+				if sub, ok := opt.(discord.ApplicationCommandOptionSubCommand); ok {
+					m[sub.Name] = true
+				}
+			}
+			if len(m) > 0 {
+				subCmds[sc.Name] = m
+			}
+		}
+	}
+
+	for name, seen := range expectedNames {
+		if !seen {
+			t.Fatalf("missing expected command %q", name)
+		}
+	}
+	for _, s := range []string{"set", "history"} {
+		if !subCmds["status"][s] {
+			t.Fatalf("status command missing subcommand %q", s)
+		}
+	}
+	for _, s := range []string{"add", "remove", "list"} {
+		if !subCmds["route"][s] {
+			t.Fatalf("route command missing subcommand %q", s)
+		}
+	}
+}

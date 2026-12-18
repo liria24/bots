@@ -222,3 +222,37 @@ func TestTTSAudioCacheLRUEviction(t *testing.T) {
 		t.Fatalf("expected k4 retained, got %+v err=%v", hit, err)
 	}
 }
+
+func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	var version int
+	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("expected schema_migrations version 2, got %d", version)
+	}
+
+	def, err := s.GetTTSGuildSettings(ctx, "guild-new")
+	if err != nil {
+		t.Fatalf("GetTTSGuildSettings default: %v", err)
+	}
+	if def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	def.VolumePercent = 125
+	if err := s.UpsertTTSGuildSettings(ctx, def); err != nil {
+		t.Fatalf("UpsertTTSGuildSettings: %v", err)
+	}
+
+	got, err := s.GetTTSGuildSettings(ctx, "guild-new")
+	if err != nil {
+		t.Fatalf("GetTTSGuildSettings saved: %v", err)
+	}
+	if got.VolumePercent != 125 {
+		t.Fatalf("expected VolumePercent 125, got %d", got.VolumePercent)
+	}
+}
