@@ -1,0 +1,185 @@
+package vrcitems
+
+import (
+	"context"
+	"net/url"
+	"strings"
+	"sync"
+
+	"github.com/liria24/bots/internal/platform/store"
+)
+
+const (
+	ImageModeSafe     = "safe"
+	ImageModeAlways   = "always"
+	ImageModeTextOnly = "text_only"
+)
+
+var nsfwCautionKeywords = []string{
+	"r-18",
+	"r18",
+	"18禁",
+	"成人向け",
+	"アダルト",
+	"nsfw",
+	"erotic",
+	"hentai",
+	"セクシー下着",
+	"露出",
+	"全裸",
+	"裸",
+	"乳首",
+	"局部",
+	"性器",
+	"おっぱい",
+	"下着素体",
+	"えっち",
+	"エロ",
+	"adult only",
+	"lewd",
+	"explicit",
+}
+
+// IsValidImageMode reports whether mode is a valid guild thumbnail policy.
+func IsValidImageMode(mode string) bool {
+	switch mode {
+	case ImageModeSafe, ImageModeAlways, ImageModeTextOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsNSFWWarning checks whether item metadata triggers the pre-moderation R-18 caution guard.
+func IsNSFWWarning(item CatalogItem) bool {
+	if item.IsAdult {
+		return true
+	}
+	var haystack strings.Builder
+	haystack.WriteString(strings.ToLower(item.Title))
+	haystack.WriteByte(' ')
+	haystack.WriteString(strings.ToLower(item.ShopName))
+	for _, tag := range item.Tags {
+		haystack.WriteByte(' ')
+		haystack.WriteString(strings.ToLower(tag))
+	}
+	s := haystack.String()
+	for _, kw := range nsfwCautionKeywords {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldShowImage decides whether an item thumbnail URL may be attached to an Embed
+// in the destination channel without violating Discord non-NSFW channel policy.
+// Thumbnail URLs are never cached locally; only the external URL reference is evaluated.
+func ShouldShowImage(item CatalogItem, channelIsNSFW bool, mode string) (bool, string) {
+	if !isHTTPURL(item.ThumbnailURL) {
+		return false, ""
+	}
+	if mode == "" {
+		mode = ImageModeSafe
+	}
+	if mode == ImageModeTextOnly {
+		return false, ""
+	}
+	if channelIsNSFW {
+		return true, ""
+	}
+	if mode == ImageModeAlways {
+		return true, ""
+	}
+	if IsNSFWWarning(item) {
+		return false, "nsfw_caution"
+	}
+	return true, ""
+}
+
+func isHTTPURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// SafetyFilter filters out blocked shops/items using both SQLite rules and static seed exclusions.
+type SafetyFilter struct {
+	store *store.Store
+
+	mu           sync.RWMutex
+	blockedShops map[string]struct{} // key: sourceID + ":" + shopID
+	blockedItems map[string]struct{} // key: sourceID + ":" + externalID
+}
+
+// NewSafetyFilter constructs a SafetyFilter with optional static excluded shop/item pairs (`source:id`).
+func NewSafetyFilter(st *store.Store, staticBlockedShops, staticBlockedItems []string) *SafetyFilter {
+	sf := &SafetyFilter{
+		store:        st,
+		blockedShops: make(map[string]struct{}, len(staticBlockedShops)),
+		blockedItems: make(map[string]struct{}, len(staticBlockedItems)),
+	}
+	for _, s := range staticBlockedShops {
+		if s = strings.TrimSpace(s); s != "" {
+			sf.blockedShops[strings.ToLower(s)] = struct{}{}
+		}
+	}
+	for _, it := range staticBlockedItems {
+		if it = strings.TrimSpace(it); it != "" {
+			sf.blockedItems[strings.ToLower(it)] = struct{}{}
+		}
+	}
+	return sf
+}
+
+// FilterItems removes items matching shop or item blocklist entries.
+func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]CatalogItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	dynamicShops := make(map[string]struct{})
+	dynamicItems := make(map[string]struct{})
+	if f.store != nil {
+		entries, err := f.store.ListBlocklist(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			key := strings.ToLower(e.SourceID + ":" + e.TargetID)
+			switch e.Kind {
+			case "shop":
+				dynamicShops[key] = struct{}{}
+			case "item":
+				dynamicItems[key] = struct{}{}
+			}
+		}
+	}
+
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	out := make([]CatalogItem, 0, len(items))
+	for _, it := range items {
+		itemKey := strings.ToLower(it.SourceID + ":" + it.ExternalID)
+		if _, blocked := f.blockedItems[itemKey]; blocked {
+			continue
+		}
+		if _, blocked := dynamicItems[itemKey]; blocked {
+			continue
+		}
+		if it.ShopID != "" {
+			shopKey := strings.ToLower(it.SourceID + ":" + it.ShopID)
+			if _, blocked := f.blockedShops[shopKey]; blocked {
+				continue
+			}
+			if _, blocked := dynamicShops[shopKey]; blocked {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}

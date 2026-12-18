@@ -1,0 +1,245 @@
+package vrcitemsbot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/disgoorg/disgo"
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/disgo/sharding"
+	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/vrcitems"
+	"github.com/liria24/bots/internal/vrcitems/sources/booth"
+)
+
+// Config configures the vrc-items public bot module.
+type Config struct {
+	Token              string
+	Mode               string
+	UseShardManager    bool
+	ShardCount         int
+	StaticBlockedShops []string
+	StaticBlockedItems []string
+}
+
+// Bot manages the public vrc-items Discord client (zero privileged intents, minimal cache),
+// BOOTH adaptive poller, isolated Bot-token broadcaster, and OAuth2/debounced onboarding.
+type Bot struct {
+	cfg         Config
+	store       *store.Store
+	authz       *authz.Authorizer
+	safety      *vrcitems.SafetyFilter
+	broadcaster *vrcitems.Broadcaster
+	onboarding  *vrcitems.OnboardingManager
+	poller      *vrcitems.Poller
+	alertFn     vrcitems.AlertFunc
+	logger      *slog.Logger
+
+	mu      sync.Mutex
+	client  *bot.Client
+	healthy atomic.Bool
+}
+
+// NewBot constructs the vrc-items module.
+func NewBot(
+	cfg Config,
+	st *store.Store,
+	az *authz.Authorizer,
+	onboarding *vrcitems.OnboardingManager,
+	alertFn vrcitems.AlertFunc,
+	logger *slog.Logger,
+) *Bot {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	safety := vrcitems.NewSafetyFilter(st, cfg.StaticBlockedShops, cfg.StaticBlockedItems)
+	broadcaster := vrcitems.NewBroadcaster(st, logger)
+	return &Bot{
+		cfg:         cfg,
+		store:       st,
+		authz:       az,
+		safety:      safety,
+		broadcaster: broadcaster,
+		onboarding:  onboarding,
+		alertFn:     alertFn,
+		logger:      logger.With(slog.String("module", "vrc-items")),
+	}
+}
+
+// Name returns the supervisor module name.
+func (b *Bot) Name() string { return "vrc-items" }
+
+// Healthy reports whether the vrc-items bot module is active.
+func (b *Bot) Healthy() bool { return b.healthy.Load() }
+
+// Start connects the vrc-items Discord bot (Gateway or ShardManager) with zero privileged intents
+// and starts the adaptive polling loop.
+func (b *Bot) Start(ctx context.Context) error {
+	poller, err := vrcitems.NewPoller(
+		ctx,
+		booth.NewSource(),
+		b.store,
+		b.safety,
+		b.logger,
+		vrcitems.WithMode(b.cfg.Mode),
+		vrcitems.WithBroadcaster(b.broadcaster.Broadcast),
+		vrcitems.WithAlertFunc(b.alertFn),
+		vrcitems.WithPresenceUpdateFunc(func(pCtx context.Context, total int64) {
+			b.updatePresence(pCtx, &total)
+		}),
+	)
+	if err != nil {
+		return fmt.Errorf("init vrc-items poller: %w", err)
+	}
+	b.mu.Lock()
+	b.poller = poller
+	b.mu.Unlock()
+
+	if b.cfg.Token == "" {
+		b.logger.Warn("VRCITEMS_DISCORD_TOKEN not set; vrc-items Discord client disabled")
+		b.healthy.Store(true)
+		defer b.healthy.Store(false)
+		poller.Run(ctx)
+		return nil
+	}
+
+	opts := []bot.ConfigOpt{
+		// Strictly zero privileged intents & zero entity caching for minimal RAM at 1,000+ guilds.
+		bot.WithCacheConfigOpts(
+			cache.WithCaches(cache.FlagsNone),
+		),
+		bot.WithEventListenerFunc(b.onReady),
+		bot.WithEventListenerFunc(b.onGuildJoin),
+		bot.WithEventListenerFunc(b.onGuildLeave),
+		bot.WithEventListenerFunc(b.handleCommand),
+		bot.WithEventListenerFunc(b.handleComponent),
+	}
+
+	useSharding := b.cfg.UseShardManager || b.cfg.ShardCount > 1
+	if useSharding {
+		shardOpts := []sharding.ConfigOpt{
+			sharding.WithAutoScaling(true),
+			sharding.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds)),
+		}
+		if b.cfg.ShardCount > 0 {
+			shardOpts = append(shardOpts, sharding.WithShardCount(b.cfg.ShardCount))
+		}
+		opts = append(opts, bot.WithShardManagerConfigOpts(shardOpts...))
+	} else {
+		opts = append(opts, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds)))
+	}
+
+	client, err := disgo.New(b.cfg.Token, opts...)
+	if err != nil {
+		return fmt.Errorf("vrc-items disgo.New: %w", err)
+	}
+
+	b.mu.Lock()
+	b.client = client
+	b.mu.Unlock()
+	b.broadcaster.SetClient(client.Rest)
+	if b.onboarding != nil {
+		b.onboarding.SetRestClient(client.Rest)
+	}
+
+	app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
+	if err != nil {
+		return fmt.Errorf("vrc-items GetCurrentApplication: %w", err)
+	}
+	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
+		return fmt.Errorf("vrc-items SetGlobalCommands: %w", err)
+	}
+
+	if useSharding {
+		if err := client.OpenShardManager(ctx); err != nil {
+			return fmt.Errorf("vrc-items OpenShardManager: %w", err)
+		}
+	} else {
+		if err := client.OpenGateway(ctx); err != nil {
+			return fmt.Errorf("vrc-items OpenGateway: %w", err)
+		}
+	}
+
+	b.healthy.Store(true)
+	defer b.healthy.Store(false)
+
+	poller.Run(ctx)
+	return nil
+}
+
+// Shutdown cancels pending onboarding debounces and closes the Discord connection.
+func (b *Bot) Shutdown(ctx context.Context) error {
+	b.healthy.Store(false)
+	if b.onboarding != nil {
+		b.onboarding.Shutdown()
+	}
+	b.mu.Lock()
+	client := b.client
+	b.mu.Unlock()
+	if client != nil {
+		client.Close(ctx)
+	}
+	return nil
+}
+
+func (b *Bot) onReady(e *events.Ready) {
+	b.logger.Info("vrc-items logged in", slog.String("user", e.User.Tag()))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var total *int64
+	if st, err := b.store.GetSourceState(ctx, "booth"); err == nil && st != nil {
+		total = st.TotalCount
+	}
+	b.updatePresence(ctx, total)
+}
+
+func (b *Bot) onGuildJoin(e *events.GuildJoin) {
+	if b.onboarding != nil {
+		b.onboarding.ScheduleGuildOnboarding(e.Guild.ID, e.Guild.SystemChannelID)
+	}
+}
+
+func (b *Bot) onGuildLeave(e *events.GuildLeave) {
+	if b.onboarding != nil {
+		b.onboarding.CancelPendingOnboarding(e.Guild.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if deleted, err := b.store.DeleteSubscriptionByGuild(ctx, e.Guild.ID.String()); err != nil {
+		b.logger.Error("failed to delete subscription on GUILD_DELETE", slog.String("guild_id", e.Guild.ID.String()), slog.Any("err", err))
+	} else if deleted {
+		b.logger.Info("deleted subscription on GUILD_DELETE", slog.String("guild_id", e.Guild.ID.String()))
+	}
+}
+
+func (b *Bot) updatePresence(ctx context.Context, total *int64) {
+	b.mu.Lock()
+	client := b.client
+	b.mu.Unlock()
+	if client == nil {
+		return
+	}
+	status := "BOOTH アイテムを監視中"
+	if total != nil && *total >= 0 {
+		status = fmt.Sprintf("%s 件のアイテムを監視中", formatComma(*total))
+	}
+	opt := gateway.WithCustomActivity(status)
+	if client.HasShardManager() {
+		for shard := range client.ShardManager.Shards() {
+			_ = client.SetPresenceForShard(ctx, shard.ShardID(), opt, gateway.WithOnlineStatus(discord.OnlineStatusOnline))
+		}
+		return
+	}
+	_ = client.SetPresence(ctx, opt, gateway.WithOnlineStatus(discord.OnlineStatusOnline))
+}

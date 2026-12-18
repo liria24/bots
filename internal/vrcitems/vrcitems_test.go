@@ -1,0 +1,377 @@
+package vrcitems
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/store"
+)
+
+type fakeSource struct {
+	id         string
+	pages      map[int]FetchPageResult
+	fetchCalls atomic.Int32
+}
+
+func (f *fakeSource) ID() string          { return f.id }
+func (f *fakeSource) DisplayName() string { return "BOOTH" }
+func (f *fakeSource) BrandColor() int     { return 0xFC4D50 }
+func (f *fakeSource) FetchPage(_ context.Context, page int) (FetchPageResult, error) {
+	f.fetchCalls.Add(1)
+	if res, ok := f.pages[page]; ok {
+		return res, nil
+	}
+	return FetchPageResult{}, nil
+}
+
+type fakeDiscordAPI struct {
+	mu              sync.Mutex
+	sentMessages    map[snowflake.ID][]discord.MessageCreate
+	channels        map[snowflake.ID]discord.Channel
+	guildChannels   map[snowflake.ID][]discord.GuildChannel
+	deletedWebhooks []string
+	tokenResp       *discord.AccessTokenResponse
+	failChannel404  map[snowflake.ID]bool
+}
+
+func newFakeDiscordAPI() *fakeDiscordAPI {
+	return &fakeDiscordAPI{
+		sentMessages:   make(map[snowflake.ID][]discord.MessageCreate),
+		channels:       make(map[snowflake.ID]discord.Channel),
+		guildChannels:  make(map[snowflake.ID][]discord.GuildChannel),
+		failChannel404: make(map[snowflake.ID]bool),
+	}
+}
+
+func (f *fakeDiscordAPI) CreateMessage(channelID snowflake.ID, msg discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failChannel404[channelID] {
+		return nil, &rest.Error{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Code:     rest.JSONErrorCodeUnknownChannel,
+			Message:  "Unknown Channel",
+		}
+	}
+	f.sentMessages[channelID] = append(f.sentMessages[channelID], msg)
+	return &discord.Message{}, nil
+}
+
+func (f *fakeDiscordAPI) GetChannel(channelID snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failChannel404[channelID] {
+		return nil, &rest.Error{
+			Response: &http.Response{StatusCode: http.StatusNotFound},
+			Code:     rest.JSONErrorCodeUnknownChannel,
+			Message:  "Unknown Channel",
+		}
+	}
+	if ch, ok := f.channels[channelID]; ok {
+		return ch, nil
+	}
+	return makeTextChannel(channelID, 1000, false), nil
+}
+
+func (f *fakeDiscordAPI) GetGuildChannels(guildID snowflake.ID, _ ...rest.RequestOpt) ([]discord.GuildChannel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.guildChannels[guildID], nil
+}
+
+func (f *fakeDiscordAPI) GetAccessToken(_ snowflake.ID, _ string, _ string, _ string, _ ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+	return f.tokenResp, nil
+}
+
+func (f *fakeDiscordAPI) DeleteWebhookWithToken(webhookID snowflake.ID, webhookToken string, _ ...rest.RequestOpt) error {
+	f.mu.Lock()
+	f.deletedWebhooks = append(f.deletedWebhooks, fmt.Sprintf("%s:%s", webhookID.String(), webhookToken))
+	f.mu.Unlock()
+	return nil
+}
+
+func makeTextChannel(id, guildID snowflake.ID, nsfw bool) discord.GuildTextChannel {
+	var ch discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"%s","type":0,"name":"updates","nsfw":%v}`, id, guildID, nsfw)), &ch)
+	return ch
+}
+
+func makeForumChannel(id, guildID snowflake.ID) discord.GuildForumChannel {
+	var ch discord.GuildForumChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"%s","type":15,"name":"forum"}`, id, guildID)), &ch)
+	return ch
+}
+
+func TestKnownRingAndFullPageOneScanWithBurstTraversal(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	// Seed known items so Poller is not in bootstrap mode.
+	seedIDs := []string{"known-top"}
+	for i := 0; i < 10; i++ {
+		seedIDs = append(seedIDs, fmt.Sprintf("known-p2-%d", i))
+	}
+	if err := st.MarkKnownItems(ctx, "booth", seedIDs, time.Now()); err != nil {
+		t.Fatalf("seed known: %v", err)
+	}
+
+	// Build full 60-item page 1 where index 0 is known ("known-top") — proving page 1 MUST NOT stop early —
+	// and tail contains unseen items so page 2 is traversed until 10 consecutive known IDs!
+	p1 := make([]CatalogItem, 60)
+	p1[0] = CatalogItem{SourceID: "booth", ExternalID: "known-top", Title: "Top Known", Price: "¥ 0", URL: "https://booth.pm/ja/items/1"}
+	for i := 1; i < 60; i++ {
+		p1[i] = CatalogItem{SourceID: "booth", ExternalID: fmt.Sprintf("p1-%d", i), Title: fmt.Sprintf("Item %d", i), Price: "¥ 100", URL: "https://booth.pm/ja/items/2"}
+	}
+
+	p2 := []CatalogItem{
+		{SourceID: "booth", ExternalID: "p2-new-1", Title: "Burst P2", Price: "¥ 200", URL: "https://booth.pm/ja/items/3"},
+	}
+	for i := 0; i < 10; i++ {
+		p2 = append(p2, CatalogItem{SourceID: "booth", ExternalID: fmt.Sprintf("known-p2-%d", i), Title: "Known P2", Price: "¥ 0", URL: "https://booth.pm/ja/items/4"})
+	}
+	// Item after 10 consecutive known IDs on page 2 should NOT be scanned because burst stops at 10 consecutive known.
+	p2 = append(p2, CatalogItem{SourceID: "booth", ExternalID: "p2-after-stop", Title: "Should Stop", Price: "¥ 0", URL: "https://booth.pm/ja/items/5"})
+
+	src := &fakeSource{
+		id: "booth",
+		pages: map[int]FetchPageResult{
+			1: {Items: p1},
+			2: {Items: p2},
+			3: {Items: []CatalogItem{{SourceID: "booth", ExternalID: "p3-never", Title: "Never", Price: "¥ 0", URL: "https://booth.pm/ja/items/6"}}},
+		},
+	}
+
+	var delivered []CatalogItem
+	poller, err := NewPoller(ctx, src, st, nil, nil,
+		WithJitterFunc(func() time.Duration { return 0 }),
+		WithBroadcaster(func(_ context.Context, _ ItemSource, items []CatalogItem) error {
+			delivered = append(delivered, items...)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+
+	summary, nextWait, err := poller.PollOnce(ctx)
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	// 59 unseen on page 1 + 1 unseen on page 2 = 60 new items (>35 => 5m burst interval!).
+	if summary.NewCount != 60 || len(delivered) != 60 {
+		t.Fatalf("expected 60 new items across page1+page2, got summary=%+v delivered=%d", summary, len(delivered))
+	}
+	if nextWait != 5*time.Minute {
+		t.Fatalf("expected 5m burst interval for >35 new items, got %v", nextWait)
+	}
+	if src.fetchCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 page fetches (stopped on page 2 after 10 consecutive known), got %d", src.fetchCalls.Load())
+	}
+}
+
+func TestSilentZeroItemAlertAndAdaptiveIntervalAndManualCache(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	now := time.Unix(1750000000, 0).UTC()
+	src := &fakeSource{
+		id:    "booth",
+		pages: map[int]FetchPageResult{1: {Items: nil}},
+	}
+
+	var alerted int
+	poller, err := NewPoller(ctx, src, st, nil, nil,
+		WithClock(func() time.Time { return now }),
+		WithJitterFunc(func() time.Duration { return 0 }),
+		WithAlertFunc(func(_ context.Context, _ string, streak int) { alerted = streak }),
+	)
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+
+	for i := 1; i <= 3; i++ {
+		_, _, err := poller.PollOnce(ctx)
+		if err != nil {
+			t.Fatalf("poll %d: %v", i, err)
+		}
+	}
+	if alerted != 3 {
+		t.Fatalf("expected silent selector breakage alert at streak 3, got %d", alerted)
+	}
+
+	// Now return items -> streak resets and CheckNow caches result for 3 minutes.
+	src.pages[1] = FetchPageResult{Items: []CatalogItem{
+		{SourceID: "booth", ExternalID: "it-1", Title: "Avatar", Price: "¥ 1,000", URL: "https://booth.pm/ja/items/1"},
+	}}
+	callsBefore := src.fetchCalls.Load()
+	s1, err := poller.CheckNow(ctx)
+	if err != nil || s1.Cached {
+		t.Fatalf("first CheckNow failed: s=%+v err=%v", s1, err)
+	}
+	s2, err := poller.CheckNow(ctx)
+	if err != nil || !s2.Cached {
+		t.Fatalf("second CheckNow within 3m must return cached=true: s=%+v err=%v", s2, err)
+	}
+	if src.fetchCalls.Load() != callsBefore+1 {
+		t.Fatalf("expected only 1 upstream fetch during 3m manual cache window")
+	}
+}
+
+func TestNSFWSafetyAndBlocklistAnd404Purge(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	// Block shop "bad-shop".
+	if err := st.AddBlocklistEntry(ctx, store.BlocklistEntry{Kind: "shop", SourceID: "booth", TargetID: "bad-shop"}); err != nil {
+		t.Fatalf("add blocklist: %v", err)
+	}
+	sf := NewSafetyFilter(st, nil, nil)
+	filtered, err := sf.FilterItems(ctx, []CatalogItem{
+		{SourceID: "booth", ExternalID: "1", ShopID: "bad-shop", Title: "Blocked"},
+		{SourceID: "booth", ExternalID: "2", ShopID: "good-shop", Title: "R-18 Test Avatar", ThumbnailURL: "https://img.example/nsfw.jpg"},
+	})
+	if err != nil || len(filtered) != 1 || filtered[0].ExternalID != "2" {
+		t.Fatalf("unexpected blocklist filter result: %+v err=%v", filtered, err)
+	}
+
+	// Safe mode in non-NSFW channel suppresses caution thumbnail; NSFW channel shows it.
+	showSafe, reason := ShouldShowImage(filtered[0], false, ImageModeSafe)
+	if showSafe || reason != "nsfw_caution" {
+		t.Fatalf("expected thumbnail suppressed in non-NSFW safe mode, got show=%v reason=%s", showSafe, reason)
+	}
+	showNSFW, _ := ShouldShowImage(filtered[0], true, ImageModeSafe)
+	if !showNSFW {
+		t.Fatal("expected thumbnail allowed in NSFW channel")
+	}
+
+	// Broadcaster: batching + 404 immediate purge.
+	_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g1", ChannelID: "111", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+	_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g2", ChannelID: "222", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+
+	api := newFakeDiscordAPI()
+	api.channels[111] = makeTextChannel(111, 1, false)
+	api.failChannel404[222] = true
+
+	bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+	bc.SetClient(api)
+
+	var batchItems []CatalogItem
+	for i := 0; i < 12; i++ {
+		batchItems = append(batchItems, CatalogItem{
+			SourceID:     "booth",
+			ExternalID:   fmt.Sprintf("item-%d", i),
+			Title:        fmt.Sprintf("Safe Item %d", i),
+			Price:        "¥ 500",
+			ShopName:     "Good Shop",
+			URL:          fmt.Sprintf("https://booth.pm/ja/items/%d", i),
+			ThumbnailURL: "https://img.example/ok.png",
+		})
+	}
+	if err := bc.Broadcast(ctx, &fakeSource{id: "booth"}, batchItems); err != nil {
+		t.Fatalf("Broadcast: %v", err)
+	}
+
+	if len(api.sentMessages[111]) != 2 {
+		t.Fatalf("expected 12 items batched into 2 messages on channel 111, got %d", len(api.sentMessages[111]))
+	}
+	if sub2, err := st.GetSubscription(ctx, "g2"); err != nil || sub2 != nil {
+		t.Fatalf("expected g2 purged immediately on 404/10003, got sub=%+v err=%v", sub2, err)
+	}
+}
+
+func TestOnboardingPathADeletesTempWebhookAndCancelsDebounce(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	api := newFakeDiscordAPI()
+	api.channels[555] = makeTextChannel(555, 777, false)
+	api.channels[666] = makeForumChannel(666, 777)
+	api.guildChannels[777] = []discord.GuildChannel{makeTextChannel(555, 777, false)}
+
+	var tok discord.AccessTokenResponse
+	if err := json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}
+	}`), &tok); err != nil {
+		t.Fatalf("unmarshal token: %v", err)
+	}
+	api.tokenResp = &tok
+
+	mgr := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil,
+		WithDebounceDelay(80*time.Millisecond),
+	)
+	defer mgr.Shutdown()
+	mgr.SetRestClient(api)
+
+	// Simulate GUILD_CREATE arriving before OAuth callback.
+	ch555 := snowflake.ID(555)
+	mgr.ScheduleGuildOnboarding(777, &ch555)
+
+	res, err := mgr.HandleOAuthCallback(ctx, "auth-code-1")
+	if err != nil {
+		t.Fatalf("HandleOAuthCallback: %v", err)
+	}
+	if !res.TempWebhookCleanedUp {
+		t.Fatal("expected temporary incoming webhook to be deleted immediately")
+	}
+	if len(api.deletedWebhooks) != 1 || api.deletedWebhooks[0] != "888:wh-tok" {
+		t.Fatalf("expected webhook 888 deleted, got %+v", api.deletedWebhooks)
+	}
+
+	// Wait past Path B debounce window -> MUST NOT send duplicate setup card.
+	time.Sleep(150 * time.Millisecond)
+	api.mu.Lock()
+	msgs := api.sentMessages[555]
+	api.mu.Unlock()
+	if len(msgs) != 1 {
+		t.Fatalf("expected only 1 confirmation message (no duplicate setup card), got %d", len(msgs))
+	}
+
+	// Forum channel selected via OAuth must be rejected while still cleaning up temporary webhook.
+	var forumTok discord.AccessTokenResponse
+	_ = json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"889","token":"wh-tok2","channel_id":"666","guild_id":"777"}
+	}`), &forumTok)
+	api.tokenResp = &forumTok
+	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-2"); !errors.Is(err, ErrUnsupportedChannelType) {
+		t.Fatalf("expected ErrUnsupportedChannelType for forum channel, got %v", err)
+	}
+	if len(api.deletedWebhooks) != 2 {
+		t.Fatal("expected temporary webhook deleted even when channel type is rejected")
+	}
+}

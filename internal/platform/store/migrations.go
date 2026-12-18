@@ -1,0 +1,167 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version int
+	stmts   []string
+}
+
+var botsMigrations = []migration{
+	{
+		version: 1,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS bot_statuses (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				bot_name TEXT NOT NULL,
+				message TEXT NOT NULL,
+				activity_type INTEGER NOT NULL,
+				set_by TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_bot_statuses_bot_created ON bot_statuses (bot_name, created_at DESC);`,
+
+			`CREATE TABLE IF NOT EXISTS service_sync_state (
+				service_id TEXT PRIMARY KEY,
+				last_applied_revision INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);`,
+
+			`CREATE TABLE IF NOT EXISTS service_admins (
+				service_id TEXT NOT NULL,
+				discord_user_id TEXT NOT NULL,
+				display_name TEXT NOT NULL DEFAULT '',
+				revision INTEGER NOT NULL,
+				lease_expires_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (service_id, discord_user_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_service_admins_user_lease ON service_admins (discord_user_id, lease_expires_at);`,
+
+			`CREATE TABLE IF NOT EXISTS notification_routes (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				service_id TEXT NOT NULL,
+				topic TEXT NOT NULL,
+				guild_id TEXT NOT NULL,
+				channel_id TEXT NOT NULL,
+				webhook_id TEXT NOT NULL DEFAULT '',
+				webhook_token TEXT NOT NULL DEFAULT '',
+				created_by TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				UNIQUE (service_id, topic, guild_id, channel_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_notification_routes_service_topic ON notification_routes (service_id, topic);`,
+
+			`CREATE TABLE IF NOT EXISTS vrcitems_known (
+				source_id TEXT NOT NULL,
+				external_id TEXT NOT NULL,
+				first_seen_at INTEGER NOT NULL,
+				PRIMARY KEY (source_id, external_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_vrcitems_known_source_seen ON vrcitems_known (source_id, first_seen_at DESC);`,
+
+			`CREATE TABLE IF NOT EXISTS vrcitems_source_state (
+				source_id TEXT PRIMARY KEY,
+				last_check_at INTEGER,
+				total_count INTEGER,
+				consecutive_zero_count INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);`,
+
+			`CREATE TABLE IF NOT EXISTS vrcitems_subscriptions (
+				guild_id TEXT PRIMARY KEY,
+				channel_id TEXT NOT NULL,
+				sources_json TEXT NOT NULL DEFAULT '["booth"]',
+				image_mode TEXT NOT NULL DEFAULT 'safe',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);`,
+
+			`CREATE TABLE IF NOT EXISTS vrcitems_blocklist (
+				kind TEXT NOT NULL,
+				source_id TEXT NOT NULL,
+				target_id TEXT NOT NULL,
+				reason TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (kind, source_id, target_id)
+			);`,
+
+			`CREATE TABLE IF NOT EXISTS tts_guild_settings (
+				guild_id TEXT PRIMARY KEY,
+				style_id INTEGER NOT NULL DEFAULT 3,
+				speed_scale REAL NOT NULL DEFAULT 1.0,
+				max_chars INTEGER NOT NULL DEFAULT 90,
+				auto_read_text_in_voice INTEGER NOT NULL DEFAULT 1,
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
+}
+
+var ttsCacheMigrations = []migration{
+	{
+		version: 1,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tts_audio_cache (
+				cache_key TEXT PRIMARY KEY,
+				style_id INTEGER NOT NULL,
+				speed_scale REAL NOT NULL,
+				text_hash TEXT NOT NULL,
+				opus_blob BLOB NOT NULL,
+				byte_size INTEGER NOT NULL,
+				last_accessed_at INTEGER NOT NULL,
+				created_at INTEGER NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_audio_cache_lru ON tts_audio_cache (last_accessed_at ASC);`,
+		},
+	},
+}
+
+func migrateBotsDB(ctx context.Context, writer *sql.DB) error {
+	return applyMigrations(ctx, writer, botsMigrations)
+}
+
+func migrateTTSCacheDB(ctx context.Context, writer *sql.DB) error {
+	return applyMigrations(ctx, writer, ttsCacheMigrations)
+}
+
+func applyMigrations(ctx context.Context, writer *sql.DB, migrations []migration) error {
+	if _, err := writer.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	);`); err != nil {
+		return fmt.Errorf("ensure schema_migrations: %w", err)
+	}
+
+	var current int
+	if err := writer.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&current); err != nil {
+		return fmt.Errorf("query current migration version: %w", err)
+	}
+
+	now := time.Now().Unix()
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		if err := withImmediateTx(ctx, writer, func(tx *sql.Tx) error {
+			for _, stmt := range m.stmts {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("migration v%d exec: %w", m.version, err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);`, m.version, now); err != nil {
+				return fmt.Errorf("record migration v%d: %w", m.version, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
