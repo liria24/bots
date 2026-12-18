@@ -289,3 +289,134 @@ func TestVoiceStateEmptyLeaveAndMoveFollow(t *testing.T) {
 		t.Fatal("expected session removed after empty VC auto-leave")
 	}
 }
+
+func TestSanitizeDiscordTextStripsUnicodeEmojiAndPreservesJapanese(t *testing.T) {
+	raw := "おはよう👍 🎉今日は☀️晴れ❗❗ まじ⁉️ 本当❓❔ 1️⃣ ｶﾀｶﾅｱｲｳ test123"
+	got := SanitizeDiscordText(raw)
+	want := "おはよう 今日は晴れ！ まじ！ 本当？ 1 ｶﾀｶﾅｱｲｳ test123"
+	if got != want {
+		t.Fatalf("SanitizeDiscordText(%q) = %q, want %q", raw, got, want)
+	}
+
+	if got2 := SanitizeDiscordText("すごい！！！ ほんと？？？ えっ⁉️❓ <:zunda:123456>"); got2 != "すごい！ ほんと？ えっ！？ zunda" {
+		t.Fatalf("unexpected punctuation/custom-emoji sanitize: %q", got2)
+	}
+
+	emojiOnly := "👍 🎉 🇯🇵 ☀️ ➡️ ⌚ 🤷‍♂️ 🏃🏽‍♀️"
+	sanitizedEmpty := SanitizeDiscordText(emojiOnly)
+	if sanitizedEmpty != "" {
+		t.Fatalf("expected empty sanitized text for emoji-only input, got %q", sanitizedEmpty)
+	}
+	if chunks := ChunkText(sanitizedEmpty, DefaultMaxChunkRunes); chunks != nil {
+		t.Fatalf("expected nil chunks for emoji-only input, got %#v", chunks)
+	}
+}
+
+func TestWakeupGateAwakeTTLAndRetryOnSleepingQuery(t *testing.T) {
+	var (
+		versionCalls atomic.Int32
+		queryCalls   atomic.Int32
+		queryMode    atomic.Int32 // 0: 200 OK, 1: 503 once then 200, 2: 400 Bad Request
+		nowOffsetNs  atomic.Int64
+	)
+
+	baseTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		return baseTime.Add(time.Duration(nowOffsetNs.Load()))
+	}
+
+	wav := makeTestWAV48kStereo(100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/version":
+			versionCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.25.1"`))
+		case r.Method == http.MethodPost && r.URL.Path == "/audio_query":
+			queryCalls.Add(1)
+			switch queryMode.Load() {
+			case 1:
+				if queryMode.CompareAndSwap(1, 0) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("sleeping"))
+					return
+				}
+			case 2:
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("bad request"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"speedScale":1.0}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/synthesis":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wav)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		_ = st.Close(ctx)
+	}()
+
+	gate := NewWakeupGate(
+		srv.URL,
+		nil,
+		WithWakeupAwakeTTL(5*time.Minute),
+		WithWakeupClock(nowFn),
+		WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second),
+	)
+	vv := NewVoicevoxClient(srv.URL, gate, st, nil, WithOpusEncoder(&fakeOpusEncoder{}))
+
+	// 1. Cold first request probes GET /version once.
+	if _, hit, err := vv.Synthesize(ctx, "はじめまして", 3, 1.0); err != nil || hit {
+		t.Fatalf("first synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 1 || queryCalls.Load() != 1 {
+		t.Fatalf("after 1st call: version=%d query=%d, want 1/1", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 2. Cache-miss synthesis within 5m TTL skips GET /version.
+	nowOffsetNs.Store(int64(2 * time.Minute))
+	if _, hit, err := vv.Synthesize(ctx, "こんにちは", 3, 1.0); err != nil || hit {
+		t.Fatalf("second synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 1 || queryCalls.Load() != 2 {
+		t.Fatalf("within TTL: version=%d query=%d, want 1/2", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 3. After TTL expires (>= 5m), EnsureAwake probes GET /version again.
+	nowOffsetNs.Store(int64(8 * time.Minute))
+	if _, hit, err := vv.Synthesize(ctx, "こんばんは", 3, 1.0); err != nil || hit {
+		t.Fatalf("third synthesis failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 2 || queryCalls.Load() != 3 {
+		t.Fatalf("after TTL expiry: version=%d query=%d, want 2/3", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 4. Container sleeps early within TTL -> /audio_query 503 triggers MarkPossiblySleeping + EnsureAwake + retry once.
+	nowOffsetNs.Store(int64(9 * time.Minute))
+	queryMode.Store(1)
+	if _, hit, err := vv.Synthesize(ctx, "おやすみ", 3, 1.0); err != nil || hit {
+		t.Fatalf("fourth synthesis retry failed: hit=%v err=%v", hit, err)
+	}
+	if versionCalls.Load() != 3 || queryCalls.Load() != 5 {
+		t.Fatalf("after 503 recovery: version=%d query=%d, want 3/5", versionCalls.Load(), queryCalls.Load())
+	}
+
+	// 5. Non-retryable 400 error does NOT trigger wakeup probe or retry.
+	queryMode.Store(2)
+	if _, _, err := vv.Synthesize(ctx, "エラー", 3, 1.0); err == nil {
+		t.Fatal("expected error on 400 Bad Request")
+	}
+	if versionCalls.Load() != 3 || queryCalls.Load() != 6 {
+		t.Fatalf("after non-retryable 400: version=%d query=%d, want 3/6", versionCalls.Load(), queryCalls.Load())
+	}
+}

@@ -29,53 +29,47 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
-			Name:        "tts",
-			Description: "VC 読み上げ操作（オーナー専用）",
+			Name:        "join",
+			Description: "現在参加中のボイスチャンネルへ接続し、テキストチャットを読み上げます",
 			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "join",
-					Description: "現在参加中のボイスチャンネルへ接続し、テキストチャットを読み上げます",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionChannel{
-							Name:         "text_channel",
-							Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
-							Required:     false,
-							ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
-						},
-					},
+				discord.ApplicationCommandOptionChannel{
+					Name:         "text_channel",
+					Description:  "読み上げ対象のテキストチャンネル（省略時はコマンド実行チャンネル）",
+					Required:     false,
+					ChannelTypes: []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildVoice},
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "leave",
-					Description: "ボイスチャンネルから切断します",
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "leave",
+			Description: "ボイスチャンネルから切断します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "skip",
+			Description: "現在再生中・待機中の読み上げをスキップします",
+		},
+		discord.SlashCommandCreate{
+			Name:        "voice",
+			Description: "話者スタイルを変更します（0.vvm ずんだもん基本4種）",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionInt{
+					Name:        "style",
+					Description: "話者スタイル",
+					Required:    true,
+					Choices:     styleChoices,
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "skip",
-					Description: "現在再生中・待機中の読み上げをスキップします",
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "voice",
-					Description: "話者スタイルを変更します（0.vvm ずんだもん基本4種）",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionInt{
-							Name:        "style",
-							Description: "話者スタイル",
-							Required:    true,
-							Choices:     styleChoices,
-						},
-					},
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "speed",
-					Description: "読み上げ速度を変更します (0.5〜2.0)",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionFloat{
-							Name:        "rate",
-							Description: "速度倍率 (0.5〜2.0)",
-							Required:    true,
-							MinValue:    &minSpeed,
-							MaxValue:    &maxSpeed,
-						},
-					},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "speed",
+			Description: "読み上げ速度を変更します (0.5〜2.0)",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionFloat{
+					Name:        "rate",
+					Description: "速度倍率 (0.5〜2.0)",
+					Required:    true,
+					MinValue:    &minSpeed,
+					MaxValue:    &maxSpeed,
 				},
 			},
 		},
@@ -98,21 +92,21 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 
 	switch data.CommandName() {
-	case "tts":
-		b.handleTTSCommand(e, data)
+	case "join", "leave", "skip", "voice", "speed":
+		b.handleTTSCommand(e, data, data.CommandName())
 	case "help":
 		embed := discord.NewEmbed().
 			WithTitle("🗣️ TTS Voice Reader Help").
 			WithDescription("VOICEVOX（0.vvm ずんだもん基本4スタイル）+ DAVE E2EE 読み上げ Bot").
 			WithColor(0x22C55E).
-			AddField("`/tts join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
-			AddField("`/tts leave` / `skip`", "切断または読み上げスキップを行います。", false).
-			AddField("`/tts voice` / `speed`", "話者スタイル（3/1/7/5）と速度（0.5〜2.0）を設定します。", false)
+			AddField("`/join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
+			AddField("`/leave` / `/skip`", "切断または読み上げスキップを行います。", false).
+			AddField("`/voice` / `/speed`", "話者スタイル（3/1/7/5）と速度（0.5〜2.0）を設定します。", false)
 		_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 	}
 }
 
-func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string) {
 	if err := e.DeferCreateMessage(true); err != nil {
 		return
 	}
@@ -120,16 +114,12 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 	defer cancel()
 
 	guildID := *e.GuildID()
-	sub := ""
-	if data.SubCommandName != nil {
-		sub = *data.SubCommandName
-	}
 
-	switch sub {
+	switch action {
 	case "join":
 		vs, ok := e.Client().Caches.VoiceState(guildID, e.User().ID)
 		if !ok || vs.ChannelID == nil || *vs.ChannelID == 0 {
-			b.editDeferred(e, "⚠️ 先にボイスチャンネルへ参加してから `/tts join` を実行してください。")
+			b.editDeferred(e, "⚠️ 先にボイスチャンネルへ参加してから `/join` を実行してください。")
 			return
 		}
 		vcID := *vs.ChannelID

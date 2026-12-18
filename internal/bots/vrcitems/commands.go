@@ -19,95 +19,89 @@ import (
 func buildSlashCommands() []discord.ApplicationCommandCreate {
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{
-			Name:        "vrc-items",
-			Description: "VRChat 新着アイテム通知の管理・設定",
+			Name:        "setup",
+			Description: "このサーバーの通知チャンネル設定カードを表示します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "status",
+			Description: "現在の通知設定と巡回状態を表示します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "check",
+			Description: "BOOTH の新着アイテムを手動チェックします（ManageGuild限定・3分キャッシュ）",
+		},
+		discord.SlashCommandCreate{
+			Name:        "unregister",
+			Description: "このサーバーへの通知配信を解除します",
+		},
+		discord.SlashCommandCreate{
+			Name:        "mode",
+			Description: "サムネイル画像の表示モード（NSFW安全保護）を変更します",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name:        "policy",
+					Description: "表示ポリシー",
+					Required:    true,
+					Choices: []discord.ApplicationCommandOptionChoiceString{
+						{Name: "安全保護（既定: 警戒ワードは非NSFW chで非表示）", Value: vrcitems.ImageModeSafe},
+						{Name: "画像常時表示（NSFWチャンネル推奨）", Value: vrcitems.ImageModeAlways},
+						{Name: "タイトル・リンクのみ（画像非表示）", Value: vrcitems.ImageModeTextOnly},
+					},
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "blocklist",
+			Description: "ショップ／商品ID単位の配信除外リスト管理（オーナー専用）",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
-					Name:        "setup",
-					Description: "このサーバーの通知チャンネル設定カードを表示します",
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "status",
-					Description: "現在の通知設定と巡回状態を表示します",
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "check",
-					Description: "BOOTH の新着アイテムを手動チェックします（ManageGuild限定・3分キャッシュ）",
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "unregister",
-					Description: "このサーバーへの通知配信を解除します",
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "mode",
-					Description: "サムネイル画像の表示モード（NSFW安全保護）を変更します",
+					Name:        "add",
+					Description: "配信除外対象を追加します",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:        "policy",
-							Description: "表示ポリシー",
+							Name:        "kind",
+							Description: "対象種別",
 							Required:    true,
 							Choices: []discord.ApplicationCommandOptionChoiceString{
-								{Name: "安全保護（既定: 警戒ワードは非NSFW chで非表示）", Value: vrcitems.ImageModeSafe},
-								{Name: "画像常時表示（NSFWチャンネル推奨）", Value: vrcitems.ImageModeAlways},
-								{Name: "タイトル・リンクのみ（画像非表示）", Value: vrcitems.ImageModeTextOnly},
+								{Name: "shop (ショップID)", Value: "shop"},
+								{Name: "item (商品ID)", Value: "item"},
 							},
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "target_id",
+							Description: "ショップID または 商品ID",
+							Required:    true,
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "reason",
+							Description: "理由（任意）",
+							Required:    false,
 						},
 					},
 				},
-				discord.ApplicationCommandOptionSubCommandGroup{
-					Name:        "blocklist",
-					Description: "ショップ／商品ID単位の配信除外リスト管理（オーナー専用）",
-					Options: []discord.ApplicationCommandOptionSubCommand{
-						{
-							Name:        "add",
-							Description: "配信除外対象を追加します",
-							Options: []discord.ApplicationCommandOption{
-								discord.ApplicationCommandOptionString{
-									Name:        "kind",
-									Description: "対象種別",
-									Required:    true,
-									Choices: []discord.ApplicationCommandOptionChoiceString{
-										{Name: "shop (ショップID)", Value: "shop"},
-										{Name: "item (商品ID)", Value: "item"},
-									},
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "target_id",
-									Description: "ショップID または 商品ID",
-									Required:    true,
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "reason",
-									Description: "理由（任意）",
-									Required:    false,
-								},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "remove",
+					Description: "配信除外対象を解除します",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "kind",
+							Description: "対象種別",
+							Required:    true,
+							Choices: []discord.ApplicationCommandOptionChoiceString{
+								{Name: "shop", Value: "shop"},
+								{Name: "item", Value: "item"},
 							},
 						},
-						{
-							Name:        "remove",
-							Description: "配信除外対象を解除します",
-							Options: []discord.ApplicationCommandOption{
-								discord.ApplicationCommandOptionString{
-									Name:        "kind",
-									Description: "対象種別",
-									Required:    true,
-									Choices: []discord.ApplicationCommandOptionChoiceString{
-										{Name: "shop", Value: "shop"},
-										{Name: "item", Value: "item"},
-									},
-								},
-								discord.ApplicationCommandOptionString{
-									Name:        "target_id",
-									Description: "ショップID または 商品ID",
-									Required:    true,
-								},
-							},
-						},
-						{
-							Name:        "list",
-							Description: "配信除外リストを表示します",
+						discord.ApplicationCommandOptionString{
+							Name:        "target_id",
+							Description: "ショップID または 商品ID",
+							Required:    true,
 						},
 					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "配信除外リストを表示します",
 				},
 			},
 		},
@@ -129,32 +123,24 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		return
 	}
 	switch data.CommandName() {
-	case "vrc-items":
-		b.handleVRCItemsCommand(e, data)
+	case "setup", "status", "check", "unregister", "mode":
+		b.handleVRCItemsCommand(e, data, data.CommandName())
+	case "blocklist":
+		if !b.authz.IsOwner(e.User().ID) {
+			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ ブロックリスト管理はオーナー専用です。").WithEphemeral(true))
+			return
+		}
+		sub := ""
+		if data.SubCommandName != nil {
+			sub = *data.SubCommandName
+		}
+		b.handleBlocklistCommand(e, sub, data)
 	case "help":
 		b.handleHelp(e)
 	}
 }
 
-func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
-	group := ""
-	if data.SubCommandGroupName != nil {
-		group = *data.SubCommandGroupName
-	}
-	sub := ""
-	if data.SubCommandName != nil {
-		sub = *data.SubCommandName
-	}
-
-	if group == "blocklist" {
-		if !b.authz.IsOwner(e.User().ID) {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ ブロックリスト管理はオーナー専用です。").WithEphemeral(true))
-			return
-		}
-		b.handleBlocklistCommand(e, sub, data)
-		return
-	}
-
+func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string) {
 	if err := e.DeferCreateMessage(true); err != nil {
 		return
 	}
@@ -163,7 +149,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 
 	guildID := e.GuildID().String()
 
-	switch sub {
+	switch action {
 	case "setup":
 		if !hasManageGuild(e.Member()) {
 			b.editDeferred(e, "⛔ 通知設定を変更するには `サーバー管理 (ManageGuild)` 権限が必要です。")
@@ -184,7 +170,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 		}
 		state, _ := b.store.GetSourceState(ctx, "booth")
 
-		chText := "未設定（`/vrc-items setup` または招待リンクから設定できます）"
+		chText := "未設定（`/setup` または招待リンクから設定できます）"
 		modeText := vrcitems.ImageModeSafe
 		if subCfg != nil {
 			chText = fmt.Sprintf("<#%s>", subCfg.ChannelID)
@@ -264,7 +250,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			return
 		}
 		if !updated {
-			b.editDeferred(e, "⚠️ 先に `/vrc-items setup` で通知チャンネルを登録してください。")
+			b.editDeferred(e, "⚠️ 先に `/setup` で通知チャンネルを登録してください。")
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("✅ 画像表示モードを `%s` に変更しました。", policy))
@@ -401,10 +387,10 @@ func (b *Bot) handleHelp(e *events.ApplicationCommandInteractionCreate) {
 		WithDescription("VRChat 新着アイテムをリアルタイムで通知する公開 Bot です。").
 		WithColor(0xFC4D50).
 		AddField("導入方法（ゼロコマンド）", "専用招待リンクから通知先チャンネルを選ぶだけで自動設定されます。", false).
-		AddField("`/vrc-items setup`", "セットアップカードを再表示します（ManageGuild 限定）。", false).
-		AddField("`/vrc-items status`", "通知チャンネル・最終巡回時刻・総件数を確認します。", false).
-		AddField("`/vrc-items mode`", "非 NSFW チャンネルでの画像安全保護モードを切り替えます。", false).
-		AddField("`/vrc-items check` / `unregister`", "手動チェック（3分キャッシュ）や配信解除を行います。", false)
+		AddField("`/setup`", "セットアップカードを再表示します（ManageGuild 限定）。", false).
+		AddField("`/status`", "通知チャンネル・最終巡回時刻・総件数を確認します。", false).
+		AddField("`/mode`", "非 NSFW チャンネルでの画像安全保護モードを切り替えます。", false).
+		AddField("`/check` / `/unregister`", "手動チェック（3分キャッシュ）や配信解除を行います。", false)
 	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 }
 

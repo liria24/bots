@@ -156,11 +156,23 @@ func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID in
 
 	queryJSON, err := c.audioQuery(ctx, trimmed, styleID, speedScale)
 	if err != nil {
-		return nil, false, err
+		if _, ok := err.(*retryableWakeupError); ok && c.wakeup != nil {
+			c.wakeup.MarkPossiblySleeping()
+			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+				return nil, false, wakeErr
+			}
+			queryJSON, err = c.audioQuery(ctx, trimmed, styleID, speedScale)
+		}
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	wavBytes, err := c.synthesis(ctx, styleID, queryJSON)
 	if err != nil {
 		return nil, false, err
+	}
+	if c.wakeup != nil {
+		c.wakeup.MarkAwake()
 	}
 	pcm, err := ParsePCM48kStereoWAV(wavBytes)
 	if err != nil {
@@ -204,13 +216,23 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("voicevox /audio_query: %w", err)
+		wrapped := fmt.Errorf("voicevox /audio_query: %w", err)
+		if ctx.Err() == nil {
+			return nil, &retryableWakeupError{err: wrapped}
+		}
+		return nil, wrapped
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("voicevox /audio_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("voicevox /audio_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, &retryableWakeupError{err: statusErr}
+		default:
+			return nil, statusErr
+		}
 	}
 
 	var payload map[string]any
@@ -227,6 +249,18 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 		return nil, fmt.Errorf("voicevox encode modified audio_query: %w", err)
 	}
 	return out, nil
+}
+
+type retryableWakeupError struct {
+	err error
+}
+
+func (e *retryableWakeupError) Error() string {
+	return e.err.Error()
+}
+
+func (e *retryableWakeupError) Unwrap() error {
+	return e.err
 }
 
 func (c *VoicevoxClient) synthesis(ctx context.Context, styleID int, queryJSON []byte) ([]byte, error) {
