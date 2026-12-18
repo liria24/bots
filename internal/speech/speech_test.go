@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -828,5 +829,85 @@ func TestWakeupGateDecoupledCallerCancelAndSynthesis503Recovery(t *testing.T) {
 	synthMode.Store(1)
 	if _, _, err := vv.Synthesize(context.Background(), "テスト", 3, 1.0, 100); err != nil {
 		t.Fatalf("expected /synthesis 503 recovery, got %v", err)
+	}
+}
+
+func TestWakeupGateRefCountCancelsWhenAllWaitersLeave(t *testing.T) {
+	var blocking atomic.Bool
+	blocking.Store(true)
+	var versionAttempts atomic.Int32
+	probeStarted := make(chan struct{}, 4)
+	probeCanceled := make(chan struct{})
+	var closeCancelOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		versionAttempts.Add(1)
+		if blocking.Load() {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			closeCancelOnce.Do(func() {
+				close(probeCanceled)
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`"0.25.1"`))
+	}))
+	defer srv.Close()
+
+	gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, 5*time.Second))
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() { errCh1 <- gate.EnsureAwake(ctx1) }()
+	go func() { errCh2 <- gate.EnsureAwake(ctx2) }()
+
+	// Wait until the shared /version probe is actively blocking.
+	<-probeStarted
+
+	// 1. Cancel caller 1 -> caller 2 keeps the shared probe alive!
+	cancel1()
+	if err1 := <-errCh1; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected caller 1 context.Canceled, got %v", err1)
+	}
+	select {
+	case <-probeCanceled:
+		t.Fatal("shared probe must NOT cancel while caller 2 is still waiting")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 2. Cancel caller 2 (last waiter leaves) -> shared probe cancels immediately!
+	cancel2()
+	if err2 := <-errCh2; !errors.Is(err2, context.Canceled) {
+		t.Fatalf("expected caller 2 context.Canceled, got %v", err2)
+	}
+	select {
+	case <-probeCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected shared probeCtx cancelled promptly when all waiters left")
+	}
+
+	// Wait briefly to verify no stray backoff retries occur after cancellation.
+	attemptsAfterCancel := versionAttempts.Load()
+	time.Sleep(30 * time.Millisecond)
+	if versionAttempts.Load() != attemptsAfterCancel {
+		t.Fatalf("expected no further /version retries after all waiters left (%d -> %d)", attemptsAfterCancel, versionAttempts.Load())
+	}
+
+	// 3. Subsequent caller starts a fresh flight and succeeds.
+	blocking.Store(false)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	if err := gate.EnsureAwake(ctx3); err != nil {
+		t.Fatalf("expected fresh flight to succeed, got %v", err)
 	}
 }

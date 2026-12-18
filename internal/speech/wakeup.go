@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -50,6 +48,14 @@ func NewVoicevoxHTTPClient() *http.Client {
 	}
 }
 
+type wakeupFlight struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int
+	done    chan struct{}
+	err     error
+}
+
 // WakeupGate handles Railway Serverless VOICEVOX cold-start waking via GET /version
 // with exponential backoff absorbing initial WireGuard TCP `connection refused` responses.
 // Periodic background health checks are deliberately NEVER executed so VOICEVOX can sleep.
@@ -64,7 +70,9 @@ type WakeupGate struct {
 	awakeMu      sync.Mutex
 	lastSuccess  time.Time
 	logger       *slog.Logger
-	sf           singleflight.Group
+
+	flightMu sync.Mutex
+	flight   *wakeupFlight
 }
 
 // WakeupOption configures WakeupGate.
@@ -172,8 +180,9 @@ func (w *WakeupGate) now() time.Time {
 }
 
 // EnsureAwake probes GET /version with exponential backoff until VOICEVOX responds HTTP 200
-// or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe whose
-// timeout is decoupled from the first caller's context.
+// or maxWait / all waiting callers cancel. Concurrent callers share a single reference-counted
+// probe flight: cancelling one caller never aborts others, and once the last waiter leaves,
+// the shared probe context is cancelled immediately so VOICEVOX can begin idling.
 func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
@@ -181,54 +190,101 @@ func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.IsRecentlyAwake() {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	ch := w.sf.DoChan("wakeup", func() (any, error) {
-		if w.IsRecentlyAwake() {
-			return nil, nil
+	w.flightMu.Lock()
+	if w.IsRecentlyAwake() {
+		w.flightMu.Unlock()
+		return nil
+	}
+	f := w.flight
+	if f == nil {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), w.maxWait)
+		f = &wakeupFlight{
+			ctx:     probeCtx,
+			cancel:  probeCancel,
+			waiters: 1,
+			done:    make(chan struct{}),
 		}
-		probeCtx, cancel := context.WithTimeout(context.Background(), w.maxWait)
-		defer cancel()
-
-		delay := w.initialDelay
-		attempts := 0
-		var lastErr error
-
-		for {
-			attempts++
-			if err := w.probeVersion(probeCtx); err == nil {
-				w.MarkAwake()
-				if attempts > 1 {
-					w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
-				}
-				return nil, nil
-			} else {
-				lastErr = err
-			}
-
-			if probeCtx.Err() != nil {
-				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
-			}
-
-			timer := time.NewTimer(delay)
-			select {
-			case <-probeCtx.Done():
-				timer.Stop()
-				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
-			case <-timer.C:
-			}
-
-			delay *= 2
-			if delay > w.maxDelay {
-				delay = w.maxDelay
-			}
-		}
-	})
+		w.flight = f
+		go w.runWakeupFlight(f)
+	} else {
+		f.waiters++
+	}
+	w.flightMu.Unlock()
 
 	select {
+	case <-f.done:
+		w.releaseWaiter(f)
+		return f.err
 	case <-ctx.Done():
+		w.releaseWaiter(f)
 		return ctx.Err()
-	case res := <-ch:
-		return res.Err
+	}
+}
+
+func (w *WakeupGate) releaseWaiter(f *wakeupFlight) {
+	var cancel context.CancelFunc
+	w.flightMu.Lock()
+	f.waiters--
+	if f.waiters == 0 && w.flight == f {
+		w.flight = nil
+		cancel = f.cancel
+	}
+	w.flightMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (w *WakeupGate) runWakeupFlight(f *wakeupFlight) {
+	defer f.cancel()
+	f.err = w.probeLoop(f.ctx)
+
+	w.flightMu.Lock()
+	if w.flight == f {
+		w.flight = nil
+	}
+	w.flightMu.Unlock()
+
+	close(f.done)
+}
+
+func (w *WakeupGate) probeLoop(probeCtx context.Context) error {
+	delay := w.initialDelay
+	attempts := 0
+	var lastErr error
+
+	for {
+		attempts++
+		if err := w.probeVersion(probeCtx); err == nil {
+			w.MarkAwake()
+			if attempts > 1 {
+				w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
+			}
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		if probeCtx.Err() != nil {
+			return fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-probeCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+		case <-timer.C:
+		}
+
+		delay *= 2
+		if delay > w.maxDelay {
+			delay = w.maxDelay
+		}
 	}
 }
 
