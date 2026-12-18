@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27-bookworm AS builder
+FROM golang:1.27-trixie AS builder
 
 ARG TARGETARCH
 ARG LIBDAVE_VERSION=v1.3.0
@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
-# Install official Discord libdave C++ shared library & header matching godave/libdave v0.3.0.
+# Install official Discord libdave C++ shared library & header matching godave/libdave v1.3.0 support.
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64) LIBDAVE_ARCH="X64" ;; \
@@ -50,7 +50,7 @@ COPY . .
 
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/bots ./cmd/bots
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
