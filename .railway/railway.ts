@@ -1,94 +1,7 @@
 import { defineRailway, github, image, preserve, project, service, volume } from "railway/iac";
 
 export default defineRailway(() => {
-    // Phase-1 IaC keeps legacy services declared non-destructively until KV migration & DNS cutover complete.
-    const legacyDiscordVolume = volume("discord-bot-volume-OMmu", {
-        sizeMB: 500,
-        region: "asia-southeast1-eqsg3a",
-        allowOnlineResize: true,
-        alerts: {
-            usage: { "80": {}, "95": {}, "100": {} },
-        },
-    });
-
-    const legacyVrcVolume = volume("vrc-item-bot-booth-volume", {
-        sizeMB: 5000,
-        region: "asia-southeast1-eqsg3a",
-        allowOnlineResize: true,
-        alerts: {
-            usage: { "80": {}, "95": {}, "100": {} },
-        },
-    });
-
-    const legacyDiscord = service("discord", {
-        build: {
-            buildEnvironment: "V3",
-            builder: "RAILPACK",
-        },
-        deploy: {
-            runtime: "V2",
-            drainingSeconds: 0,
-            overlapSeconds: 0,
-            sleepApplication: true,
-            ipv6EgressEnabled: false,
-            useLegacyStacker: false,
-            multiRegionConfig: {
-                "asia-southeast1-eqsg3a": { numReplicas: 1 },
-            },
-        },
-        networking: {
-            customDomains: {
-                "discord.liria.me": {},
-            },
-        },
-        volumeMounts: {
-            "/app/data": legacyDiscordVolume,
-        },
-        variables: {
-            DISCORD_CLIENT_ID: preserve(),
-            DISCORD_INSTALL_LINK: preserve(),
-            DISCORD_TOKEN: preserve(),
-            EMAIL_MONITOR: preserve(),
-            KEY: preserve(),
-            MEMORY_MONITOR: preserve(),
-            SQLITE_DB_PATH: preserve(),
-        },
-    });
-
-    const legacyVrcItem = service("vrc-item-bot-booth", {
-        source: github("liria24/vrc-item-bot-booth", {
-            branch: "main",
-            checkSuites: false,
-        }),
-        build: {
-            buildEnvironment: "V3",
-            builder: "RAILPACK",
-        },
-        deploy: {
-            runtime: "V2",
-            ipv6EgressEnabled: false,
-            useLegacyStacker: false,
-            multiRegionConfig: {
-                "asia-southeast1-eqsg3a": { numReplicas: 1 },
-            },
-        },
-        networking: {
-            serviceDomains: {
-                "vrc-item-bot.up.railway.app": {},
-            },
-        },
-        volumeMounts: {
-            "/app/data": legacyVrcVolume,
-        },
-        variables: {
-            DISCORD_CLIENT_ID: preserve(),
-            DISCORD_INSTALL_LINK: preserve(),
-            DISCORD_TOKEN: preserve(),
-            KV_PATH: preserve(),
-        },
-    });
-
-    // Volume auto-backups are enabled via the Railway Dashboard to avoid CLI backupSchedules diff bugs.
+    // Volume auto-backups require Railway Pro plan; data resides on /data with manual backup support.
     const botsData = volume("bots-data", {
         sizeMB: 1024,
         region: "asia-southeast1-eqsg3a",
@@ -115,6 +28,13 @@ export default defineRailway(() => {
                 },
             },
         },
+        networking: {
+            customDomains: {
+                "discord.liria.me": {
+                    port: 8080,
+                },
+            },
+        },
         volumeMounts: {
             "/data": botsData,
         },
@@ -124,7 +44,7 @@ export default defineRailway(() => {
             DATA_DIR: "/data",
             PUBLIC_BASE_URL: "https://discord.liria.me",
             OIDC_AUDIENCE: "https://discord.liria.me",
-            VRCITEMS_MODE: "disabled",
+            VRCITEMS_MODE: "active",
             VOICEVOX_URL: "http://voicevox.railway.internal:50021",
             LIRIA_DISCORD_TOKEN: preserve(),
             LIRIA_OWNER_USER_IDS: preserve(),
@@ -159,10 +79,6 @@ export default defineRailway(() => {
 
     return project("bots", {
         resources: [
-            legacyDiscordVolume,
-            legacyVrcVolume,
-            legacyDiscord,
-            legacyVrcItem,
             botsData,
             bots,
             voicevox,
