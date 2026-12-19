@@ -6,10 +6,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/oidc"
 	"github.com/liria24/bots/internal/platform/services"
+	"github.com/liria24/bots/internal/speech"
 	"github.com/liria24/bots/internal/vrcitems"
 )
 
@@ -33,8 +35,18 @@ type AppConfig struct {
 	BlockedShops      []string
 	BlockedItems      []string
 	TTSToken             string
+	VoicevoxMode         string
 	VoicevoxURL          string
 	VoicevoxAPIKey       string
+	VoicevoxBin          string
+	VoicevoxUnixSocket   string
+	VoicevoxModelsDir    string
+	VoicevoxVVMTier      string
+	VoicevoxVVMTierSet   bool
+	VoicevoxLazyCacheDir string
+	VoicevoxVVMBaseURL   string
+	VoicevoxIdleTTL      time.Duration
+	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
@@ -88,6 +100,44 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	vvURL := strings.TrimSpace(os.Getenv("VOICEVOX_URL"))
+	vvMode := strings.ToLower(strings.TrimSpace(os.Getenv("VOICEVOX_MODE")))
+	switch vvMode {
+	case "":
+		if vvURL == "" {
+			vvMode = speech.VoicevoxModeEmbedded
+		} else {
+			vvMode = speech.VoicevoxModeRemote
+		}
+	case speech.VoicevoxModeEmbedded, speech.VoicevoxModeRemote:
+	default:
+		return AppConfig{}, fmt.Errorf("invalid VOICEVOX_MODE %q (expected embedded or remote)", vvMode)
+	}
+
+	vvTier := speech.DefaultVoicevoxVVMTier
+	vvTierSet := false
+	if raw, ok := os.LookupEnv("VOICEVOX_VVM_TIER"); ok {
+		vvTierSet = true
+		normalized := strings.ToLower(strings.TrimSpace(raw))
+		switch normalized {
+		case "", "none":
+			vvTier = ""
+		case "commercial", "full":
+			vvTier = normalized
+		default:
+			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_VVM_TIER %q (expected empty, commercial, or full)", raw)
+		}
+	}
+
+	vvIdleTTL, err := parseDurationEnv("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	vvStopGrace, err := parseDurationEnv("VOICEVOX_STOP_GRACE", speech.DefaultVoicevoxStopGrace)
+	if err != nil {
+		return AppConfig{}, err
+	}
+
 	return AppConfig{
 		HTTPAddr:             port,
 		DataDir:              envOr("DATA_DIR", "./data"),
@@ -108,8 +158,18 @@ func LoadConfig() (AppConfig, error) {
 		BlockedShops:         parseCSV(os.Getenv("VRCITEMS_BLOCKED_SHOPS")),
 		BlockedItems:         parseCSV(os.Getenv("VRCITEMS_BLOCKED_ITEMS")),
 		TTSToken:             strings.TrimSpace(os.Getenv("TTS_DISCORD_TOKEN")),
-		VoicevoxURL:          envOr("VOICEVOX_URL", "http://voicevox.railway.internal:50021"),
+		VoicevoxMode:         vvMode,
+		VoicevoxURL:          vvURL,
 		VoicevoxAPIKey:       strings.TrimSpace(os.Getenv("VOICEVOX_API_KEY")),
+		VoicevoxBin:          envOr("VOICEVOX_BIN", speech.DefaultVoicevoxBin),
+		VoicevoxUnixSocket:   strings.TrimSpace(os.Getenv("VOICEVOX_UNIX_SOCKET")),
+		VoicevoxModelsDir:    envOr("VOICEVOX_MODELS_DIR", speech.DefaultVoicevoxModelsDir),
+		VoicevoxVVMTier:      vvTier,
+		VoicevoxVVMTierSet:   vvTierSet,
+		VoicevoxLazyCacheDir: strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR")),
+		VoicevoxVVMBaseURL:   strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
+		VoicevoxIdleTTL:      vvIdleTTL,
+		VoicevoxStopGrace:    vvStopGrace,
 		OpenJTalkBin:         envOr("OPEN_JTALK_BIN", "open_jtalk"),
 		OpenJTalkDicDir:      envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
 		OpenJTalkVoiceDir:    envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
@@ -170,6 +230,27 @@ func parseBoolEnv(raw string) bool {
 	default:
 		return false
 	}
+}
+
+func parseDurationEnv(key string, def time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else {
+		var parseErr error
+		d, parseErr = time.ParseDuration(raw)
+		if parseErr != nil {
+			return 0, fmt.Errorf("invalid %s %q: %w", key, raw, parseErr)
+		}
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be positive", key, raw)
+	}
+	return d, nil
 }
 
 func parseLogLevel(raw string) slog.Level {

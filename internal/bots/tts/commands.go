@@ -271,15 +271,15 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 func buildHelpEmbed() discord.Embed {
 	return discord.NewEmbed().
 		WithTitle("🗣️ TTS Voice Reader Help").
-		WithDescription("内蔵 Open JTalk（Mei / Takumi / ATR503 全10声種）＋ 外部 `voicevox-go` マルチエンジン対応 DAVE E2EE 読み上げ Bot").
+		WithDescription("内蔵 Open JTalk（Mei / Takumi / ATR503 全10声種）＋ オンデマンド内蔵 `voicevox-go`（UNIX ドメインソケット子プロセス）マルチエンジン対応 DAVE E2EE 読み上げ Bot").
 		WithColor(0x22C55E).
-		AddField("基本操作", "`/join [text_channel]` 参加中の VC へ接続（実行者のボイスのみ先行予熱）\n`/leave` 切断（全 VC 終了時に VOICEVOX モデルを即時解放）\n`/skip` 再生中・待機中キューをスキップ", false).
+		AddField("基本操作", "`/join [text_channel]` 参加中の VC へ接続（実行者のボイスのみ先行予熱）\n`/leave` 切断（全 VC 退出後に VOICEVOX 子プロセスを停止しメモリを 0 MB 化）\n`/skip` 再生中・待機中キューをスキップ", false).
 		AddField("個人ボイス設定", "`/tts voice set` 自分のエンジン・声種（オートコンプリート対応）・話速・ピッチ・声道長を設定\n`/tts voice reset` サーバー既定に戻す\n`/tts voice show` 現在の有効設定を確認", false).
 		AddField("サーバー設定・辞書", "`/tts guild-default` 既定エンジン・声種・自動分散・VC 内蔵チャット併読を管理（ManageGuild）\n`/speed` サーバー既定話速 / `/volume` サーバー音量（10〜200%、標準100%）\n`/tts dict add|remove|list` ギルド別読み替え辞書（単語 / RE2 正規表現）", false).
 		AddField("ライセンス表記（OSS Credits）",
 			"• **Open JTalk / hts_engine / NAIST-jdic / nitech_jp_atr503_m001**: Nagoya Institute of Technology & Nara Institute of Science and Technology (Modified BSD License)\n"+
 				"• **HTS Voice \"Mei\" & \"Takumi\"**: Copyright (c) 2009-2018 MMDAgent Project Team, Nagoya Institute of Technology — **CC BY 3.0** (https://creativecommons.org/licenses/by/3.0/)\n"+
-				"• **VOICEVOX (`voicevox-go`)**: 各キャラクター利用規約に基づきクレジット表記（例: `VOICEVOX:ずんだもん`）をご利用ください。",
+				"• **VOICEVOX (`voicevox-go` / `voicevox_core` / `voicevox_onnxruntime` / `0.vvm`)**: 各キャラクター利用規約に基づきクレジット表記（例: `VOICEVOX:ずんだもん`）をご利用ください。詳細通知はコンテナ内 `/usr/share/licenses/bots/voicevox-go/` を参照してください。",
 			false)
 }
 
@@ -365,8 +365,14 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 
 	case "leave":
 		if !b.pipeline.Leave(ctx, guildID) {
+			if b.store != nil {
+				_ = b.store.DeleteTTSActiveSession(ctx, guildID.String())
+			}
 			b.editDeferred(e, "現在ボイスチャンネルに接続していません。")
 			return
+		}
+		if b.store != nil {
+			_ = b.store.DeleteTTSActiveSession(ctx, guildID.String())
 		}
 		b.editDeferred(e, "👋 ボイスチャンネルから切断しました。")
 

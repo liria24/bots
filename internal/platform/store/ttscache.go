@@ -3,7 +3,9 @@ package store
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +20,9 @@ const (
 	AudioCacheSegmentMain = "main"
 	// AudioCacheDecayHalfLife halves an entry's frequency score every 24 hours without hits.
 	AudioCacheDecayHalfLife = 24 * time.Hour
+	// MaxTTSCacheEntries caps the number of rows in tts_audio_cache so the in-memory existence filter
+	// stays strictly bounded (~1.1 MiB) even when many tiny audio chunks are cached.
+	MaxTTSCacheEntries = 32768
 
 	audioCacheTouchThrottle = 5 * time.Minute
 	evictScanBatchSize      = 64
@@ -100,6 +105,98 @@ type SpeakerCatalogEntry struct {
 	UpdatedAt   time.Time
 }
 
+// TTSActiveSession records an active VC session persisted across graceful restarts.
+type TTSActiveSession struct {
+	GuildID        string
+	VoiceChannelID string
+	TextChannelID  string
+	SavedAt        time.Time
+}
+
+// TTSCatalogMeta records the last synced embedded voicevox-go speaker catalog metadata.
+type TTSCatalogMeta struct {
+	VVMTier        string
+	BinFingerprint string
+	SyncedAt       time.Time
+}
+
+func cacheKeyPrefix(cacheKey string) [16]byte {
+	var prefix [16]byte
+	if len(cacheKey) >= 32 {
+		if n, err := hex.Decode(prefix[:], []byte(cacheKey[:32])); err == nil && n == 16 {
+			return prefix
+		}
+	}
+	sum := sha256.Sum256([]byte(cacheKey))
+	copy(prefix[:], sum[:16])
+	return prefix
+}
+
+func (s *Store) loadKnownCacheKeys(ctx context.Context) error {
+	rows, err := s.ttsCache.reader.QueryContext(ctx, `SELECT cache_key FROM tts_audio_cache;`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	keys := make(map[[16]byte]uint16)
+	count := 0
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return err
+		}
+		p := cacheKeyPrefix(k)
+		if keys[p] < math.MaxUint16 {
+			keys[p]++
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	s.cacheKeysMu.Lock()
+	s.knownCacheKeys = keys
+	s.knownCacheEntries = count
+	s.cacheKeysMu.Unlock()
+	return nil
+}
+
+func (s *Store) hasKnownCacheKey(cacheKey string) bool {
+	p := cacheKeyPrefix(cacheKey)
+	s.cacheKeysMu.RLock()
+	ok := s.knownCacheKeys[p] > 0
+	s.cacheKeysMu.RUnlock()
+	return ok
+}
+
+func (s *Store) addKnownCacheKeyLocked(cacheKey string) {
+	if s.knownCacheKeys == nil {
+		s.knownCacheKeys = make(map[[16]byte]uint16)
+	}
+	p := cacheKeyPrefix(cacheKey)
+	if s.knownCacheKeys[p] < math.MaxUint16 {
+		s.knownCacheKeys[p]++
+	}
+	s.knownCacheEntries++
+}
+
+func (s *Store) removeKnownCacheKeyLocked(cacheKey string) {
+	if s.knownCacheKeys == nil {
+		return
+	}
+	p := cacheKeyPrefix(cacheKey)
+	if cur := s.knownCacheKeys[p]; cur <= 1 {
+		delete(s.knownCacheKeys, p)
+	} else {
+		s.knownCacheKeys[p] = cur - 1
+	}
+	if s.knownCacheEntries > 0 {
+		s.knownCacheEntries--
+	}
+}
+
 func decayedLFUScore(score float64, updatedAtUnix, nowUnix int64) float64 {
 	if score <= 0 {
 		return 0
@@ -153,8 +250,12 @@ func (h *mainCandidateHeap) Pop() any {
 
 // GetAudioCache looks up a cached Opus blob by cacheKey and records a throttled hit/LRU update.
 // Segment promotion (Window -> Main) is performed strictly during Window eviction via TinyLFU admission,
-// never unconditionally on hit.
+// never unconditionally on hit. Misses short-circuit via the bounded in-memory prefix set without
+// issuing any SQLite query.
 func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Time) (*AudioCacheEntry, error) {
+	if !s.hasKnownCacheKey(cacheKey) {
+		return nil, nil
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -427,8 +528,17 @@ func (s *Store) queryMainBatch(
 }
 
 // PutAudioCache stores an Opus blob, maintains total_bytes and window_bytes in O(1) via tts_cache_meta,
-// and evicts lazily using indexed LIMIT batches + a min-heap (Window-LRU 20% + TinyLFU admission + Main LFU 80%).
+// and evicts lazily using indexed LIMIT batches + a min-heap (Window-LRU 20% + TinyLFU admission + Main LFU 80%),
+// enforcing both maxBytes and MaxTTSCacheEntries.
 func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64) error {
+	maxEntries := s.maxTTSCacheEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxTTSCacheEntries
+	}
+	return s.putAudioCache(ctx, entry, maxBytes, maxEntries)
+}
+
+func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxBytes int64, maxEntries int) error {
 	now := entry.CreatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -460,16 +570,17 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 
 	var touches map[string]pendingCacheTouch
 	var evictedKeys []string
+	var insertedNew bool
 
 	err := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
 		var (
-			oldSize        int64
-			oldSeg         string
-			oldScore       float64
-			oldScoreUpd    int64
-			oldLastAccess  int64
-			existed        bool
-			windowDelta    int64
+			oldSize       int64
+			oldSeg        string
+			oldScore      float64
+			oldScoreUpd   int64
+			oldLastAccess int64
+			existed       bool
+			windowDelta   int64
 		)
 		qErr := tx.QueryRowContext(ctx,
 			`SELECT byte_size, segment, hit_score, score_updated_at, last_accessed_at
@@ -499,6 +610,7 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 				windowDelta = entry.ByteSize - oldSize
 			}
 		} else if errors.Is(qErr, sql.ErrNoRows) {
+			insertedNew = true
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO tts_audio_cache
 				   (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size,
@@ -537,8 +649,29 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 		).Scan(&total, &windowBytes); err != nil {
 			return fmt.Errorf("read audio cache meta: %w", err)
 		}
-		if maxBytes <= 0 || total <= maxBytes {
+
+		s.cacheKeysMu.RLock()
+		projectedEntries := s.knownCacheEntries
+		s.cacheKeysMu.RUnlock()
+		if !existed {
+			projectedEntries++
+		}
+
+		needByteEvict := maxBytes > 0 && total > maxBytes
+		needEntryEvict := maxEntries > 0 && projectedEntries > maxEntries
+		if !needByteEvict && !needEntryEvict {
 			return nil
+		}
+
+		var totalEntries, windowEntries int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tts_audio_cache;`).Scan(&totalEntries); err != nil {
+			return fmt.Errorf("count audio cache entries: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM tts_audio_cache WHERE segment = ?;`,
+			AudioCacheSegmentWindow,
+		).Scan(&windowEntries); err != nil {
+			return fmt.Errorf("count window audio cache entries: %w", err)
 		}
 
 		// Flush buffered hits so LFU scores and recency timestamps are exact prior to eviction.
@@ -561,6 +694,25 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 		}
 		mainBudget := maxBytes - windowBudget
 		mainBytes := max(int64(0), total-windowBytes)
+
+		windowEntryBudget := maxEntries / 5
+		if windowEntryBudget < 1 {
+			windowEntryBudget = 1
+		}
+		mainEntryBudget := maxEntries - windowEntryBudget
+		mainEntries := max(0, totalEntries-windowEntries)
+
+		overCap := func() bool {
+			return (maxBytes > 0 && total > maxBytes) || (maxEntries > 0 && totalEntries > maxEntries)
+		}
+		overWindowCap := func() bool {
+			return (maxBytes > 0 && windowBytes > windowBudget) || (maxEntries > 0 && windowEntries > windowEntryBudget)
+		}
+		canFitMain := func(sz int64) bool {
+			byteOK := maxBytes <= 0 || mainBytes+sz <= mainBudget
+			entryOK := maxEntries <= 0 || mainEntries+1 <= mainEntryBudget
+			return byteOK && entryOK
+		}
 
 		var (
 			mainHeap      mainCandidateHeap
@@ -609,15 +761,19 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 				evictedKeys = append(evictedKeys, v.key)
 				mainBytes -= sz
 				total -= sz
+				mainEntries--
+				totalEntries--
 				return
 			}
 			evictedKeys = append(evictedKeys, v.key)
 			mainBytes -= v.byteSize
 			total -= v.byteSize
+			mainEntries--
+			totalEntries--
 		}
 
 		// Phase 1: Trim Window (20%) using LRU order and TinyLFU admission against Main (80%).
-		for total > maxBytes && windowBytes > windowBudget && !winExhausted {
+		for overCap() && overWindowCap() && !winExhausted {
 			batch, err := s.queryWindowBatch(ctx, tx, entry.CacheKey, winHasCursor, winCurLast, winCurCreate, winCurKey)
 			if err != nil {
 				return fmt.Errorf("query window cache batch: %w", err)
@@ -633,17 +789,19 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 				winCurLast = wc.lastAccessedAt
 				winCurCreate = wc.createdAt
 				winCurKey = wc.key
-				if total <= maxBytes || windowBytes <= windowBudget {
+				if !overCap() || !overWindowCap() {
 					deferredWin = append(deferredWin, wc)
 					continue
 				}
 				wc.decayedScore = decayedLFUScore(wc.hitScore, wc.scoreUpdatedAt, evalNowUnix)
-				if wc.byteSize <= mainBudget {
-					if wc.decayedScore > 1.0 && mainBytes+wc.byteSize <= mainBudget {
+				if maxBytes <= 0 || wc.byteSize <= mainBudget {
+					if wc.decayedScore > 1.0 && canFitMain(wc.byteSize) {
 						promotedSizes[wc.key] = wc.byteSize
 						wc.segment = AudioCacheSegmentMain
 						windowBytes -= wc.byteSize
 						mainBytes += wc.byteSize
+						windowEntries--
+						mainEntries++
 						heap.Push(&mainHeap, wc)
 						continue
 					}
@@ -659,6 +817,8 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 						wc.segment = AudioCacheSegmentMain
 						windowBytes -= wc.byteSize
 						mainBytes += wc.byteSize
+						windowEntries--
+						mainEntries++
 						heap.Push(&mainHeap, wc)
 						continue
 					}
@@ -666,11 +826,13 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 				evictedKeys = append(evictedKeys, wc.key)
 				windowBytes -= wc.byteSize
 				total -= wc.byteSize
+				windowEntries--
+				totalEntries--
 			}
 		}
 
-		// Phase 2: If still over maxBytes, evict lowest time-decayed LFU entries from Main (80%).
-		for total > maxBytes {
+		// Phase 2: If still over capacity, evict lowest time-decayed LFU entries from Main (80%).
+		for overCap() {
 			if mainHeap.Len() == 0 {
 				if err := refillMain(); err != nil {
 					return err
@@ -685,14 +847,16 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 
 		// Phase 3: Final hard-cap fallback — evict remaining Window entries (LRU).
 		for _, wc := range deferredWin {
-			if total <= maxBytes {
+			if !overCap() {
 				break
 			}
 			evictedKeys = append(evictedKeys, wc.key)
 			windowBytes -= wc.byteSize
 			total -= wc.byteSize
+			windowEntries--
+			totalEntries--
 		}
-		for total > maxBytes && !winExhausted {
+		for overCap() && !winExhausted {
 			batch, err := s.queryWindowBatch(ctx, tx, entry.CacheKey, winHasCursor, winCurLast, winCurCreate, winCurKey)
 			if err != nil {
 				return fmt.Errorf("query fallback window batch: %w", err)
@@ -708,12 +872,14 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 				winCurLast = wc.lastAccessedAt
 				winCurCreate = wc.createdAt
 				winCurKey = wc.key
-				if total <= maxBytes {
+				if !overCap() {
 					break
 				}
 				evictedKeys = append(evictedKeys, wc.key)
 				windowBytes -= wc.byteSize
 				total -= wc.byteSize
+				windowEntries--
+				totalEntries--
 			}
 		}
 
@@ -776,6 +942,15 @@ func (s *Store) PutAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 		s.restorePendingTouches(touches)
 		return err
 	}
+
+	s.cacheKeysMu.Lock()
+	if insertedNew {
+		s.addKnownCacheKeyLocked(entry.CacheKey)
+	}
+	for _, k := range evictedKeys {
+		s.removeKnownCacheKeyLocked(k)
+	}
+	s.cacheKeysMu.Unlock()
 
 	s.touchMu.Lock()
 	for k, pt := range touches {
@@ -1231,4 +1406,168 @@ func (s *Store) CountTTSDictionary(ctx context.Context, guildID string) (int, er
 		guildID,
 	).Scan(&count)
 	return count, err
+}
+
+// SaveTTSActiveSessions atomically replaces persisted active VC sessions on graceful shutdown.
+func (s *Store) SaveTTSActiveSessions(ctx context.Context, sessions []TTSActiveSession) error {
+	nowUnix := time.Now().UTC().Unix()
+	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tts_active_sessions;`); err != nil {
+			return fmt.Errorf("clear tts_active_sessions: %w", err)
+		}
+		if len(sessions) == 0 {
+			return nil
+		}
+		stmt, err := tx.PrepareContext(ctx,
+			`INSERT INTO tts_active_sessions (guild_id, voice_channel_id, text_channel_id, saved_at)
+			 VALUES (?, ?, ?, ?);`,
+		)
+		if err != nil {
+			return fmt.Errorf("prepare tts_active_sessions insert: %w", err)
+		}
+		defer stmt.Close()
+		for _, sess := range sessions {
+			ts := nowUnix
+			if !sess.SavedAt.IsZero() {
+				ts = sess.SavedAt.UTC().Unix()
+			}
+			if _, err := stmt.ExecContext(ctx, sess.GuildID, sess.VoiceChannelID, sess.TextChannelID, ts); err != nil {
+				return fmt.Errorf("insert active session %s: %w", sess.GuildID, err)
+			}
+		}
+		return nil
+	})
+}
+
+// DeleteTTSActiveSession deletes any persisted active VC session for guildID.
+func (s *Store) DeleteTTSActiveSession(ctx context.Context, guildID string) error {
+	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM tts_active_sessions WHERE guild_id = ?;`, guildID)
+		return err
+	})
+}
+
+// PopTTSActiveSession atomically deletes and returns the saved active VC session for guildID.
+func (s *Store) PopTTSActiveSession(ctx context.Context, guildID string) (*TTSActiveSession, error) {
+	var sess TTSActiveSession
+	var savedAt int64
+	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx,
+			`DELETE FROM tts_active_sessions
+			 WHERE guild_id = ?
+			 RETURNING guild_id, voice_channel_id, text_channel_id, saved_at;`,
+			guildID,
+		).Scan(&sess.GuildID, &sess.VoiceChannelID, &sess.TextChannelID, &savedAt)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pop tts active session: %w", err)
+	}
+	sess.SavedAt = time.Unix(savedAt, 0).UTC()
+	return &sess, nil
+}
+
+// ListTTSActiveSessions returns all currently persisted active VC sessions.
+func (s *Store) ListTTSActiveSessions(ctx context.Context) ([]TTSActiveSession, error) {
+	rows, err := s.bots.reader.QueryContext(ctx,
+		`SELECT guild_id, voice_channel_id, text_channel_id, saved_at
+		 FROM tts_active_sessions
+		 ORDER BY guild_id ASC;`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list tts active sessions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []TTSActiveSession
+	for rows.Next() {
+		var sess TTSActiveSession
+		var savedAt int64
+		if err := rows.Scan(&sess.GuildID, &sess.VoiceChannelID, &sess.TextChannelID, &savedAt); err != nil {
+			return nil, fmt.Errorf("scan tts active session: %w", err)
+		}
+		sess.SavedAt = time.Unix(savedAt, 0).UTC()
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// GetTTSCatalogMeta loads the last synced embedded voicevox-go catalog metadata.
+func (s *Store) GetTTSCatalogMeta(ctx context.Context) (*TTSCatalogMeta, error) {
+	var meta TTSCatalogMeta
+	var syncedAt int64
+	err := s.bots.reader.QueryRowContext(ctx,
+		`SELECT vvm_tier, bin_fingerprint, synced_at
+		 FROM tts_catalog_meta
+		 WHERE id = 1;`,
+	).Scan(&meta.VVMTier, &meta.BinFingerprint, &syncedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get tts catalog meta: %w", err)
+	}
+	meta.SyncedAt = time.Unix(syncedAt, 0).UTC()
+	return &meta, nil
+}
+
+// UpsertTTSCatalogMeta writes the embedded voicevox-go catalog metadata singleton row.
+func (s *Store) UpsertTTSCatalogMeta(ctx context.Context, meta TTSCatalogMeta) error {
+	now := meta.SyncedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO tts_catalog_meta (id, vvm_tier, bin_fingerprint, synced_at)
+			 VALUES (1, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   vvm_tier = excluded.vvm_tier,
+			   bin_fingerprint = excluded.bin_fingerprint,
+			   synced_at = excluded.synced_at;`,
+			meta.VVMTier, meta.BinFingerprint, now.Unix(),
+		)
+		return err
+	})
+}
+
+// ReplaceSpeakerCatalogWithMeta atomically replaces tts_speaker_catalog and updates tts_catalog_meta.
+func (s *Store) ReplaceSpeakerCatalogWithMeta(ctx context.Context, entries []SpeakerCatalogEntry, meta TTSCatalogMeta) error {
+	now := meta.SyncedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ts := now.Unix()
+	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tts_speaker_catalog;`); err != nil {
+			return fmt.Errorf("clear speaker catalog: %w", err)
+		}
+		stmt, err := tx.PrepareContext(ctx,
+			`INSERT INTO tts_speaker_catalog (style_id, speaker_name, style_name, speaker_uuid, updated_at)
+			 VALUES (?, ?, ?, ?, ?);`,
+		)
+		if err != nil {
+			return fmt.Errorf("prepare speaker catalog insert: %w", err)
+		}
+		defer stmt.Close()
+		for _, e := range entries {
+			if _, err := stmt.ExecContext(ctx, e.StyleID, e.SpeakerName, e.StyleName, e.SpeakerUUID, ts); err != nil {
+				return fmt.Errorf("insert speaker style %d: %w", e.StyleID, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO tts_catalog_meta (id, vvm_tier, bin_fingerprint, synced_at)
+			 VALUES (1, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   vvm_tier = excluded.vvm_tier,
+			   bin_fingerprint = excluded.bin_fingerprint,
+			   synced_at = excluded.synced_at;`,
+			meta.VVMTier, meta.BinFingerprint, ts,
+		); err != nil {
+			return fmt.Errorf("upsert tts catalog meta: %w", err)
+		}
+		return nil
+	})
 }

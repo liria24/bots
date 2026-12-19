@@ -27,13 +27,19 @@ jobs:
           docker build --target builder -t bots:builder .
           docker run --rm -e CGO_ENABLED=1 bots:builder go vet ./...
           docker run --rm -e CGO_ENABLED=1 bots:builder go test -race -count=1 ./...
-      - name: Build slim runtime image and verify linkage and Open JTalk
+      - name: Build slim runtime image and verify linkage, Open JTalk, and embedded voicevox-go
         run: |
           docker build -t bots:ci .
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
           docker run --rm --entrypoint sh bots:ci -c "
             set -eu
+            test -z \"\${LD_PRELOAD:-}\"
+            test \"\$(id -u voicevox)\" = \"10001\"
+            test -f /var/lib/voicevox/models/0.vvm
+            test -f /usr/share/licenses/bots/voicevox-go/TERMS.txt
+            ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
+            ldd /usr/local/bin/voicevox-go | grep -q libopus
             test -f /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
             test -f /usr/share/licenses/bots/mei/COPYRIGHT.txt
             test -f /usr/share/licenses/bots/takumi/COPYRIGHT.txt
@@ -60,6 +66,8 @@ jobs:
             test \"\$HEAD\" = \"RIFF\"
             echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
           "
+          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
+          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
           docker run --rm bots:ci import-booth-kv --help || true
 
   railway-iac:
@@ -74,9 +82,16 @@ jobs:
       - name: Evaluate .railway/railway.ts
         run: |
           node --experimental-strip-types --input-type=module -e '
+            import assert from "node:assert/strict";
             import mod from "./.railway/railway.ts";
             const g = await mod({});
             if (!g || !Array.isArray(g.resources)) throw new Error("invalid graph");
             const names = g.resources.map((r) => `${r.type}:${r.name}`);
             console.log("Evaluated resources:", names.join(", "));
+            assert.deepEqual(names, ["volume:bots-data", "service:bots"]);
+            const bots = g.resources.find((r) => r.type === "service" && r.name === "bots");
+            assert.ok(bots, "missing service:bots");
+            assert.equal("VOICEVOX_URL" in bots.variables, false, "VOICEVOX_URL must be removed");
+            assert.equal("VOICEVOX_API_KEY" in bots.variables, false, "VOICEVOX_API_KEY must be removed");
+            assert.deepEqual(bots.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
           '

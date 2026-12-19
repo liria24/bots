@@ -236,6 +236,39 @@ func (c *SpeakerCatalog) UpdateFromSpeakers(ctx context.Context, styles []Style)
 	return nil
 }
 
+// UpdateFromSpeakersWithMeta replaces the cached speaker catalog in memory and atomically
+// persists both tts_speaker_catalog and tts_catalog_meta in SQLite.
+func (c *SpeakerCatalog) UpdateFromSpeakersWithMeta(ctx context.Context, styles []Style, meta store.TTSCatalogMeta) error {
+	if len(styles) == 0 {
+		return nil
+	}
+	now := meta.SyncedAt
+	if now.IsZero() {
+		now = c.nowFn().UTC()
+	}
+	meta.SyncedAt = now
+	c.setStyles(styles, true, now)
+
+	if c.store == nil {
+		return nil
+	}
+	rows := make([]store.SpeakerCatalogEntry, 0, len(styles))
+	for _, s := range styles {
+		rows = append(rows, store.SpeakerCatalogEntry{
+			StyleID:     s.ID,
+			SpeakerName: s.SpeakerName,
+			StyleName:   s.StyleName,
+			SpeakerUUID: s.SpeakerUUID,
+			UpdatedAt:   now,
+		})
+	}
+	if err := c.store.ReplaceSpeakerCatalogWithMeta(ctx, rows, meta); err != nil {
+		c.logger.Warn("failed to persist speaker catalog with meta", slog.Any("err", err))
+		return err
+	}
+	return nil
+}
+
 // Lookup returns the cached style metadata for styleID.
 func (c *SpeakerCatalog) Lookup(styleID int) (Style, bool) {
 	c.mu.RLock()

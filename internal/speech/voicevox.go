@@ -139,6 +139,7 @@ type VoicevoxClient struct {
 	baseURL    string
 	apiKey     string
 	httpClient *http.Client
+	supervisor *VoicevoxSupervisor
 	wakeup     *WakeupGate
 	catalog    *SpeakerCatalog
 	prewarm    *PrewarmTracker
@@ -189,6 +190,17 @@ func WithSpeakerCatalog(cat *SpeakerCatalog) VoicevoxOption {
 func WithPrewarmTracker(tracker *PrewarmTracker) VoicevoxOption {
 	return func(c *VoicevoxClient) {
 		c.prewarm = tracker
+	}
+}
+
+// WithVoicevoxSupervisor switches VoicevoxClient into embedded UNIX-domain-socket subprocess mode.
+func WithVoicevoxSupervisor(sup *VoicevoxSupervisor) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		if sup != nil {
+			c.supervisor = sup
+			c.baseURL = "http://unix"
+			c.httpClient = sup.HTTPClient()
+		}
 	}
 }
 
@@ -278,7 +290,15 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	if c.baseURL == "" {
 		return nil, errors.New("speech: VOICEVOX_URL is not configured")
 	}
-	if c.wakeup != nil {
+
+	var gen uint64
+	if c.supervisor != nil {
+		var err error
+		gen, err = c.supervisor.ensureRunningGen(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else if c.wakeup != nil {
 		if err := c.wakeup.EnsureAwake(ctx); err != nil {
 			return nil, err
 		}
@@ -286,8 +306,14 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 
 	opusBlob, err := c.postV1TTS(ctx, norm)
 	if err != nil {
-		var retryErr *retryableWakeupError
-		if errors.As(err, &retryErr) && c.wakeup != nil {
+		if c.supervisor != nil {
+			if ctx.Err() == nil && isEmbeddedRetryable(err) {
+				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
+					return nil, recErr
+				}
+				opusBlob, err = c.postV1TTS(ctx, norm)
+			}
+		} else if c.wakeup != nil && isRemoteRetryable(err) {
 			c.wakeup.MarkPossiblySleeping()
 			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
 				return nil, wakeErr
@@ -299,7 +325,7 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		}
 	}
 
-	if c.wakeup != nil {
+	if c.supervisor == nil && c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
 	if c.prewarm != nil {
@@ -335,22 +361,16 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		wrapped := fmt.Errorf("voicevox /v1/tts: %w", err)
-		if ctx.Err() == nil {
-			return nil, &retryableWakeupError{err: wrapped}
-		}
-		return nil, wrapped
+		return nil, &voicevoxTransportError{op: "/v1/tts", err: err}
 	}
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		statusErr := fmt.Errorf("voicevox /v1/tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		switch resp.StatusCode {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return nil, &retryableWakeupError{err: statusErr}
-		default:
-			return nil, statusErr
+		return nil, &voicevoxHTTPError{
+			op:     "/v1/tts",
+			status: resp.StatusCode,
+			body:   strings.TrimSpace(string(body)),
 		}
 	}
 
@@ -447,7 +467,15 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 	if c.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
 	}
-	if c.wakeup != nil {
+
+	var gen uint64
+	if c.supervisor != nil {
+		var err error
+		gen, err = c.supervisor.ensureRunningGen(ctx)
+		if err != nil {
+			return err
+		}
+	} else if c.wakeup != nil {
 		if err := c.wakeup.EnsureAwake(ctx); err != nil {
 			return err
 		}
@@ -455,8 +483,14 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 
 	err := c.postPrewarm(ctx, styleIDs, unclaimed)
 	if err != nil {
-		var retryErr *retryableWakeupError
-		if errors.As(err, &retryErr) && c.wakeup != nil {
+		if c.supervisor != nil {
+			if ctx.Err() == nil && isEmbeddedRetryable(err) {
+				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
+					return recErr
+				}
+				err = c.postPrewarm(ctx, styleIDs, unclaimed)
+			}
+		} else if c.wakeup != nil && isRemoteRetryable(err) {
 			c.wakeup.MarkPossiblySleeping()
 			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
 				return wakeErr
@@ -468,7 +502,7 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 		}
 	}
 
-	if c.wakeup != nil {
+	if c.supervisor == nil && c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
 	if c.prewarm != nil {
@@ -497,22 +531,16 @@ func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclai
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		wrapped := fmt.Errorf("voicevox /v1/prewarm: %w", err)
-		if ctx.Err() == nil {
-			return &retryableWakeupError{err: wrapped}
-		}
-		return wrapped
+		return &voicevoxTransportError{op: "/v1/prewarm", err: err}
 	}
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		statusErr := fmt.Errorf("voicevox /v1/prewarm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		switch resp.StatusCode {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return &retryableWakeupError{err: statusErr}
-		default:
-			return statusErr
+		return &voicevoxHTTPError{
+			op:     "/v1/prewarm",
+			status: resp.StatusCode,
+			body:   strings.TrimSpace(string(body)),
 		}
 	}
 	return nil
@@ -522,13 +550,17 @@ type unloadRequest struct {
 	All bool `json:"all"`
 }
 
-// UnloadAll sends POST /v1/unload {"all": true} ONLY if voicevox-go was recently awake,
-// preventing unnecessary wakeups of a sleeping $0 Serverless container.
+// UnloadAll sends POST /v1/unload {"all": true} ONLY if voicevox-go is currently running
+// (embedded mode) or was recently awake (remote Serverless mode).
 func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 	if c.baseURL == "" {
 		return nil
 	}
-	if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+	if c.supervisor != nil {
+		if !c.supervisor.IsRunning() {
+			return nil
+		}
+	} else if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
 		return nil
 	}
 
@@ -611,9 +643,17 @@ func (c *VoicevoxClient) fetchSpeakersPath(ctx context.Context, path string) ([]
 		return nil, resp.StatusCode, fmt.Errorf("voicevox GET %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	var speakers []apiSpeaker
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&speakers); err != nil {
+	styles, err := parseAPISpeakers(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("voicevox decode %s: %w", path, err)
+	}
+	return styles, resp.StatusCode, nil
+}
+
+func parseAPISpeakers(r io.Reader) ([]Style, error) {
+	var speakers []apiSpeaker
+	if err := json.NewDecoder(r).Decode(&speakers); err != nil {
+		return nil, err
 	}
 
 	var styles []Style
@@ -630,7 +670,7 @@ func (c *VoicevoxClient) fetchSpeakersPath(ctx context.Context, path string) ([]
 			})
 		}
 	}
-	return styles, resp.StatusCode, nil
+	return styles, nil
 }
 
 // SyncCatalog fetches speakers from voicevox-go and updates the attached SpeakerCatalog + SQLite.
@@ -649,6 +689,9 @@ func (c *VoicevoxClient) SyncCatalog(ctx context.Context) error {
 // only when the catalog is missing/stale and voicevox-go is already known to be awake.
 func (c *VoicevoxClient) SyncCatalogIfNeeded() {
 	if c.catalog == nil || !c.catalog.NeedsSync(c.nowFn(), c.catalogTTL) {
+		return
+	}
+	if c.supervisor != nil && !c.supervisor.IsRunning() {
 		return
 	}
 	go func() {
@@ -671,14 +714,59 @@ func (c *VoicevoxClient) applyAuth(req *http.Request) {
 	}
 }
 
-type retryableWakeupError struct {
+type voicevoxTransportError struct {
+	op  string
 	err error
 }
 
-func (e *retryableWakeupError) Error() string {
-	return e.err.Error()
+func (e *voicevoxTransportError) Error() string {
+	return fmt.Sprintf("voicevox %s: %v", e.op, e.err)
 }
 
-func (e *retryableWakeupError) Unwrap() error {
+func (e *voicevoxTransportError) Unwrap() error {
 	return e.err
+}
+
+type voicevoxHTTPError struct {
+	op     string
+	status int
+	body   string
+}
+
+func (e *voicevoxHTTPError) Error() string {
+	return fmt.Sprintf("voicevox %s HTTP %d: %s", e.op, e.status, e.body)
+}
+
+func isEmbeddedRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *voicevoxHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.status == http.StatusServiceUnavailable && strings.Contains(httpErr.body, "worker_draining")
+	}
+	var trErr *voicevoxTransportError
+	if errors.As(err, &trErr) {
+		return errors.Is(trErr.err, io.EOF) ||
+			errors.Is(trErr.err, io.ErrUnexpectedEOF) ||
+			isSocketRetryableErrno(trErr.err)
+	}
+	return false
+}
+
+func isRemoteRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *voicevoxHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
+	}
+	var trErr *voicevoxTransportError
+	return errors.As(err, &trErr)
 }

@@ -167,6 +167,23 @@ var botsMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 5,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tts_active_sessions (
+				guild_id TEXT PRIMARY KEY,
+				voice_channel_id TEXT NOT NULL,
+				text_channel_id TEXT NOT NULL,
+				saved_at INTEGER NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS tts_catalog_meta (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				vvm_tier TEXT NOT NULL,
+				bin_fingerprint TEXT NOT NULL,
+				synced_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{
