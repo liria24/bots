@@ -1,5 +1,33 @@
 # syntax=docker/dockerfile:1
 
+FROM debian:trixie-slim AS voices-downloader
+
+ENV MMDAGENT_URL="https://downloads.sourceforge.net/project/mmdagent/MMDAgent_Example/MMDAgent_Example-1.8/MMDAgent_Example-1.8.zip"
+ENV MMDAGENT_SHA256="f702f2109a07dca103c7b9a5123a25c6dda038f0d7fcc899ff0281d07e873a63"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    unzip \
+  && rm -rf /var/lib/apt/lists/* \
+  && set -eux; \
+     curl -fsSL --retry 3 "${MMDAGENT_URL}" -o /tmp/mmdagent.zip; \
+     echo "${MMDAGENT_SHA256}  /tmp/mmdagent.zip" | sha256sum -c -; \
+     mkdir -p /out/voices/mei /out/voices/takumi /out/licenses/mei /out/licenses/takumi /tmp/mmd; \
+     unzip -q /tmp/mmdagent.zip \
+       "MMDAgent_Example-1.8/Voice/mei/*.htsvoice" \
+       "MMDAgent_Example-1.8/Voice/mei/COPYRIGHT.txt" \
+       "MMDAgent_Example-1.8/Voice/mei/README.txt" \
+       "MMDAgent_Example-1.8/Voice/takumi/*.htsvoice" \
+       "MMDAgent_Example-1.8/Voice/takumi/COPYRIGHT.txt" \
+       "MMDAgent_Example-1.8/Voice/takumi/README.txt" \
+       -d /tmp/mmd; \
+     cp /tmp/mmd/MMDAgent_Example-1.8/Voice/mei/*.htsvoice /out/voices/mei/; \
+     cp /tmp/mmd/MMDAgent_Example-1.8/Voice/mei/COPYRIGHT.txt /tmp/mmd/MMDAgent_Example-1.8/Voice/mei/README.txt /out/licenses/mei/; \
+     cp /tmp/mmd/MMDAgent_Example-1.8/Voice/takumi/*.htsvoice /out/voices/takumi/; \
+     cp /tmp/mmd/MMDAgent_Example-1.8/Voice/takumi/COPYRIGHT.txt /tmp/mmd/MMDAgent_Example-1.8/Voice/takumi/README.txt /out/licenses/takumi/; \
+     rm -rf /tmp/mmdagent.zip /tmp/mmd
+
 FROM golang:1.27-trixie AS builder
 
 ARG TARGETARCH
@@ -52,12 +80,25 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/bots ./cmd/bots
 
 FROM debian:trixie-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /etc/apt/sources.list.d/debian.sources \
+  && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libopus0 \
     libstdc++6 \
     tzdata \
-  && rm -rf /var/lib/apt/lists/*
+    open-jtalk \
+    open-jtalk-mecab-naist-jdic \
+    hts-voice-nitech-jp-atr503-m001 \
+  && rm -rf /var/lib/apt/lists/* \
+  && mkdir -p /usr/share/licenses/bots \
+  && cp /usr/share/doc/open-jtalk/copyright /usr/share/licenses/bots/open-jtalk-copyright \
+  && cp /usr/share/doc/open-jtalk-mecab-naist-jdic/copyright /usr/share/licenses/bots/open-jtalk-mecab-naist-jdic-copyright \
+  && cp /usr/share/doc/hts-voice-nitech-jp-atr503-m001/copyright /usr/share/licenses/bots/hts-voice-nitech-jp-atr503-m001-copyright
+
+COPY --from=voices-downloader /out/voices/mei/ /usr/share/hts-voice/mei/
+COPY --from=voices-downloader /out/voices/takumi/ /usr/share/hts-voice/takumi/
+COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/bots/
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
 
 COPY --from=builder /out/bots /usr/local/bin/bots
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so

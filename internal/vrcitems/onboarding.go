@@ -106,6 +106,15 @@ func WithDefaultSources(sources []string) OnboardingOption {
 	}
 }
 
+// WithSourceRegistry sets the default catalog source IDs from a SourceRegistry.
+func WithSourceRegistry(reg *SourceRegistry) OnboardingOption {
+	return func(m *OnboardingManager) {
+		if ids := reg.IDs(); len(ids) > 0 {
+			m.defaultSources = ids
+		}
+	}
+}
+
 // NewOnboardingManager creates an OnboardingManager.
 func NewOnboardingManager(
 	st *store.Store,
@@ -132,7 +141,7 @@ func NewOnboardingManager(
 		redirectURI:    strings.TrimRight(strings.TrimSpace(redirectURI), "/"),
 		stateSecret:    secret,
 		debounceDelay:  defaultDebounceDelay,
-		defaultSources: []string{"booth"},
+		defaultSources: nil, // Empty subscribes to all registered sources in Broadcaster.
 		logger:         logger.With(slog.String("component", "vrcitems-onboarding")),
 		nowFn:          time.Now,
 		pending:        make(map[snowflake.ID]*time.Timer),

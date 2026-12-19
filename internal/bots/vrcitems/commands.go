@@ -34,11 +34,6 @@ func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.Appli
 			Value: src.ID(),
 		})
 	}
-	if len(sourceChoices) == 0 {
-		sourceChoices = []discord.ApplicationCommandOptionChoiceString{
-			{Name: "BOOTH", Value: "booth"},
-		}
-	}
 
 	cmds := []discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{

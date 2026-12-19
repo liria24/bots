@@ -312,11 +312,8 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 
 // UtteranceTask represents a queued TTS message (one or more prosody chunks) for synthesis/playback.
 type UtteranceTask struct {
-	Text          string
-	Chunks        []string
-	StyleID       int
-	SpeedScale    float64
-	VolumePercent int
+	Request SynthesisRequest
+	Chunks  []string
 }
 
 // GuildQueue is a per-guild bounded FIFO queue (capacity 32) that buffers incoming chat utterances

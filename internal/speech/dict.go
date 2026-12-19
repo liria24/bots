@@ -2,28 +2,44 @@ package speech
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/liria24/bots/internal/platform/store"
 )
 
 const (
-	// MaxDictPatternRunes limits per-rule dictionary pattern length.
-	MaxDictPatternRunes = 100
-	// MaxDictExpansionRunes caps total text expansion after applying dictionary rules.
+	// MaxDictEntriesPerGuild caps per-guild dictionary entries to bound CPU cost per message.
+	MaxDictEntriesPerGuild = 200
+	// MaxGuildDictEntries is kept as an alias for PR #6 compatibility.
+	MaxGuildDictEntries = MaxDictEntriesPerGuild
+	// MaxDictPatternRunes caps pattern length (literal or RE2 regex).
+	MaxDictPatternRunes = 128
+	// MaxDictReplacementRunes caps replacement length.
+	MaxDictReplacementRunes = 128
+	// MaxDictResultRunes caps post-dictionary expanded text length before chunking.
+	MaxDictResultRunes = 2000
+	// MaxDictExpansionRunes is kept as an alias for PR #6 compatibility.
 	MaxDictExpansionRunes = HardMaxChunkRunes * 10
-	// MaxGuildDictEntries caps pronunciation rules stored per guild.
-	MaxGuildDictEntries = 200
 )
 
-// DictRule represents a literal or RE2 regex pronunciation replacement rule.
+// DictRule is a validated, precompiled guild dictionary replacement rule.
 type DictRule struct {
-	Pattern string
-	Reading string
-	IsRegex bool
+	EntryID     int64
+	Pattern     string
+	Reading     string // Legacy PR #6 alias for Replacement.
+	Replacement string
+	IsRegex     bool
+	Priority    int
+	compiled    *regexp.Regexp
 }
 
 // ValidateDictPattern verifies that pattern is non-empty, within rune bounds,
@@ -47,13 +63,82 @@ func ValidateDictPattern(pattern string, isRegex bool) error {
 	return nil
 }
 
-// ApplyDictionary applies literal rules (longest-first) and regex rules to text,
-// capping total expanded output to MaxDictExpansionRunes.
+// ValidateAndCompileDictEntry validates length constraints and compiles RE2 regexes
+// via Go's standard regexp package (guaranteeing linear-time execution without ReDoS)
+// while rejecting patterns that match empty strings.
+func ValidateAndCompileDictEntry(entry store.TTSDictEntry) (DictRule, error) {
+	pattern := strings.TrimSpace(entry.Pattern)
+	if err := ValidateDictPattern(pattern, entry.IsRegex); err != nil {
+		return DictRule{}, fmt.Errorf("dict: %w", err)
+	}
+	if utf8.RuneCountInString(entry.Replacement) > MaxDictReplacementRunes {
+		return DictRule{}, fmt.Errorf("dict: replacement exceeds %d runes", MaxDictReplacementRunes)
+	}
+
+	rule := DictRule{
+		EntryID:     entry.EntryID,
+		Pattern:     pattern,
+		Replacement: entry.Replacement,
+		Reading:     entry.Replacement,
+		IsRegex:     entry.IsRegex,
+		Priority:    entry.Priority,
+	}
+	if entry.IsRegex {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return DictRule{}, fmt.Errorf("dict: invalid RE2 regex %q: %w", pattern, err)
+		}
+		rule.compiled = re
+	}
+	return rule, nil
+}
+
+func (r DictRule) effectiveReplacement() string {
+	if r.Replacement != "" {
+		return r.Replacement
+	}
+	return r.Reading
+}
+
+// ApplyDictRules applies rules sequentially in slice order (priority DESC, entry_id ASC),
+// enforces MaxDictResultRunes, and normalizes whitespace.
+func ApplyDictRules(text string, rules []DictRule) string {
+	if text == "" || len(rules) == 0 {
+		return text
+	}
+	out := text
+	for _, r := range rules {
+		if r.Pattern == "" {
+			continue
+		}
+		rep := r.effectiveReplacement()
+		if r.IsRegex {
+			re := r.compiled
+			if re == nil {
+				compiled, err := regexp.Compile(r.Pattern)
+				if err != nil || compiled.MatchString("") {
+					continue
+				}
+				re = compiled
+			}
+			out = re.ReplaceAllString(out, rep)
+		} else {
+			out = strings.ReplaceAll(out, r.Pattern, rep)
+		}
+		if utf8.RuneCountInString(out) > MaxDictResultRunes {
+			out = truncateRunes(out, MaxDictResultRunes)
+			break
+		}
+	}
+	out = whitespacePattern.ReplaceAllString(out, " ")
+	return strings.TrimSpace(out)
+}
+
+// ApplyDictionary applies literal rules (longest-first) and regex rules to text (PR #6 compatibility).
 func ApplyDictionary(text string, rules []DictRule) string {
 	if text == "" || len(rules) == 0 {
 		return text
 	}
-
 	var literals []DictRule
 	var regexes []DictRule
 	for _, r := range rules {
@@ -66,39 +151,102 @@ func ApplyDictionary(text string, rules []DictRule) string {
 			literals = append(literals, r)
 		}
 	}
-
 	slices.SortFunc(literals, func(a, b DictRule) int {
-		la := utf8.RuneCountInString(a.Pattern)
-		lb := utf8.RuneCountInString(b.Pattern)
-		if la != lb {
-			return cmp.Compare(lb, la) // longest first
+		if la, lb := utf8.RuneCountInString(a.Pattern), utf8.RuneCountInString(b.Pattern); la != lb {
+			return cmp.Compare(lb, la)
 		}
 		return cmp.Compare(a.Pattern, b.Pattern)
 	})
 
-	out := text
-	for _, r := range literals {
-		out = strings.ReplaceAll(out, r.Pattern, r.Reading)
+	ordered := append(literals, regexes...)
+	return ApplyDictRules(text, ordered)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
-	for _, r := range regexes {
-		re, err := regexp.Compile(r.Pattern)
-		if err != nil || re.MatchString("") {
-			continue
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
 		}
-		out = re.ReplaceAllString(out, r.Reading)
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+// DictCache caches compiled per-guild DictRules in memory and invalidates on edits.
+type DictCache struct {
+	store  *store.Store
+	logger *slog.Logger
+
+	mu      sync.RWMutex
+	version atomic.Uint64
+	rules   map[string][]DictRule
+}
+
+// NewDictCache creates a DictCache backed by st.
+func NewDictCache(st *store.Store, logger *slog.Logger) *DictCache {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &DictCache{
+		store:  st,
+		logger: logger.With(slog.String("component", "speech-dict")),
+		rules:  make(map[string][]DictRule),
+	}
+}
+
+// Get returns compiled rules for guildID ordered by priority DESC, entry_id ASC.
+func (c *DictCache) Get(ctx context.Context, guildID string) []DictRule {
+	if c == nil || c.store == nil || guildID == "" {
+		return nil
+	}
+	c.mu.RLock()
+	cached, ok := c.rules[guildID]
+	c.mu.RUnlock()
+	if ok {
+		return cached
 	}
 
-	if utf8.RuneCountInString(out) > MaxDictExpansionRunes {
-		var b strings.Builder
-		count := 0
-		for _, ch := range out {
-			if count >= MaxDictExpansionRunes {
-				break
-			}
-			b.WriteRune(ch)
-			count++
-		}
-		out = b.String()
+	loadVer := c.version.Load()
+	entries, err := c.store.ListTTSDictEntries(ctx, guildID)
+	if err != nil {
+		c.logger.Warn("failed to load guild dictionary", slog.String("guild_id", guildID), slog.Any("err", err))
+		return nil
 	}
-	return out
+	compiled := make([]DictRule, 0, len(entries))
+	for _, e := range entries {
+		rule, err := ValidateAndCompileDictEntry(e)
+		if err != nil {
+			c.logger.Warn("skipping invalid dict entry",
+				slog.String("guild_id", guildID),
+				slog.Int64("entry_id", e.EntryID),
+				slog.Any("err", err),
+			)
+			continue
+		}
+		compiled = append(compiled, rule)
+	}
+
+	c.mu.Lock()
+	if c.version.Load() == loadVer {
+		c.rules[guildID] = compiled
+	}
+	c.mu.Unlock()
+	return compiled
+}
+
+// Invalidate drops cached compiled rules for guildID so the next message reloads from SQLite.
+func (c *DictCache) Invalidate(guildID string) {
+	if c == nil {
+		return
+	}
+	c.version.Add(1)
+	c.mu.Lock()
+	delete(c.rules, guildID)
+	c.mu.Unlock()
 }

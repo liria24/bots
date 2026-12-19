@@ -232,18 +232,31 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("expected schema_migrations version 3, got %d", version)
+	if version != 4 {
+		t.Fatalf("expected bots.db schema_migrations version 4, got %d", version)
+	}
+
+	var cacheVersion int
+	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&cacheVersion); err != nil {
+		t.Fatalf("query tts_cache schema_migrations: %v", err)
+	}
+	if cacheVersion != 3 {
+		t.Fatalf("expected tts_cache.db schema_migrations version 3, got %d", cacheVersion)
 	}
 
 	def, err := s.GetTTSGuildSettings(ctx, "guild-new")
 	if err != nil {
 		t.Fatalf("GetTTSGuildSettings default: %v", err)
 	}
-	if def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice {
+	if def.DefaultProvider != "openjtalk" || def.DefaultVoiceID != "mei_normal" || def.AutoAssignOpenJTalk ||
+		def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
+	def.DefaultProvider = "voicevox"
+	def.DefaultVoiceID = "takumi_happy"
+	def.AutoAssignOpenJTalk = true
+	def.AutoReadTextInVoice = false
 	def.VolumePercent = 125
 	if err := s.UpsertTTSGuildSettings(ctx, def); err != nil {
 		t.Fatalf("UpsertTTSGuildSettings: %v", err)
@@ -253,8 +266,244 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTTSGuildSettings saved: %v", err)
 	}
-	if got.VolumePercent != 125 {
-		t.Fatalf("expected VolumePercent 125, got %d", got.VolumePercent)
+	if got.VolumePercent != 125 || got.DefaultProvider != "voicevox" || got.DefaultVoiceID != "takumi_happy" || !got.AutoAssignOpenJTalk || got.AutoReadTextInVoice {
+		t.Fatalf("unexpected saved settings: %+v", got)
+	}
+}
+
+func TestTTSUserPrefsResolutionAndReset(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	alpha := 0.52
+	if err := s.UpsertTTSUserPref(ctx, TTSUserPref{
+		GuildID:    "",
+		UserID:     "u1",
+		Provider:   "openjtalk",
+		VoiceID:    "takumi_normal",
+		StyleID:    3,
+		SpeedScale: 1.1,
+		PitchScale: -1.5,
+		AlphaScale: &alpha,
+	}); err != nil {
+		t.Fatalf("upsert global pref: %v", err)
+	}
+
+	resolved1, err := s.ResolveTTSUserPref(ctx, "g1", "u1")
+	if err != nil || resolved1 == nil || resolved1.VoiceID != "takumi_normal" || resolved1.AlphaScale == nil || *resolved1.AlphaScale != 0.52 {
+		t.Fatalf("expected global fallback pref, got %+v err=%v", resolved1, err)
+	}
+
+	if err := s.UpsertTTSUserPref(ctx, TTSUserPref{
+		GuildID:    "g1",
+		UserID:     "u1",
+		Provider:   "voicevox",
+		StyleID:    8,
+		SpeedScale: 1.25,
+		PitchScale: 0.05,
+	}); err != nil {
+		t.Fatalf("upsert guild override: %v", err)
+	}
+
+	resolved2, err := s.ResolveTTSUserPref(ctx, "g1", "u1")
+	if err != nil || resolved2 == nil || resolved2.GuildID != "g1" || resolved2.Provider != "voicevox" || resolved2.StyleID != 8 {
+		t.Fatalf("expected guild override, got %+v err=%v", resolved2, err)
+	}
+
+	if deleted, err := s.DeleteTTSUserPref(ctx, "g1", "u1"); err != nil || !deleted {
+		t.Fatalf("delete guild override failed: deleted=%v err=%v", deleted, err)
+	}
+	resolved3, err := s.ResolveTTSUserPref(ctx, "g1", "u1")
+	if err != nil || resolved3 == nil || resolved3.GuildID != "" {
+		t.Fatalf("expected fallback to global after guild delete, got %+v err=%v", resolved3, err)
+	}
+	if n, err := s.DeleteAllTTSUserPrefs(ctx, "g1", "u1"); err != nil || n != 1 {
+		t.Fatalf("DeleteAllTTSUserPrefs got n=%d err=%v", n, err)
+	}
+}
+
+func TestTTSDictEntriesCRUDAndOrdering(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	e1, err := s.UpsertTTSDictEntry(ctx, TTSDictEntry{
+		GuildID: "g1", Pattern: "VRChat", IsRegex: false, Replacement: "ブイアールチャット", Priority: 100, CreatedBy: "u1",
+	})
+	if err != nil || e1.EntryID <= 0 {
+		t.Fatalf("upsert e1: %+v err=%v", e1, err)
+	}
+	e2, err := s.UpsertTTSDictEntry(ctx, TTSDictEntry{
+		GuildID: "g1", Pattern: `w{2,}`, IsRegex: true, Replacement: "わらわら", Priority: 200, CreatedBy: "u1",
+	})
+	if err != nil || e2.EntryID <= 0 {
+		t.Fatalf("upsert e2: %+v err=%v", e2, err)
+	}
+	list, err := s.ListTTSDictEntries(ctx, "g1")
+	if err != nil || len(list) != 2 || list[0].EntryID != e2.EntryID || list[1].EntryID != e1.EntryID {
+		t.Fatalf("unexpected dict ordering: %+v err=%v", list, err)
+	}
+	if del, err := s.DeleteTTSDictEntry(ctx, "g2", e2.EntryID); err != nil || del {
+		t.Fatalf("cross-guild delete must fail: del=%v err=%v", del, err)
+	}
+	if del, err := s.DeleteTTSDictEntry(ctx, "g1", e1.EntryID); err != nil || !del {
+		t.Fatalf("delete e1 failed: del=%v err=%v", del, err)
+	}
+}
+
+func TestSpeakerCatalogReplaceAndList(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1750000000, 0).UTC()
+
+	err := s.ReplaceSpeakerCatalog(ctx, []SpeakerCatalogEntry{
+		{StyleID: 14, SpeakerName: "冥鳴ひまり", StyleName: "ノーマル", SpeakerUUID: "uuid-himari"},
+		{StyleID: 3, SpeakerName: "ずんだもん", StyleName: "ノーマル", SpeakerUUID: "uuid-zunda"},
+	}, now)
+	if err != nil {
+		t.Fatalf("ReplaceSpeakerCatalog: %v", err)
+	}
+	list, err := s.ListSpeakerCatalog(ctx)
+	if err != nil || len(list) != 2 || list[0].StyleID != 3 || list[1].StyleID != 14 {
+		t.Fatalf("unexpected catalog list: %+v err=%v", list, err)
+	}
+}
+
+func TestTTSAudioCacheNoPrematurePromotionAndMetaAccuracy(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t0 := time.Unix(1700000000, 0).UTC()
+
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: "win-1", Provider: "openjtalk", VoiceID: "mei_normal", TextHash: "w1",
+		OpusBlob: make([]byte, 30), LastAccessedAt: t0, CreatedAt: t0,
+	}, 200); err != nil {
+		t.Fatalf("put win-1: %v", err)
+	}
+
+	// PR7-H3: Multiple hits in GetAudioCache MUST NOT unconditionally promote from Window to Main.
+	for i := 1; i <= 4; i++ {
+		hit, err := s.GetAudioCache(ctx, "win-1", t0.Add(time.Duration(i)*time.Second))
+		if err != nil || hit == nil {
+			t.Fatalf("hit %d failed: %v", i, err)
+		}
+		if hit.Segment != AudioCacheSegmentWindow {
+			t.Fatalf("GetAudioCache must not promote Window -> Main directly, got segment=%s", hit.Segment)
+		}
+	}
+
+	var totalBytes, windowBytes int64
+	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT total_bytes, window_bytes FROM tts_cache_meta WHERE id = 1;`).Scan(&totalBytes, &windowBytes); err != nil {
+		t.Fatalf("query meta: %v", err)
+	}
+	if totalBytes != 30 || windowBytes != 30 {
+		t.Fatalf("expected meta total=30 window=30, got total=%d window=%d", totalBytes, windowBytes)
+	}
+}
+
+func TestSubscriptionEmptySourcesDoesNotHardcodeBooth(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := s.UpsertSubscription(ctx, Subscription{
+		GuildID:   "g-all",
+		ChannelID: "123",
+		Sources:   nil,
+		ImageMode: "safe",
+	}); err != nil {
+		t.Fatalf("UpsertSubscription: %v", err)
+	}
+	got, err := s.GetSubscription(ctx, "g-all")
+	if err != nil || got == nil {
+		t.Fatalf("GetSubscription: %+v err=%v", got, err)
+	}
+	if len(got.Sources) != 0 {
+		t.Fatalf("L-2: expected empty Sources (subscribe all), got %+v", got.Sources)
+	}
+}
+
+func TestTTSAudioCacheWindowLRUBurstProtectsMainLFU(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t0 := time.Unix(1700000000, 0).UTC()
+
+	// Total capacity = 100 bytes (Window = 20 bytes, Main = 80 bytes).
+	// Seed greeting (20 bytes) and hit it 3 times so TinyLFU promotes it to Main on overflow.
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: "greeting", Provider: "openjtalk", VoiceID: "mei_normal", TextHash: "greeting",
+		OpusBlob: make([]byte, 20), LastAccessedAt: t0, CreatedAt: t0,
+	}, 100); err != nil {
+		t.Fatalf("put greeting: %v", err)
+	}
+	for i := 1; i <= 3; i++ {
+		if hit, err := s.GetAudioCache(ctx, "greeting", t0.Add(time.Duration(i)*time.Second)); err != nil || hit == nil {
+			t.Fatalf("hit greeting %d failed: %v", i, err)
+		}
+	}
+
+	// Simulate burst of 10 unique 20-byte one-shot chat messages in Window.
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("burst-%d", i)
+		ts := t0.Add(time.Duration(10+i) * time.Second)
+		if err := s.PutAudioCache(ctx, AudioCacheEntry{
+			CacheKey: key, Provider: "openjtalk", VoiceID: "mei_normal", TextHash: key,
+			OpusBlob: make([]byte, 20), LastAccessedAt: ts, CreatedAt: ts,
+		}, 100); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	hit, err := s.GetAudioCache(ctx, "greeting", t0.Add(30*time.Second))
+	if err != nil || hit == nil || hit.Segment != AudioCacheSegmentMain {
+		t.Fatalf("expected greeting promoted and preserved in Main after burst, got %+v err=%v", hit, err)
+	}
+	if evicted, err := s.GetAudioCache(ctx, "burst-0", t0.Add(30*time.Second)); err != nil || evicted != nil {
+		t.Fatalf("expected burst-0 evicted, got %+v err=%v", evicted, err)
+	}
+
+	// Verify tts_cache_meta stays consistent with actual SUM(byte_size).
+	var metaTotal, metaWindow, actualTotal, actualWindow int64
+	_ = s.TTSCacheReader().QueryRowContext(ctx, `SELECT total_bytes, window_bytes FROM tts_cache_meta WHERE id = 1;`).Scan(&metaTotal, &metaWindow)
+	_ = s.TTSCacheReader().QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0) FROM tts_audio_cache;`).Scan(&actualTotal)
+	_ = s.TTSCacheReader().QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_size), 0) FROM tts_audio_cache WHERE segment = 'window';`).Scan(&actualWindow)
+	if metaTotal != actualTotal || metaWindow != actualWindow {
+		t.Fatalf("meta drift: meta=(%d,%d) actual=(%d,%d)", metaTotal, metaWindow, actualTotal, actualWindow)
+	}
+}
+
+func TestTTSAudioCacheTimeDecayingLFU(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t0 := time.Unix(1700000000, 0).UTC()
+
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: "old-hot", Provider: "voicevox", StyleID: 3, TextHash: "old-hot",
+		OpusBlob: make([]byte, 40), Segment: AudioCacheSegmentMain, HitScore: 4.0,
+		ScoreUpdatedAt: t0, LastAccessedAt: t0, CreatedAt: t0,
+	}, 100); err != nil {
+		t.Fatalf("put old-hot: %v", err)
+	}
+
+	tLater := t0.Add(10 * 24 * time.Hour)
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: "fresh-warm", Provider: "voicevox", StyleID: 3, TextHash: "fresh-warm",
+		OpusBlob: make([]byte, 40), Segment: AudioCacheSegmentMain, HitScore: 2.5,
+		ScoreUpdatedAt: tLater, LastAccessedAt: tLater, CreatedAt: tLater,
+	}, 100); err != nil {
+		t.Fatalf("put fresh-warm: %v", err)
+	}
+
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey: "new-window", Provider: "voicevox", StyleID: 3, TextHash: "new-window",
+		OpusBlob: make([]byte, 40), LastAccessedAt: tLater.Add(time.Second), CreatedAt: tLater.Add(time.Second),
+	}, 100); err != nil {
+		t.Fatalf("put new-window: %v", err)
+	}
+
+	if oldHit, err := s.GetAudioCache(ctx, "old-hot", tLater.Add(2*time.Second)); err != nil || oldHit != nil {
+		t.Fatalf("expected decayed old-hot evicted, got %+v err=%v", oldHit, err)
+	}
+	if freshHit, err := s.GetAudioCache(ctx, "fresh-warm", tLater.Add(2*time.Second)); err != nil || freshHit == nil {
+		t.Fatalf("expected fresh-warm retained, got %+v err=%v", freshHit, err)
 	}
 }
 

@@ -32,6 +32,7 @@ type Config struct {
 	ShardCount         int
 	StaticBlockedShops []string
 	StaticBlockedItems []string
+	SourceRegistry     *vrcitems.SourceRegistry
 	Sources            []vrcitems.ItemSource
 }
 
@@ -68,6 +69,9 @@ func NewBot(
 		logger = slog.Default()
 	}
 	rawSources := cfg.Sources
+	if cfg.SourceRegistry != nil && len(cfg.SourceRegistry.All()) > 0 {
+		rawSources = cfg.SourceRegistry.All()
+	}
 	if len(rawSources) == 0 {
 		rawSources = []vrcitems.ItemSource{booth.NewSource()}
 	}
@@ -306,7 +310,7 @@ func (b *Bot) defaultSourceID() string {
 	if len(b.sources) > 0 {
 		return b.sources[0].ID()
 	}
-	return "booth"
+	return ""
 }
 
 func (b *Bot) sourceIDs() []string {
@@ -315,7 +319,7 @@ func (b *Bot) sourceIDs() []string {
 		ids = append(ids, s.ID())
 	}
 	if len(ids) == 0 {
-		return []string{"booth"}
+		return nil
 	}
 	return slices.Clone(ids)
 }

@@ -1,0 +1,283 @@
+package speech
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/liria24/bots/internal/platform/store"
+)
+
+const (
+	// DefaultTTSCacheMaxBytes caps /data/tts_cache.db at 128 MiB via Window-LRU + time-decaying LFU.
+	DefaultTTSCacheMaxBytes int64 = 128 * 1024 * 1024
+
+	MinSpeedScale = 0.50
+	MaxSpeedScale = 2.00
+
+	MinOpenJTalkPitch = -12.0
+	MaxOpenJTalkPitch = 12.0
+
+	MinVoicevoxPitch = -0.15
+	MaxVoicevoxPitch = 0.15
+
+	MinOpenJTalkAlpha = 0.40
+	MaxOpenJTalkAlpha = 0.70
+)
+
+// ErrUnknownProvider is returned when a synthesis request specifies an unregistered provider.
+var ErrUnknownProvider = errors.New("speech: unknown TTS provider")
+
+// SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.
+type SynthesisRequest struct {
+	Provider      string
+	VoiceID       string
+	StyleID       int
+	Text          string
+	SpeedScale    float64
+	PitchScale    float64
+	AlphaScale    *float64
+	VolumePercent int
+}
+
+// ClampSpeedScale clamps speed_scale to [0.50, 2.00], defaulting invalid/non-positive values to 1.00.
+func ClampSpeedScale(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 1.0
+	}
+	if v < MinSpeedScale {
+		return MinSpeedScale
+	}
+	if v > MaxSpeedScale {
+		return MaxSpeedScale
+	}
+	return v
+}
+
+// ClampOpenJTalkPitch clamps Open JTalk additional half-tone (-fm) to [-12.0, +12.0].
+func ClampOpenJTalkPitch(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0.0
+	}
+	if v < MinOpenJTalkPitch {
+		return MinOpenJTalkPitch
+	}
+	if v > MaxOpenJTalkPitch {
+		return MaxOpenJTalkPitch
+	}
+	return v
+}
+
+// ClampVoicevoxPitch clamps VOICEVOX pitch_scale to [-0.15, +0.15].
+func ClampVoicevoxPitch(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0.0
+	}
+	if v < MinVoicevoxPitch {
+		return MinVoicevoxPitch
+	}
+	if v > MaxVoicevoxPitch {
+		return MaxVoicevoxPitch
+	}
+	return v
+}
+
+// ClampOpenJTalkAlpha clamps Open JTalk all-pass constant (-a) to [0.40, 0.70].
+func ClampOpenJTalkAlpha(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0.55
+	}
+	if v < MinOpenJTalkAlpha {
+		return MinOpenJTalkAlpha
+	}
+	if v > MaxOpenJTalkAlpha {
+		return MaxOpenJTalkAlpha
+	}
+	return v
+}
+
+// NormalizeRequest normalizes provider name, text whitespace, voice/style defaults, and acoustic clamps.
+func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
+	out := req
+	out.Provider = strings.ToLower(strings.TrimSpace(out.Provider))
+	if out.Provider == "" {
+		out.Provider = ProviderOpenJTalk
+	}
+	out.Text = strings.TrimSpace(out.Text)
+	out.SpeedScale = ClampSpeedScale(out.SpeedScale)
+	out.VolumePercent = NormalizeVolumePercent(out.VolumePercent)
+
+	switch out.Provider {
+	case ProviderVoicevox:
+		out.PitchScale = ClampVoicevoxPitch(out.PitchScale)
+		if out.StyleID < 0 {
+			out.StyleID = DefaultStyleID
+		}
+		out.VoiceID = ""
+		out.AlphaScale = nil
+	default:
+		out.VoiceID = strings.TrimSpace(out.VoiceID)
+		if out.VoiceID == "" {
+			out.VoiceID = DefaultOpenJTalkVoiceID
+		}
+		out.PitchScale = ClampOpenJTalkPitch(out.PitchScale)
+		if out.AlphaScale != nil {
+			a := ClampOpenJTalkAlpha(*out.AlphaScale)
+			out.AlphaScale = &a
+		}
+	}
+	return out
+}
+
+// CacheKeyV3 computes the deterministic SHA-256 cache key isolating provider, voice/style,
+// clamped acoustic parameters, volume, and normalized text.
+func CacheKeyV3(req SynthesisRequest) (cacheKey string, textHash string) {
+	norm := NormalizeRequest(req)
+	th := sha256.Sum256([]byte(norm.Text))
+	textHash = hex.EncodeToString(th[:])
+
+	voiceKey := norm.VoiceID
+	if norm.Provider == ProviderVoicevox {
+		voiceKey = fmt.Sprintf("style:%d", norm.StyleID)
+	}
+	alphaKey := "default"
+	if norm.AlphaScale != nil {
+		alphaKey = fmt.Sprintf("%.3f", *norm.AlphaScale)
+	}
+
+	rawKey := fmt.Sprintf("v3|%s|%s|spd%.2f|pit%.3f|alp%s|vol%d|%s",
+		norm.Provider,
+		voiceKey,
+		norm.SpeedScale,
+		norm.PitchScale,
+		alphaKey,
+		norm.VolumePercent,
+		norm.Text,
+	)
+	full := sha256.Sum256([]byte(rawKey))
+	cacheKey = hex.EncodeToString(full[:])
+	return cacheKey, textHash
+}
+
+// SpeechProvider synthesizes a normalized text chunk directly into 4-byte LE length-prefixed Opus frames.
+type SpeechProvider interface {
+	Name() string
+	SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error)
+}
+
+// Synthesizer synthesizes short text chunks into length-prefixed Opus frame blobs with caching.
+type Synthesizer interface {
+	Synthesize(ctx context.Context, req SynthesisRequest) (opusBlob []byte, cacheHit bool, err error)
+}
+
+// Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
+type Router struct {
+	providers map[string]SpeechProvider
+	store     *store.Store
+	maxCache  int64
+	logger    *slog.Logger
+	nowFn     func() time.Time
+}
+
+// RouterOption customizes Router.
+type RouterOption func(*Router)
+
+// WithRouterCacheLimit overrides the byte ceiling enforced on tts_cache.db.
+func WithRouterCacheLimit(maxBytes int64) RouterOption {
+	return func(r *Router) {
+		if maxBytes > 0 {
+			r.maxCache = maxBytes
+		}
+	}
+}
+
+// WithRouterClock overrides the clock used for cache timestamps.
+func WithRouterClock(now func() time.Time) RouterOption {
+	return func(r *Router) {
+		if now != nil {
+			r.nowFn = now
+		}
+	}
+}
+
+// NewRouter creates a multi-provider Synthesizer router.
+func NewRouter(st *store.Store, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r := &Router{
+		providers: make(map[string]SpeechProvider, len(providers)),
+		store:     st,
+		maxCache:  DefaultTTSCacheMaxBytes,
+		logger:    logger.With(slog.String("component", "speech-router")),
+		nowFn:     time.Now,
+	}
+	for _, p := range providers {
+		if p != nil {
+			r.providers[strings.ToLower(p.Name())] = p
+		}
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
+}
+
+// Synthesize resolves cache first (never waking voicevox-go on cache hit), then invokes the
+// target SpeechProvider and persists the resulting Opus frames in tts_cache.db.
+func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+	norm := NormalizeRequest(req)
+	if norm.Text == "" {
+		return nil, false, errors.New("speech: empty synthesis text")
+	}
+	if utf8.RuneCountInString(norm.Text) > HardMaxChunkRunes {
+		return nil, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
+	}
+
+	provider, ok := r.providers[norm.Provider]
+	if !ok {
+		return nil, false, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
+	}
+
+	cacheKey, textHash := CacheKeyV3(norm)
+	now := r.nowFn().UTC()
+
+	if r.store != nil {
+		if hit, err := r.store.GetAudioCache(ctx, cacheKey, now); err == nil && hit != nil && len(hit.OpusBlob) > 0 {
+			return hit.OpusBlob, true, nil
+		}
+	}
+
+	opusBlob, err := provider.SynthesizeRaw(ctx, norm)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if r.store != nil && len(opusBlob) > 0 {
+		if err := r.store.PutAudioCache(ctx, store.AudioCacheEntry{
+			CacheKey:       cacheKey,
+			Provider:       norm.Provider,
+			VoiceID:        norm.VoiceID,
+			StyleID:        norm.StyleID,
+			SpeedScale:     norm.SpeedScale,
+			TextHash:       textHash,
+			OpusBlob:       opusBlob,
+			ByteSize:       int64(len(opusBlob)),
+			LastAccessedAt: now,
+			CreatedAt:      now,
+			ScoreUpdatedAt: now,
+		}, r.maxCache); err != nil {
+			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		}
+	}
+	return opusBlob, false, nil
+}

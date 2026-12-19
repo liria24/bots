@@ -61,11 +61,16 @@ export default defineRailway(() => {
             VRCITEMS_BLOCKED_ITEMS: preserve(),
             VRCITEMS_USE_SHARD_MANAGER: preserve(),
             VRCITEMS_SHARDS: preserve(),
+            VOICEVOX_API_KEY: preserve(),
         },
     });
 
     const voicevox = service("voicevox", {
-        source: image("voicevox/voicevox_engine:cpu-latest"),
+        source: image("ghcr.io/liry24/voicevox-go:latest", {
+            autoUpdates: {
+                type: "patch",
+            },
+        }),
         deploy: {
             sleepApplication: true,
             restartPolicyType: "ON_FAILURE",
@@ -77,11 +82,10 @@ export default defineRailway(() => {
             },
         },
         variables: {
-            // Empty VV_HOST binds Uvicorn to both IPv4 and IPv6 on Railway private networking.
             VV_HOST: "",
             VV_PORT: "50021",
             VV_CPU_NUM_THREADS: "2",
-            VV_DISABLE_MUTABLE_API: "1",
+            VV_API_KEY: preserve(),
         },
     });
 

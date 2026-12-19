@@ -3,62 +3,157 @@ package speech
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/liria24/bots/internal/platform/store"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	// DefaultTTSCacheMaxBytes caps /data/tts_cache.db at 128 MiB via LRU eviction.
-	DefaultTTSCacheMaxBytes int64 = 128 * 1024 * 1024
-	maxSynthesisWAVBytes    int64 = 16 * 1024 * 1024
+	maxSynthesisWAVBytes  int64 = 16 * 1024 * 1024
+	maxSynthesisOpusBytes int64 = 8 * 1024 * 1024
+	defaultVoicevoxBitrate      = 48000
+	defaultCatalogSyncTTL       = 6 * time.Hour
+
+	// DefaultPrewarmCooldown suppresses duplicate TYPING_START prewarms for the same style_id.
+	DefaultPrewarmCooldown = 30 * time.Second
 )
 
-var ErrUnsupportedStyle = errors.New("speech: speaker style ID is outside the 0.vvm whitelist (3, 1, 7, 5)")
-
-// Synthesizer synthesizes short text chunks into length-prefixed Opus frame blobs.
-type Synthesizer interface {
-	Synthesize(ctx context.Context, text string, styleID int, speedScale float64, volumePercent int) (opusBlob []byte, cacheHit bool, err error)
+// PrewarmLease represents an in-flight cooldown reservation that can be rolled back on failure.
+type PrewarmLease struct {
+	StyleID    int
+	acquiredAt time.Time
+	prev       time.Time
+	hadPrev    bool
+	valid      bool
 }
 
-// VoicevoxClient synthesizes speech via VOICEVOX Engine requesting 48 kHz stereo PCM directly,
-// encodes in-process to Raw Opus frames via libopus, and caches results in tts_cache.db.
+// PrewarmTracker tracks per-style recent prewarm/synthesis timestamps to suppress redundant requests.
+type PrewarmTracker struct {
+	cooldown time.Duration
+	nowFn    func() time.Time
+
+	mu           sync.Mutex
+	lastActivity map[int]time.Time
+}
+
+// NewPrewarmTracker creates a PrewarmTracker with the given cooldown (defaults to 30s).
+func NewPrewarmTracker(cooldown time.Duration, nowFn ...func() time.Time) *PrewarmTracker {
+	if cooldown <= 0 {
+		cooldown = DefaultPrewarmCooldown
+	}
+	clock := time.Now
+	if len(nowFn) > 0 && nowFn[0] != nil {
+		clock = nowFn[0]
+	}
+	return &PrewarmTracker{
+		cooldown:     cooldown,
+		nowFn:        clock,
+		lastActivity: make(map[int]time.Time),
+	}
+}
+
+// RecordActivity records that styleID was just synthesized or explicitly prewarmed.
+func (t *PrewarmTracker) RecordActivity(styleID int) {
+	if t == nil {
+		return
+	}
+	now := t.nowFn()
+	t.mu.Lock()
+	t.lastActivity[styleID] = now
+	t.mu.Unlock()
+}
+
+// TryAcquirePrewarm reserves a cooldown slot if styleID has not been warmed/synthesized within
+// the cooldown window. Call Rollback(lease) if the subsequent HTTP prewarm fails.
+func (t *PrewarmTracker) TryAcquirePrewarm(styleID int) (PrewarmLease, bool) {
+	if t == nil {
+		return PrewarmLease{}, true
+	}
+	now := t.nowFn()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prev, hadPrev := t.lastActivity[styleID]
+	if hadPrev && now.Sub(prev) < t.cooldown {
+		return PrewarmLease{}, false
+	}
+	t.lastActivity[styleID] = now
+	return PrewarmLease{
+		StyleID:    styleID,
+		acquiredAt: now,
+		prev:       prev,
+		hadPrev:    hadPrev,
+		valid:      true,
+	}, true
+}
+
+// Rollback releases a previously acquired cooldown slot if no newer activity superseded it.
+func (t *PrewarmTracker) Rollback(lease PrewarmLease) {
+	if t == nil || !lease.valid {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur, ok := t.lastActivity[lease.StyleID]
+	if !ok || !cur.Equal(lease.acquiredAt) {
+		return
+	}
+	if lease.hadPrev {
+		t.lastActivity[lease.StyleID] = lease.prev
+	} else {
+		delete(t.lastActivity, lease.StyleID)
+	}
+}
+
+// Reset clears recorded style timestamps (called after /v1/unload).
+func (t *PrewarmTracker) Reset() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	clear(t.lastActivity)
+	t.mu.Unlock()
+}
+
+func drainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64*1024))
+	_ = body.Close()
+}
+
+// VoicevoxClient communicates with liry24/voicevox-go via its 1-RTT POST /v1/tts Opus endpoint,
+// dynamic GET /speakers catalog sync, and smart /v1/prewarm + /v1/unload lifecycle hooks.
 type VoicevoxClient struct {
 	baseURL    string
+	apiKey     string
 	httpClient *http.Client
 	wakeup     *WakeupGate
-	encoder    OpusEncoder
+	catalog    *SpeakerCatalog
+	prewarm    *PrewarmTracker
 	store      *store.Store
 	maxCache   int64
+	catalogTTL time.Duration
 	logger     *slog.Logger
 	nowFn      func() time.Time
+	syncSF     singleflight.Group
 }
 
 // VoicevoxOption customizes VoicevoxClient.
 type VoicevoxOption func(*VoicevoxClient)
 
-// WithOpusEncoder injects a custom OpusEncoder (useful for tests without CGO).
-func WithOpusEncoder(enc OpusEncoder) VoicevoxOption {
-	return func(c *VoicevoxClient) {
-		if enc != nil {
-			c.encoder = enc
-		}
-	}
-}
-
-// WithCacheLimit overrides the LRU cache byte ceiling in tts_cache.db.
+// WithCacheLimit overrides the byte ceiling in tts_cache.db.
 func WithCacheLimit(maxBytes int64) VoicevoxOption {
 	return func(c *VoicevoxClient) {
 		if maxBytes > 0 {
@@ -76,7 +171,37 @@ func WithVoicevoxHTTPClient(client *http.Client) VoicevoxOption {
 	}
 }
 
-// NewVoicevoxClient creates a VOICEVOX client backed by WakeupGate and tts_cache.db.
+// WithVoicevoxAPIKey configures optional Bearer token authentication matching VV_API_KEY.
+func WithVoicevoxAPIKey(apiKey string) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		c.apiKey = strings.TrimSpace(apiKey)
+	}
+}
+
+// WithSpeakerCatalog attaches a dynamic SpeakerCatalog updated whenever voicevox-go wakes.
+func WithSpeakerCatalog(cat *SpeakerCatalog) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		c.catalog = cat
+	}
+}
+
+// WithPrewarmTracker attaches a PrewarmTracker updated on synthesis, prewarm, and unload.
+func WithPrewarmTracker(tracker *PrewarmTracker) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		c.prewarm = tracker
+	}
+}
+
+// WithVoicevoxClock overrides the clock used by VoicevoxClient (primarily for tests).
+func WithVoicevoxClock(now func() time.Time) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		if now != nil {
+			c.nowFn = now
+		}
+	}
+}
+
+// NewVoicevoxClient creates a voicevox-go client backed by WakeupGate and tts_cache.db.
 func NewVoicevoxClient(
 	baseURL string,
 	wakeup *WakeupGate,
@@ -95,9 +220,9 @@ func NewVoicevoxClient(
 		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		httpClient: client,
 		wakeup:     wakeup,
-		encoder:    NewOpusEncoder(),
 		store:      st,
 		maxCache:   DefaultTTSCacheMaxBytes,
+		catalogTTL: defaultCatalogSyncTTL,
 		logger:     logger.With(slog.String("component", "speech-voicevox")),
 		nowFn:      time.Now,
 	}
@@ -109,140 +234,118 @@ func NewVoicevoxClient(
 	return c
 }
 
-// CacheKey computes the deterministic SHA-256 cache key for a chunk synthesis request.
-func CacheKey(text string, styleID int, speedScale float64, volumePercent int) (cacheKey string, textHash string) {
-	volPct := NormalizeVolumePercent(volumePercent)
-	th := sha256.Sum256([]byte(text))
-	textHash = hex.EncodeToString(th[:])
-	full := sha256.Sum256([]byte(fmt.Sprintf("v2|48k_stereo|%d|%.2f|vol%d|%s", styleID, speedScale, volPct, text)))
-	cacheKey = hex.EncodeToString(full[:])
-	return cacheKey, textHash
+// Name returns ProviderVoicevox.
+func (c *VoicevoxClient) Name() string {
+	return ProviderVoicevox
 }
 
-// Synthesize converts a single chunk (strictly <= 100 runes) into 4-byte length-prefixed Opus frames.
-// Cache hits in tts_cache.db return immediately WITHOUT waking VOICEVOX.
-func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID int, speedScale float64, volumePercent int) ([]byte, bool, error) {
-	if _, ok := ValidateStyleID(styleID); !ok {
-		return nil, false, fmt.Errorf("%w: got %d", ErrUnsupportedStyle, styleID)
-	}
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return nil, false, errors.New("speech: empty synthesis text")
-	}
-	if utf8.RuneCountInString(trimmed) > HardMaxChunkRunes {
-		return nil, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
-	}
-	if speedScale < 0.5 || speedScale > 2.0 {
-		speedScale = 1.0
-	}
-	volPct := NormalizeVolumePercent(volumePercent)
+// Synthesize is a convenience wrapper routing through tts_cache.db and VoicevoxClient.
+func (c *VoicevoxClient) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+	req.Provider = ProviderVoicevox
+	r := NewRouter(c.store, c.logger, []RouterOption{
+		WithRouterCacheLimit(c.maxCache),
+		WithRouterClock(c.nowFn),
+	}, c)
+	return r.Synthesize(ctx, req)
+}
 
-	cacheKey, textHash := CacheKey(trimmed, styleID, speedScale, volPct)
-	now := c.nowFn().UTC()
+type v1TTSRequest struct {
+	Text            string  `json:"text"`
+	StyleID         int     `json:"style_id"`
+	SpeedScale      float64 `json:"speed_scale"`
+	PitchScale      float64 `json:"pitch_scale"`
+	IntonationScale float64 `json:"intonation_scale"`
+	VolumeScale     float64 `json:"volume_scale"`
+	OutputFormat    string  `json:"output_format"`
+	OpusBitrate     int     `json:"opus_bitrate"`
+}
 
-	// Check tts_cache.db FIRST — cache hits play immediately without waking Serverless VOICEVOX.
-	if c.store != nil {
-		if hit, err := c.store.GetAudioCache(ctx, cacheKey, now); err == nil && hit != nil && len(hit.OpusBlob) > 0 {
-			return hit.OpusBlob, true, nil
-		}
+// SynthesizeRaw sends a 1-RTT POST /v1/tts request to voicevox-go and returns 4-byte LE
+// length-prefixed Opus frames ready for disgo voice.NewOpusReader.
+func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	norm := req
+	norm.Provider = ProviderVoicevox
+	norm = NormalizeRequest(norm)
+	if norm.Text == "" {
+		return nil, errors.New("speech: empty synthesis text")
 	}
-
+	if utf8.RuneCountInString(norm.Text) > HardMaxChunkRunes {
+		return nil, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
+	}
+	if norm.StyleID < 0 {
+		return nil, fmt.Errorf("speech: invalid voicevox style_id %d", norm.StyleID)
+	}
 	if c.baseURL == "" {
-		return nil, false, errors.New("speech: VOICEVOX_URL is not configured")
+		return nil, errors.New("speech: VOICEVOX_URL is not configured")
 	}
 	if c.wakeup != nil {
 		if err := c.wakeup.EnsureAwake(ctx); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 
-	queryJSON, err := c.audioQuery(ctx, trimmed, styleID, speedScale)
+	opusBlob, err := c.postV1TTS(ctx, norm)
 	if err != nil {
-		if _, ok := err.(*retryableWakeupError); ok && c.wakeup != nil {
+		var retryErr *retryableWakeupError
+		if errors.As(err, &retryErr) && c.wakeup != nil {
 			c.wakeup.MarkPossiblySleeping()
 			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
-				return nil, false, wakeErr
+				return nil, wakeErr
 			}
-			queryJSON, err = c.audioQuery(ctx, trimmed, styleID, speedScale)
+			opusBlob, err = c.postV1TTS(ctx, norm)
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
-	wavBytes, err := c.synthesis(ctx, styleID, queryJSON)
-	if err != nil {
-		var rErr *retryableWakeupError
-		if errors.As(err, &rErr) && c.wakeup != nil {
-			c.wakeup.MarkPossiblySleeping()
-			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
-				return nil, false, wakeErr
-			}
-			wavBytes, err = c.synthesis(ctx, styleID, queryJSON)
-		}
-		if err != nil {
-			return nil, false, err
-		}
-	}
+
 	if c.wakeup != nil {
 		c.wakeup.MarkAwake()
 	}
-	pcm, err := ParsePCM48kStereoWAV(wavBytes)
-	if err != nil {
-		return nil, false, fmt.Errorf("voicevox wav decode: %w", err)
+	if c.prewarm != nil {
+		c.prewarm.RecordActivity(norm.StyleID)
 	}
-	pcm = ScalePCM16LE(pcm, EffectiveVolumeGain(volPct))
-	opusBlob, err := c.encoder.EncodePCM48kStereo(pcm)
-	if err != nil {
-		return nil, false, fmt.Errorf("opus encode: %w", err)
-	}
-
-	if c.store != nil {
-		if err := c.store.PutAudioCache(ctx, store.AudioCacheEntry{
-			CacheKey:       cacheKey,
-			StyleID:        styleID,
-			SpeedScale:     speedScale,
-			TextHash:       textHash,
-			OpusBlob:       opusBlob,
-			ByteSize:       int64(len(opusBlob)),
-			LastAccessedAt: now,
-			CreatedAt:      now,
-		}, c.maxCache); err != nil {
-			c.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
-		}
-	}
-	return opusBlob, false, nil
+	c.SyncCatalogIfNeeded()
+	return opusBlob, nil
 }
 
-func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID int, speedScale float64) ([]byte, error) {
-	u, err := url.Parse(c.baseURL + "/audio_query")
-	if err != nil {
-		return nil, err
+func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) ([]byte, error) {
+	payload := v1TTSRequest{
+		Text:            norm.Text,
+		StyleID:         norm.StyleID,
+		SpeedScale:      norm.SpeedScale,
+		PitchScale:      norm.PitchScale,
+		IntonationScale: 1.0,
+		VolumeScale:     EffectiveVolumeGain(norm.VolumePercent),
+		OutputFormat:    "length_prefixed_opus",
+		OpusBitrate:     defaultVoicevoxBitrate,
 	}
-	q := u.Query()
-	q.Set("text", text)
-	q.Set("speaker", strconv.Itoa(styleID))
-	u.RawQuery = q.Encode()
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("voicevox marshal /v1/tts: %w", err)
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/tts", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-length-prefixed-opus, application/x-opus-framed")
+	c.applyAuth(req)
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		wrapped := fmt.Errorf("voicevox /audio_query: %w", err)
+		wrapped := fmt.Errorf("voicevox /v1/tts: %w", err)
 		if ctx.Err() == nil {
 			return nil, &retryableWakeupError{err: wrapped}
 		}
 		return nil, wrapped
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-	}()
+	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		statusErr := fmt.Errorf("voicevox /audio_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("voicevox /v1/tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		switch resp.StatusCode {
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return nil, &retryableWakeupError{err: statusErr}
@@ -251,20 +354,321 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 		}
 	}
 
-	var payload map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&payload); err != nil {
-		return nil, fmt.Errorf("voicevox decode /audio_query: %w", err)
-	}
-	// Request 48 kHz stereo PCM directly from VOICEVOX so no ffmpeg or resampler is required.
-	payload["outputSamplingRate"] = ExpectedSampleRate
-	payload["outputStereo"] = true
-	payload["speedScale"] = speedScale
-
-	out, err := json.Marshal(payload)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSynthesisOpusBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("voicevox encode modified audio_query: %w", err)
+		return nil, fmt.Errorf("voicevox read /v1/tts body: %w", err)
 	}
-	return out, nil
+	if int64(len(raw)) > maxSynthesisOpusBytes {
+		return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+	}
+
+	return normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
+}
+
+func normalizeOpusResponse(contentType string, raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("voicevox /v1/tts returned empty opus stream")
+	}
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "application/x-opus-framed") {
+		return transcodeBE16OpusToLE32(raw)
+	}
+	if err := validateLE32OpusStream(raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func transcodeBE16OpusToLE32(raw []byte) ([]byte, error) {
+	var out bytes.Buffer
+	out.Grow(len(raw) + 64)
+	var hdr [4]byte
+
+	offset := 0
+	frames := 0
+	for offset < len(raw) {
+		if offset+2 > len(raw) {
+			return nil, errors.New("opus-framed: truncated 2-byte length prefix")
+		}
+		pktLen := int(binary.BigEndian.Uint16(raw[offset : offset+2]))
+		offset += 2
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes {
+			return nil, fmt.Errorf("opus-framed: invalid packet length %d", pktLen)
+		}
+		if offset+pktLen > len(raw) {
+			return nil, errors.New("opus-framed: truncated packet payload")
+		}
+		binary.LittleEndian.PutUint32(hdr[:], uint32(pktLen))
+		out.Write(hdr[:])
+		out.Write(raw[offset : offset+pktLen])
+		offset += pktLen
+		frames++
+	}
+	if frames == 0 {
+		return nil, errors.New("opus-framed: stream contains no frames")
+	}
+	return out.Bytes(), nil
+}
+
+func validateLE32OpusStream(raw []byte) error {
+	offset := 0
+	frames := 0
+	for offset < len(raw) {
+		if offset+4 > len(raw) {
+			return errors.New("length-prefixed-opus: truncated 4-byte length prefix")
+		}
+		pktLen := int(binary.LittleEndian.Uint32(raw[offset : offset+4]))
+		offset += 4
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes {
+			return fmt.Errorf("length-prefixed-opus: invalid packet length %d", pktLen)
+		}
+		if offset+pktLen > len(raw) {
+			return errors.New("length-prefixed-opus: truncated packet payload")
+		}
+		offset += pktLen
+		frames++
+	}
+	if frames == 0 {
+		return errors.New("length-prefixed-opus: stream contains no frames")
+	}
+	return nil
+}
+
+type prewarmRequest struct {
+	StyleIDs  []int `json:"style_ids"`
+	Unclaimed bool  `json:"unclaimed"`
+}
+
+// Prewarm requests voicevox-go to preload styleIDs ahead of synthesis.
+func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed bool) error {
+	if len(styleIDs) == 0 {
+		return nil
+	}
+	if c.baseURL == "" {
+		return errors.New("speech: VOICEVOX_URL is not configured")
+	}
+	if c.wakeup != nil {
+		if err := c.wakeup.EnsureAwake(ctx); err != nil {
+			return err
+		}
+	}
+
+	err := c.postPrewarm(ctx, styleIDs, unclaimed)
+	if err != nil {
+		var retryErr *retryableWakeupError
+		if errors.As(err, &retryErr) && c.wakeup != nil {
+			c.wakeup.MarkPossiblySleeping()
+			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+				return wakeErr
+			}
+			err = c.postPrewarm(ctx, styleIDs, unclaimed)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	if c.wakeup != nil {
+		c.wakeup.MarkAwake()
+	}
+	if c.prewarm != nil {
+		for _, id := range styleIDs {
+			c.prewarm.RecordActivity(id)
+		}
+	}
+	c.SyncCatalogIfNeeded()
+	return nil
+}
+
+func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclaimed bool) error {
+	bodyBytes, err := json.Marshal(prewarmRequest{
+		StyleIDs:  styleIDs,
+		Unclaimed: unclaimed,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/prewarm", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyAuth(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		wrapped := fmt.Errorf("voicevox /v1/prewarm: %w", err)
+		if ctx.Err() == nil {
+			return &retryableWakeupError{err: wrapped}
+		}
+		return wrapped
+	}
+	defer drainAndCloseBody(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		statusErr := fmt.Errorf("voicevox /v1/prewarm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return &retryableWakeupError{err: statusErr}
+		default:
+			return statusErr
+		}
+	}
+	return nil
+}
+
+type unloadRequest struct {
+	All bool `json:"all"`
+}
+
+// UnloadAll sends POST /v1/unload {"all": true} ONLY if voicevox-go was recently awake,
+// preventing unnecessary wakeups of a sleeping $0 Serverless container.
+func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
+	if c.baseURL == "" {
+		return nil
+	}
+	if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+		return nil
+	}
+
+	bodyBytes, err := json.Marshal(unloadRequest{All: true})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/unload", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyAuth(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("voicevox /v1/unload: %w", err)
+	}
+	defer drainAndCloseBody(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("voicevox /v1/unload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if c.prewarm != nil {
+		c.prewarm.Reset()
+	}
+	return nil
+}
+
+type apiSpeakerStyle struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type apiSpeaker struct {
+	Name        string            `json:"name"`
+	SpeakerUUID string            `json:"speaker_uuid"`
+	Styles      []apiSpeakerStyle `json:"styles"`
+}
+
+func isTalkStyleType(styleType string) bool {
+	return styleType == "" ||
+		strings.EqualFold(styleType, "talk") ||
+		strings.EqualFold(styleType, "streaming_talk")
+}
+
+// FetchSpeakers fetches available talk styles (including "streaming_talk" from VOICEVOX 0.17.x)
+// from GET /speakers, falling back to GET /v1/speakers on 404.
+func (c *VoicevoxClient) FetchSpeakers(ctx context.Context) ([]Style, error) {
+	if c.baseURL == "" {
+		return nil, errors.New("speech: VOICEVOX_URL is not configured")
+	}
+
+	styles, status, err := c.fetchSpeakersPath(ctx, "/speakers")
+	if status == http.StatusNotFound {
+		styles, _, err = c.fetchSpeakersPath(ctx, "/v1/speakers")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return styles, nil
+}
+
+func (c *VoicevoxClient) fetchSpeakersPath(ctx context.Context, path string) ([]Style, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	c.applyAuth(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("voicevox GET %s: %w", path, err)
+	}
+	defer drainAndCloseBody(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, resp.StatusCode, fmt.Errorf("voicevox GET %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var speakers []apiSpeaker
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&speakers); err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("voicevox decode %s: %w", path, err)
+	}
+
+	var styles []Style
+	for _, sp := range speakers {
+		for _, st := range sp.Styles {
+			if !isTalkStyleType(st.Type) {
+				continue
+			}
+			styles = append(styles, Style{
+				ID:          st.ID,
+				SpeakerName: sp.Name,
+				StyleName:   st.Name,
+				SpeakerUUID: sp.SpeakerUUID,
+			})
+		}
+	}
+	return styles, resp.StatusCode, nil
+}
+
+// SyncCatalog fetches speakers from voicevox-go and updates the attached SpeakerCatalog + SQLite.
+func (c *VoicevoxClient) SyncCatalog(ctx context.Context) error {
+	if c.catalog == nil {
+		return nil
+	}
+	styles, err := c.FetchSpeakers(ctx)
+	if err != nil {
+		return err
+	}
+	return c.catalog.UpdateFromSpeakers(ctx, styles)
+}
+
+// SyncCatalogIfNeeded triggers a non-blocking singleflight background speaker catalog refresh
+// only when the catalog is missing/stale and voicevox-go is already known to be awake.
+func (c *VoicevoxClient) SyncCatalogIfNeeded() {
+	if c.catalog == nil || !c.catalog.NeedsSync(c.nowFn(), c.catalogTTL) {
+		return
+	}
+	go func() {
+		_, _, _ = c.syncSF.Do("sync-speakers", func() (any, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := c.SyncCatalog(ctx); err != nil {
+				c.logger.Debug("background speaker catalog sync failed", slog.Any("err", err))
+				return nil, err
+			}
+			c.logger.Info("synced dynamic voicevox speaker catalog", slog.Int("styles", len(c.catalog.All())))
+			return nil, nil
+		})
+	}()
+}
+
+func (c *VoicevoxClient) applyAuth(req *http.Request) {
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 }
 
 type retryableWakeupError struct {
@@ -277,54 +681,4 @@ func (e *retryableWakeupError) Error() string {
 
 func (e *retryableWakeupError) Unwrap() error {
 	return e.err
-}
-
-func (c *VoicevoxClient) synthesis(ctx context.Context, styleID int, queryJSON []byte) ([]byte, error) {
-	u, err := url.Parse(c.baseURL + "/synthesis")
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	q.Set("speaker", strconv.Itoa(styleID))
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(queryJSON))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "audio/wav")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		wrapped := fmt.Errorf("voicevox /synthesis: %w", err)
-		if ctx.Err() == nil {
-			return nil, &retryableWakeupError{err: wrapped}
-		}
-		return nil, wrapped
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		statusErr := fmt.Errorf("voicevox /synthesis HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		switch resp.StatusCode {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return nil, &retryableWakeupError{err: statusErr}
-		default:
-			return nil, statusErr
-		}
-	}
-
-	wavBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSynthesisWAVBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("voicevox read /synthesis wav: %w", err)
-	}
-	if int64(len(wavBytes)) > maxSynthesisWAVBytes {
-		return nil, errors.New("voicevox /synthesis wav exceeded 16 MiB limit")
-	}
-	return wavBytes, nil
 }

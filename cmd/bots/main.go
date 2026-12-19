@@ -19,6 +19,7 @@ import (
 	"github.com/liria24/bots/internal/platform/oidc"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/vrcitems"
+	"github.com/liria24/bots/internal/vrcitems/sources/booth"
 )
 
 func main() {
@@ -79,6 +80,7 @@ func runServer() error {
 	if cfg.PublicBaseURL != "" {
 		redirectURI = cfg.PublicBaseURL + "/oauth/vrc-items/callback"
 	}
+	vrcSources := vrcitems.NewSourceRegistry(booth.NewSource())
 	onboarding := vrcitems.NewOnboardingManager(
 		st,
 		cfg.VRCItemsClientID,
@@ -86,6 +88,7 @@ func runServer() error {
 		redirectURI,
 		cfg.OAuthStateSecret,
 		logger,
+		vrcitems.WithSourceRegistry(vrcSources),
 	)
 
 	alertHook := func(_ context.Context, sourceID string, consecutiveZeros int) {
@@ -103,9 +106,18 @@ func runServer() error {
 		ShardCount:         cfg.VRCItemsShards,
 		StaticBlockedShops: cfg.BlockedShops,
 		StaticBlockedItems: cfg.BlockedItems,
+		SourceRegistry:     vrcSources,
 	}, st, az, onboarding, alertHook, logger)
 
-	ttsBot := tts.NewBot(cfg.TTSToken, cfg.VoicevoxURL, st, guard, logger)
+	ttsBot := tts.NewBot(tts.Config{
+		Token:                cfg.TTSToken,
+		VoicevoxURL:          cfg.VoicevoxURL,
+		VoicevoxAPIKey:       cfg.VoicevoxAPIKey,
+		OpenJTalkBin:         cfg.OpenJTalkBin,
+		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
+		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
+		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+	}, st, guard, logger)
 
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(

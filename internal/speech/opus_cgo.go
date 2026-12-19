@@ -22,16 +22,17 @@ import (
 
 const (
 	opusFrameSamplesPerChannel = 960 // 20ms at 48kHz
-	opusChannels               = 2
-	opusPCMFrameBytes          = opusFrameSamplesPerChannel * opusChannels * 2 // 3840 bytes
+	opusStereoChannels         = 2
+	opusMonoChannels           = 1
 	maxOpusPacketBytes         = 4000
 	defaultOpusBitrate         = 64000
 )
 
-// OpusEncoder encodes 48 kHz 16-bit stereo PCM bytes into 4-byte little-endian length-prefixed
+// OpusEncoder encodes 48 kHz 16-bit PCM bytes into 4-byte little-endian length-prefixed
 // raw Opus frames compatible with disgo voice.NewOpusReader.
 type OpusEncoder interface {
 	EncodePCM48kStereo(pcm []byte) ([]byte, error)
+	EncodePCM48kMono(pcm []byte) ([]byte, error)
 }
 
 type cgoOpusEncoder struct{}
@@ -42,12 +43,20 @@ func NewOpusEncoder() OpusEncoder {
 }
 
 func (e *cgoOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
+	return encodePCM48k(pcm, opusStereoChannels, C.OPUS_APPLICATION_VOIP)
+}
+
+func (e *cgoOpusEncoder) EncodePCM48kMono(pcm []byte) ([]byte, error) {
+	return encodePCM48k(pcm, opusMonoChannels, C.OPUS_APPLICATION_AUDIO)
+}
+
+func encodePCM48k(pcm []byte, channels int, application C.int) ([]byte, error) {
 	if len(pcm) == 0 {
 		return nil, errors.New("opus: empty PCM buffer")
 	}
 
 	var errCode C.int
-	enc := C.opus_encoder_create(C.opus_int32(ExpectedSampleRate), C.int(opusChannels), C.OPUS_APPLICATION_VOIP, &errCode)
+	enc := C.opus_encoder_create(C.opus_int32(ExpectedSampleRate), C.int(channels), application, &errCode)
 	if errCode != C.OPUS_OK || enc == nil {
 		return nil, fmt.Errorf("opus_encoder_create failed: code %d", int(errCode))
 	}
@@ -57,19 +66,20 @@ func (e *cgoOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
 		return nil, fmt.Errorf("opus set bitrate failed: code %d", int(ctl))
 	}
 
-	var out bytes.Buffer
-	var frameBuf [opusPCMFrameBytes]byte
+	frameBytes := opusFrameSamplesPerChannel * channels * 2
+	frameBuf := make([]byte, frameBytes)
 	var packetBuf [maxOpusPacketBytes]byte
 	var lenPrefix [4]byte
+	var out bytes.Buffer
 
-	for offset := 0; offset < len(pcm); offset += opusPCMFrameBytes {
-		end := offset + opusPCMFrameBytes
+	for offset := 0; offset < len(pcm); offset += frameBytes {
+		end := offset + frameBytes
 		var framePtr *C.opus_int16
 		if end <= len(pcm) {
 			framePtr = (*C.opus_int16)(unsafe.Pointer(&pcm[offset]))
 		} else {
-			clear(frameBuf[:])
-			copy(frameBuf[:], pcm[offset:])
+			clear(frameBuf)
+			copy(frameBuf, pcm[offset:])
 			framePtr = (*C.opus_int16)(unsafe.Pointer(&frameBuf[0]))
 		}
 

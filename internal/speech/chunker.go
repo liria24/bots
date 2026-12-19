@@ -114,10 +114,10 @@ func isStrippedEmojiOrModifier(r rune) bool {
 // ChunkText sanitizes Discord syntax and splits text into prosody-preserving chunks
 // strictly <= HardMaxChunkRunes (100 runes).
 func ChunkText(raw string, maxRunes int) []string {
-	return ChunkTextWithDictionary(raw, maxRunes, nil)
+	return ChunkTextWithRules(raw, nil, maxRunes)
 }
 
-// ChunkTextWithDictionary sanitizes Discord syntax, applies guild pronunciation rules,
+// ChunkTextWithDictionary sanitizes Discord syntax, applies guild pronunciation rules (PR #6 API),
 // and splits text into prosody-preserving chunks strictly <= HardMaxChunkRunes (100 runes).
 func ChunkTextWithDictionary(raw string, maxRunes int, rules []DictRule) []string {
 	cleaned := SanitizeDiscordText(raw)
@@ -126,11 +126,30 @@ func ChunkTextWithDictionary(raw string, maxRunes int, rules []DictRule) []strin
 	}
 	if len(rules) > 0 {
 		cleaned = ApplyDictionary(cleaned, rules)
-		cleaned = strings.TrimSpace(whitespacePattern.ReplaceAllString(cleaned, " "))
 		if cleaned == "" {
 			return nil
 		}
 	}
+	return chunkSanitizedText(cleaned, maxRunes)
+}
+
+// ChunkTextWithRules sanitizes Discord syntax, applies compiled guild dictionary rules in slice order
+// (priority DESC, entry_id ASC), and splits the result into prosody-preserving chunks <= HardMaxChunkRunes.
+func ChunkTextWithRules(raw string, rules []DictRule, maxRunes int) []string {
+	cleaned := SanitizeDiscordText(raw)
+	if cleaned == "" {
+		return nil
+	}
+	if len(rules) > 0 {
+		cleaned = ApplyDictRules(cleaned, rules)
+		if cleaned == "" {
+			return nil
+		}
+	}
+	return chunkSanitizedText(cleaned, maxRunes)
+}
+
+func chunkSanitizedText(cleaned string, maxRunes int) []string {
 
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxChunkRunes
