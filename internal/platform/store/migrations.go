@@ -123,6 +123,50 @@ var botsMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_tts_dictionary_guild ON tts_dictionary (guild_id, is_regex ASC, LENGTH(pattern) DESC);`,
 		},
 	},
+	{
+		version: 4,
+		stmts: []string{
+			`ALTER TABLE tts_guild_settings ADD COLUMN default_provider TEXT NOT NULL DEFAULT 'openjtalk';`,
+			`ALTER TABLE tts_guild_settings ADD COLUMN default_voice_id TEXT NOT NULL DEFAULT 'mei_normal';`,
+			`ALTER TABLE tts_guild_settings ADD COLUMN auto_assign_openjtalk INTEGER NOT NULL DEFAULT 0;`,
+
+			`CREATE TABLE IF NOT EXISTS tts_user_prefs (
+				guild_id TEXT NOT NULL DEFAULT '',
+				user_id TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				voice_id TEXT NOT NULL DEFAULT '',
+				style_id INTEGER NOT NULL DEFAULT 3,
+				speed_scale REAL NOT NULL DEFAULT 1.0,
+				pitch_scale REAL NOT NULL DEFAULT 0.0,
+				alpha_scale REAL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (guild_id, user_id)
+			);`,
+
+			`CREATE TABLE IF NOT EXISTS tts_dict_entries (
+				guild_id TEXT NOT NULL,
+				entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				pattern TEXT NOT NULL,
+				is_regex INTEGER NOT NULL DEFAULT 0,
+				replacement TEXT NOT NULL,
+				priority INTEGER NOT NULL DEFAULT 100,
+				created_by TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL,
+				UNIQUE (guild_id, pattern, is_regex)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_dict_entries_guild_prio ON tts_dict_entries (guild_id, priority DESC, entry_id ASC);`,
+			`INSERT OR IGNORE INTO tts_dict_entries (guild_id, pattern, is_regex, replacement, priority, created_by, updated_at)
+			 SELECT guild_id, pattern, is_regex, reading, 100, created_by, updated_at FROM tts_dictionary;`,
+
+			`CREATE TABLE IF NOT EXISTS tts_speaker_catalog (
+				style_id INTEGER PRIMARY KEY,
+				speaker_name TEXT NOT NULL,
+				style_name TEXT NOT NULL,
+				speaker_uuid TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL
+			);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{
@@ -153,6 +197,20 @@ var ttsCacheMigrations = []migration{
 			);`,
 			`INSERT OR IGNORE INTO tts_cache_meta (id, total_bytes)
 			 SELECT 1, COALESCE(SUM(byte_size), 0) FROM tts_audio_cache;`,
+		},
+	},
+	{
+		version: 3,
+		stmts: []string{
+			`ALTER TABLE tts_audio_cache ADD COLUMN provider TEXT NOT NULL DEFAULT 'voicevox';`,
+			`ALTER TABLE tts_audio_cache ADD COLUMN voice_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE tts_audio_cache ADD COLUMN segment TEXT NOT NULL DEFAULT 'window';`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_audio_cache_seg_lru ON tts_audio_cache (segment, last_accessed_at ASC, created_at ASC, cache_key ASC);`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_audio_cache_seg_lfu ON tts_audio_cache (segment, hit_score ASC, last_accessed_at ASC, cache_key ASC);`,
+			`ALTER TABLE tts_cache_meta ADD COLUMN window_bytes INTEGER NOT NULL DEFAULT 0;`,
+			`UPDATE tts_cache_meta
+			 SET window_bytes = COALESCE((SELECT SUM(byte_size) FROM tts_audio_cache WHERE segment = 'window'), 0)
+			 WHERE id = 1;`,
 		},
 	},
 }

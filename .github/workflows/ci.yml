@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 
@@ -28,11 +27,39 @@ jobs:
           docker build --target builder -t bots:builder .
           docker run --rm -e CGO_ENABLED=1 bots:builder go vet ./...
           docker run --rm -e CGO_ENABLED=1 bots:builder go test -race -count=1 ./...
-      - name: Build slim runtime image and verify linkage
+      - name: Build slim runtime image and verify linkage and Open JTalk
         run: |
           docker build -t bots:ci .
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
+          docker run --rm --entrypoint sh bots:ci -c "
+            set -eu
+            test -f /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
+            test -f /usr/share/licenses/bots/mei/COPYRIGHT.txt
+            test -f /usr/share/licenses/bots/takumi/COPYRIGHT.txt
+            for v in \
+              /usr/share/hts-voice/mei/mei_normal.htsvoice \
+              /usr/share/hts-voice/mei/mei_happy.htsvoice \
+              /usr/share/hts-voice/mei/mei_angry.htsvoice \
+              /usr/share/hts-voice/mei/mei_sad.htsvoice \
+              /usr/share/hts-voice/mei/mei_bashful.htsvoice \
+              /usr/share/hts-voice/takumi/takumi_normal.htsvoice \
+              /usr/share/hts-voice/takumi/takumi_happy.htsvoice \
+              /usr/share/hts-voice/takumi/takumi_angry.htsvoice \
+              /usr/share/hts-voice/takumi/takumi_sad.htsvoice \
+              /usr/share/hts-voice/nitech-jp-atr503-m001/nitech_jp_atr503_m001.htsvoice; do
+              test -f \"\$v\"
+            done
+            printf 'テスト' | open_jtalk \
+              -x /var/lib/mecab/dic/open-jtalk/naist-jdic \
+              -m /usr/share/hts-voice/mei/mei_normal.htsvoice \
+              -ow /dev/stdout > /tmp/ojt-test.wav
+            SIZE=\$(wc -c < /tmp/ojt-test.wav)
+            test \"\$SIZE\" -gt 44
+            HEAD=\$(head -c 4 /tmp/ojt-test.wav)
+            test \"\$HEAD\" = \"RIFF\"
+            echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
+          "
           docker run --rm bots:ci import-booth-kv --help || true
 
   railway-iac:

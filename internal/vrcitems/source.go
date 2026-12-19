@@ -2,6 +2,7 @@ package vrcitems
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -34,4 +35,72 @@ type ItemSource interface {
 	DisplayName() string
 	BrandColor() int
 	FetchPage(ctx context.Context, page int) (FetchPageResult, error)
+}
+
+// SourceRegistry holds ordered ItemSource implementations for multi-source polling and command wiring.
+type SourceRegistry struct {
+	ordered []ItemSource
+	byID    map[string]ItemSource
+}
+
+// NewSourceRegistry constructs an immutable registry preserving source insertion order.
+func NewSourceRegistry(sources ...ItemSource) *SourceRegistry {
+	reg := &SourceRegistry{
+		ordered: make([]ItemSource, 0, len(sources)),
+		byID:    make(map[string]ItemSource, len(sources)),
+	}
+	for _, src := range sources {
+		if src == nil {
+			continue
+		}
+		id := strings.ToLower(strings.TrimSpace(src.ID()))
+		if id == "" {
+			continue
+		}
+		if _, exists := reg.byID[id]; exists {
+			continue
+		}
+		reg.byID[id] = src
+		reg.ordered = append(reg.ordered, src)
+	}
+	return reg
+}
+
+// All returns all registered sources in insertion order.
+func (r *SourceRegistry) All() []ItemSource {
+	if r == nil || len(r.ordered) == 0 {
+		return nil
+	}
+	out := make([]ItemSource, len(r.ordered))
+	copy(out, r.ordered)
+	return out
+}
+
+// IDs returns all registered source IDs in insertion order.
+func (r *SourceRegistry) IDs() []string {
+	if r == nil || len(r.ordered) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.ordered))
+	for _, src := range r.ordered {
+		out = append(out, src.ID())
+	}
+	return out
+}
+
+// Get looks up a registered ItemSource by case-insensitive ID.
+func (r *SourceRegistry) Get(id string) (ItemSource, bool) {
+	if r == nil {
+		return nil, false
+	}
+	src, ok := r.byID[strings.ToLower(strings.TrimSpace(id))]
+	return src, ok
+}
+
+// Primary returns the first registered ItemSource, or nil if the registry is empty.
+func (r *SourceRegistry) Primary() ItemSource {
+	if r == nil || len(r.ordered) == 0 {
+		return nil
+	}
+	return r.ordered[0]
 }

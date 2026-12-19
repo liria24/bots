@@ -191,8 +191,8 @@ func (s *Store) UpsertSubscription(ctx context.Context, sub Subscription) (Subsc
 		sub.CreatedAt = now
 	}
 	sub.UpdatedAt = now
-	if len(sub.Sources) == 0 {
-		sub.Sources = []string{"booth"}
+	if sub.Sources == nil {
+		sub.Sources = []string{}
 	}
 	if sub.ImageMode == "" {
 		sub.ImageMode = "safe"
@@ -239,7 +239,7 @@ func (s *Store) GetSubscription(ctx context.Context, guildID string) (*Subscript
 		return nil, fmt.Errorf("get subscription: %w", err)
 	}
 	if err := json.Unmarshal([]byte(sourcesRaw), &sub.Sources); err != nil {
-		sub.Sources = []string{"booth"}
+		sub.Sources = nil
 	}
 	sub.CreatedAt = time.Unix(createdAt, 0).UTC()
 	sub.UpdatedAt = time.Unix(updatedAt, 0).UTC()
@@ -323,7 +323,7 @@ func (s *Store) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 			return nil, fmt.Errorf("scan subscription: %w", err)
 		}
 		if err := json.Unmarshal([]byte(sourcesRaw), &sub.Sources); err != nil {
-			sub.Sources = []string{"booth"}
+			sub.Sources = nil
 		}
 		sub.CreatedAt = time.Unix(createdAt, 0).UTC()
 		sub.UpdatedAt = time.Unix(updatedAt, 0).UTC()

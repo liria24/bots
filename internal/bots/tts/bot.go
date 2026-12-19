@@ -24,48 +24,94 @@ import (
 	"github.com/liria24/bots/internal/speech"
 )
 
-const defaultStatusMessage = "Let me in with /join"
+const (
+	defaultStatusMessage = "Let me in with /join"
+	prewarmCallTimeout   = 15 * time.Second
+)
 
-// Bot implements the private owner VC reader module (`tts`).
+// Config configures the private TTS bot module (`tts`).
+type Config struct {
+	Token                string
+	VoicevoxURL          string
+	VoicevoxAPIKey       string
+	OpenJTalkBin         string
+	OpenJTalkDicDir      string
+	OpenJTalkVoiceDir    string
+	OpenJTalkConcurrency int
+}
+
+// Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk
+// and external Serverless voicevox-go with smart prewarming and immediate unload.
 type Bot struct {
-	token       string
-	voicevoxURL string
-	store       *store.Store
-	guard       *guildguard.Guard
-	wakeup      *speech.WakeupGate
-	voicevox    *speech.VoicevoxClient
-	pipeline    *speech.Pipeline
-	logger      *slog.Logger
-
-	dictMu    sync.RWMutex
-	dictCache map[string][]speech.DictRule
+	cfg       Config
+	store     *store.Store
+	guard     *guildguard.Guard
+	catalog   *speech.SpeakerCatalog
+	prewarm   *speech.PrewarmTracker
+	wakeup    *speech.WakeupGate
+	voicevox  *speech.VoicevoxClient
+	openjtalk *speech.OpenJTalkProvider
+	router    *speech.Router
+	dictCache *speech.DictCache
+	pipeline  *speech.Pipeline
+	logger    *slog.Logger
 
 	mu      sync.Mutex
 	client  *bot.Client
 	healthy atomic.Bool
 }
 
-// NewBot creates a new TTS Bot module wired with Serverless WakeupGate and 48kHz Opus pipeline.
-func NewBot(token, voicevoxURL string, st *store.Store, guard *guildguard.Guard, logger *slog.Logger) *Bot {
+// NewBot creates a new TTS Bot module wired with Open JTalk, voicevox-go, smart prewarm/unload,
+// guild dictionary caching, and Window-LRU/LFU audio caching.
+func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.Logger) *Bot {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	l := logger.With(slog.String("module", "tts"))
-	wakeup := speech.NewWakeupGate(voicevoxURL, l)
-	vv := speech.NewVoicevoxClient(voicevoxURL, wakeup, st, l)
-	pipeline := speech.NewPipeline(vv, l)
+	catalog := speech.NewSpeakerCatalog(st, l)
+	prewarm := speech.NewPrewarmTracker(speech.DefaultPrewarmCooldown)
+	wakeup := speech.NewWakeupGate(cfg.VoicevoxURL, l)
+	vv := speech.NewVoicevoxClient(
+		cfg.VoicevoxURL,
+		wakeup,
+		st,
+		l,
+		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+		speech.WithSpeakerCatalog(catalog),
+		speech.WithPrewarmTracker(prewarm),
+	)
+	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
+		BinaryPath:     cfg.OpenJTalkBin,
+		DicDir:         cfg.OpenJTalkDicDir,
+		VoiceDir:       cfg.OpenJTalkVoiceDir,
+		MaxConcurrency: cfg.OpenJTalkConcurrency,
+	}, l)
+	router := speech.NewRouter(st, l, nil, ojt, vv)
+	dictCache := speech.NewDictCache(st, l)
+	pipeline := speech.NewPipeline(router, l)
 
-	return &Bot{
-		token:       token,
-		voicevoxURL: voicevoxURL,
-		store:       st,
-		guard:       guard,
-		wakeup:      wakeup,
-		voicevox:    vv,
-		pipeline:    pipeline,
-		logger:      l,
-		dictCache:   make(map[string][]speech.DictRule),
+	b := &Bot{
+		cfg:       cfg,
+		store:     st,
+		guard:     guard,
+		catalog:   catalog,
+		prewarm:   prewarm,
+		wakeup:    wakeup,
+		voicevox:  vv,
+		openjtalk: ojt,
+		router:    router,
+		dictCache: dictCache,
+		pipeline:  pipeline,
+		logger:    l,
 	}
+
+	pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+		if err := b.voicevox.UnloadAll(ctx); err != nil {
+			b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
+		}
+	})
+
+	return b
 }
 
 // Name returns the supervisor module name.
@@ -79,7 +125,7 @@ func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
 // Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
 func (b *Bot) Start(ctx context.Context) error {
-	if b.token == "" {
+	if b.cfg.Token == "" {
 		b.logger.Warn("TTS_DISCORD_TOKEN not set; tts Discord client disabled")
 		b.healthy.Store(true)
 		defer b.healthy.Store(false)
@@ -88,12 +134,13 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	client, err := disgo.New(
-		b.token,
+		b.cfg.Token,
 		bot.WithGatewayConfigOpts(
 			gateway.WithIntents(
 				gateway.IntentGuilds,
 				gateway.IntentGuildVoiceStates,
 				gateway.IntentGuildMessages,
+				gateway.IntentGuildMessageTyping,
 				gateway.IntentMessageContent,
 			),
 			gateway.WithPresenceOpts(
@@ -120,8 +167,10 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.onGuildAvailable),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
+		bot.WithEventListenerFunc(b.onAutocomplete),
 		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
 		bot.WithEventListenerFunc(b.onGuildMessageCreate),
+		bot.WithEventListenerFunc(b.onGuildMemberTypingStart),
 	)
 	if err != nil {
 		return fmt.Errorf("tts disgo.New: %w", err)
@@ -166,7 +215,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown disconnects all active voice connections and closes the gateway cleanly.
+// Shutdown disconnects all active voice connections (triggering /v1/unload if active) and closes the gateway.
 func (b *Bot) Shutdown(ctx context.Context) error {
 	b.healthy.Store(false)
 	b.pipeline.Shutdown(ctx)
@@ -245,30 +294,44 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 		return
 	}
 	content := strings.TrimSpace(e.Message.Content)
-	if content == "" {
-		return
-	}
-	// Ignore slash/prefix command lines if someone types old prefix hints.
-	if strings.HasPrefix(content, "/") {
+	if content == "" || strings.HasPrefix(content, "/") {
 		return
 	}
 
-	if !b.pipeline.ShouldReadChannel(e.GuildID, e.ChannelID) {
+	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(e.GuildID)
+	if !connected {
+		return
+	}
+	// Fast-path filter before hitting SQLite.
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, e.ChannelID, true) {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	cfg, err := b.store.GetTTSGuildSettings(ctx, e.GuildID.String())
-	rules := b.getGuildDictRules(ctx, e.GuildID.String())
-	cancel()
+	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, e.GuildID.String(), e.Message.Author.ID.String())
 	if err != nil {
-		cfg.StyleID = speech.DefaultStyleID
-		cfg.SpeedScale = 1.0
-		cfg.VolumePercent = speech.DefaultVolumePercent
-		cfg.MaxChars = speech.DefaultMaxChunkRunes
+		b.logger.Warn("tts settings lookup failed; disabling TiV fallback for this message",
+			slog.String("guild_id", e.GuildID.String()),
+			slog.Any("err", err),
+		)
+		guildCfg.AutoReadTextInVoice = false
 	}
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, e.ChannelID, guildCfg.AutoReadTextInVoice) {
+		cancel()
+		return
+	}
+	dictRules := b.dictCache.Get(ctx, e.GuildID.String())
+	cancel()
 
-	if _, err := b.pipeline.EnqueueTextWithDictionary(e.GuildID, e.ChannelID, content, cfg.StyleID, cfg.SpeedScale, cfg.VolumePercent, cfg.MaxChars, rules); err != nil {
+	if _, err := b.pipeline.EnqueueText(
+		e.GuildID,
+		e.ChannelID,
+		content,
+		req,
+		dictRules,
+		guildCfg.MaxChars,
+		guildCfg.AutoReadTextInVoice,
+	); err != nil {
 		b.logger.Warn("failed to enqueue tts text",
 			slog.String("guild_id", e.GuildID.String()),
 			slog.Any("err", err),
@@ -276,39 +339,200 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 	}
 }
 
-func (b *Bot) getGuildDictRules(ctx context.Context, guildID string) []speech.DictRule {
-	if b.store == nil {
-		return nil
+func (b *Bot) onGuildMemberTypingStart(e *events.GuildMemberTypingStart) {
+	if !b.guard.IsAllowed(e.GuildID) {
+		return
 	}
-	b.dictMu.RLock()
-	rules, ok := b.dictCache[guildID]
-	b.dictMu.RUnlock()
-	if ok {
-		return rules
+	if e.UserID == e.Client().ID() {
+		return
 	}
-
-	entries, err := b.store.ListTTSDictionary(ctx, guildID)
-	if err != nil {
-		return nil
+	isBot := e.Member.User.Bot
+	if !isBot && e.Member.User.ID == 0 {
+		if m, ok := e.Client().Caches.Member(e.GuildID, e.UserID); ok && m.User.Bot {
+			isBot = true
+		}
 	}
-	rules = make([]speech.DictRule, 0, len(entries))
-	for _, ent := range entries {
-		rules = append(rules, speech.DictRule{
-			Pattern: ent.Pattern,
-			Reading: ent.Reading,
-			IsRegex: ent.IsRegex,
-		})
-	}
-	b.dictMu.Lock()
-	b.dictCache[guildID] = rules
-	b.dictMu.Unlock()
-	return rules
+	b.handleTypingStart(e.GuildID, e.ChannelID, e.UserID, isBot)
 }
 
-func (b *Bot) invalidateGuildDict(guildID string) {
-	b.dictMu.Lock()
-	delete(b.dictCache, guildID)
-	b.dictMu.Unlock()
+// handleTypingStart enforces the 4 conditions for predictive voicevox-go prewarming:
+//  1. Bot connected to VC in guildID
+//  2. Event channel matches monitored text channel (or TiV when auto_read_text_in_voice enabled)
+//  3. Typing user is a non-bot member currently in that VC
+//  4. Effective voice is voicevox and not warmed/synthesized within the 30s cooldown
+func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot bool) {
+	if isBot {
+		return
+	}
+	// Condition 1: connected to VC.
+	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
+	if !connected {
+		return
+	}
+	// Fast channel check before DB.
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, true) {
+		return
+	}
+	// Condition 3: typing user currently inside that VC.
+	if !b.pipeline.IsMemberInVC(guildID, userID) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
+	cancel()
+	if err != nil {
+		b.logger.Debug("skipping TYPING_START prewarm due to settings lookup error",
+			slog.String("guild_id", guildID.String()),
+			slog.Any("err", err),
+		)
+		return
+	}
+
+	// Condition 2: matches monitored text channel respecting guild auto_read_text_in_voice setting.
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, guildCfg.AutoReadTextInVoice) {
+		return
+	}
+	// Condition 4: effective provider is voicevox and outside 30s cooldown window.
+	if req.Provider != speech.ProviderVoicevox {
+		return
+	}
+	lease, ok := b.prewarm.TryAcquirePrewarm(req.StyleID)
+	if !ok {
+		return
+	}
+
+	styleID := req.StyleID
+	go func() {
+		pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
+		defer pCancel()
+		if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
+			b.prewarm.Rollback(lease)
+			b.logger.Debug("predictive TYPING_START prewarm failed",
+				slog.String("guild_id", guildID.String()),
+				slog.Int("style_id", styleID),
+				slog.Any("err", err),
+			)
+		}
+	}()
+}
+
+// handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using voicevox.
+// Cooldown is stamped ONLY after /v1/prewarm succeeds (inside VoicevoxClient.Prewarm).
+// When the caller uses openjtalk, zero requests are sent so voicevox-go stays asleep at $0.
+func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	req, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), callerID.String())
+	cancel()
+	if err != nil {
+		b.logger.Debug("skipping caller /join prewarm due to settings lookup error",
+			slog.String("guild_id", guildID.String()),
+			slog.Any("err", err),
+		)
+		return
+	}
+
+	if req.Provider != speech.ProviderVoicevox {
+		return
+	}
+	styleID := req.StyleID
+
+	go func() {
+		pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
+		defer pCancel()
+		if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
+			b.logger.Debug("caller /join prewarm failed",
+				slog.String("guild_id", guildID.String()),
+				slog.Int("style_id", styleID),
+				slog.Any("err", err),
+			)
+		}
+	}()
+}
+
+func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
+	return store.TTSGuildSettings{
+		GuildID:             guildID,
+		DefaultProvider:     speech.ProviderOpenJTalk,
+		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
+		AutoAssignOpenJTalk: false,
+		StyleID:             speech.DefaultStyleID,
+		SpeedScale:          1.0,
+		VolumePercent:       speech.DefaultVolumePercent,
+		MaxChars:            speech.DefaultMaxChunkRunes,
+		AutoReadTextInVoice: true,
+	}
+}
+
+func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
+	guildCfg := b.defaultGuildSettings(guildID)
+	if b.store != nil {
+		loaded, err := b.store.GetTTSGuildSettings(ctx, guildID)
+		if err != nil {
+			return speech.NormalizeRequest(speech.SynthesisRequest{
+				Provider:      guildCfg.DefaultProvider,
+				VoiceID:       guildCfg.DefaultVoiceID,
+				SpeedScale:    guildCfg.SpeedScale,
+				VolumePercent: guildCfg.VolumePercent,
+			}), guildCfg, "guild_default", err
+		}
+		guildCfg = loaded
+
+		pref, err := b.store.ResolveTTSUserPref(ctx, guildID, userID)
+		if err != nil {
+			return b.resolveGuildDefaultRequest(guildCfg, userID), guildCfg, "guild_default", err
+		}
+		if pref != nil {
+			source := "global_pref"
+			if pref.GuildID != "" {
+				source = "guild_override"
+			}
+			req := speech.NormalizeRequest(speech.SynthesisRequest{
+				Provider:      pref.Provider,
+				VoiceID:       pref.VoiceID,
+				StyleID:       pref.StyleID,
+				SpeedScale:    pref.SpeedScale,
+				PitchScale:    pref.PitchScale,
+				AlphaScale:    pref.AlphaScale,
+				VolumePercent: guildCfg.VolumePercent,
+			})
+			return req, guildCfg, source, nil
+		}
+	}
+
+	req := b.resolveGuildDefaultRequest(guildCfg, userID)
+	source := "guild_default"
+	if guildCfg.DefaultProvider != speech.ProviderVoicevox && guildCfg.AutoAssignOpenJTalk {
+		source = "guild_default_auto"
+	}
+	return req, guildCfg, source, nil
+}
+
+func (b *Bot) resolveGuildDefaultRequest(guildCfg store.TTSGuildSettings, userID string) speech.SynthesisRequest {
+	if guildCfg.DefaultProvider == speech.ProviderVoicevox {
+		return speech.NormalizeRequest(speech.SynthesisRequest{
+			Provider:      speech.ProviderVoicevox,
+			StyleID:       guildCfg.StyleID,
+			SpeedScale:    guildCfg.SpeedScale,
+			VolumePercent: guildCfg.VolumePercent,
+		})
+	}
+	if guildCfg.AutoAssignOpenJTalk {
+		voiceID, pitch := speech.AssignOpenJTalkVoiceForUser(userID)
+		return speech.NormalizeRequest(speech.SynthesisRequest{
+			Provider:      speech.ProviderOpenJTalk,
+			VoiceID:       voiceID,
+			SpeedScale:    guildCfg.SpeedScale,
+			PitchScale:    pitch,
+			VolumePercent: guildCfg.VolumePercent,
+		})
+	}
+	return speech.NormalizeRequest(speech.SynthesisRequest{
+		Provider:      speech.ProviderOpenJTalk,
+		VoiceID:       guildCfg.DefaultVoiceID,
+		SpeedScale:    guildCfg.SpeedScale,
+		VolumePercent: guildCfg.VolumePercent,
+	})
 }
 
 type disgoVoiceInspector struct {
@@ -338,4 +562,15 @@ func (d disgoVoiceInspector) NonBotMemberCount(guildID, channelID snowflake.ID) 
 		count++
 	}
 	return count, true
+}
+
+func (d disgoVoiceInspector) IsMemberInChannel(guildID, channelID, userID snowflake.ID) (bool, bool) {
+	if d.client == nil || guildID == 0 || channelID == 0 || userID == 0 {
+		return false, false
+	}
+	vs, ok := d.client.Caches.VoiceState(guildID, userID)
+	if !ok || vs.ChannelID == nil {
+		return false, true
+	}
+	return *vs.ChannelID == channelID, true
 }

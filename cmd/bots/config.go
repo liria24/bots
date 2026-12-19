@@ -32,9 +32,14 @@ type AppConfig struct {
 	VRCItemsShards    int
 	BlockedShops      []string
 	BlockedItems      []string
-	TTSToken          string
-	VoicevoxURL       string
-	LogLevel          slog.Level
+	TTSToken             string
+	VoicevoxURL          string
+	VoicevoxAPIKey       string
+	OpenJTalkBin         string
+	OpenJTalkDicDir      string
+	OpenJTalkVoiceDir    string
+	OpenJTalkConcurrency int
+	LogLevel             slog.Level
 }
 
 func LoadConfig() (AppConfig, error) {
@@ -75,28 +80,41 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	ojtConcurrency := 2
+	if raw := strings.TrimSpace(os.Getenv("OPEN_JTALK_MAX_CONCURRENCY")); raw != "" {
+		ojtConcurrency, err = strconv.Atoi(raw)
+		if err != nil || ojtConcurrency < 1 || ojtConcurrency > 4 {
+			return AppConfig{}, fmt.Errorf("invalid OPEN_JTALK_MAX_CONCURRENCY %q (expected 1..4)", raw)
+		}
+	}
+
 	return AppConfig{
-		HTTPAddr:          port,
-		DataDir:           envOr("DATA_DIR", "./data"),
-		PublicBaseURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
-		OIDCAudience:      envOr("OIDC_AUDIENCE", oidc.DefaultAudience),
-		OIDCServicesJSON:  strings.TrimSpace(os.Getenv("OIDC_SERVICES_JSON")),
-		OIDCServicesFile:  strings.TrimSpace(os.Getenv("OIDC_SERVICES_FILE")),
-		OAuthStateSecret:  os.Getenv("OAUTH_STATE_SECRET"),
-		AllowedGuildIDs:   allowedGuilds,
-		LiriaToken:        strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),
-		LiriaOwnerUserIDs: ownerUsers,
-		VRCItemsToken:     strings.TrimSpace(os.Getenv("VRCITEMS_DISCORD_TOKEN")),
-		VRCItemsClientID:  vrcClientID,
-		VRCItemsSecret:    strings.TrimSpace(os.Getenv("VRCITEMS_CLIENT_SECRET")),
-		VRCItemsMode:      mode,
-		VRCItemsSharding:  parseBoolEnv(os.Getenv("VRCITEMS_USE_SHARD_MANAGER")),
-		VRCItemsShards:    shards,
-		BlockedShops:      parseCSV(os.Getenv("VRCITEMS_BLOCKED_SHOPS")),
-		BlockedItems:      parseCSV(os.Getenv("VRCITEMS_BLOCKED_ITEMS")),
-		TTSToken:          strings.TrimSpace(os.Getenv("TTS_DISCORD_TOKEN")),
-		VoicevoxURL:       envOr("VOICEVOX_URL", "http://voicevox.railway.internal:50021"),
-		LogLevel:          parseLogLevel(os.Getenv("LOG_LEVEL")),
+		HTTPAddr:             port,
+		DataDir:              envOr("DATA_DIR", "./data"),
+		PublicBaseURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/"),
+		OIDCAudience:         envOr("OIDC_AUDIENCE", oidc.DefaultAudience),
+		OIDCServicesJSON:     strings.TrimSpace(os.Getenv("OIDC_SERVICES_JSON")),
+		OIDCServicesFile:     strings.TrimSpace(os.Getenv("OIDC_SERVICES_FILE")),
+		OAuthStateSecret:     os.Getenv("OAUTH_STATE_SECRET"),
+		AllowedGuildIDs:      allowedGuilds,
+		LiriaToken:           strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),
+		LiriaOwnerUserIDs:    ownerUsers,
+		VRCItemsToken:        strings.TrimSpace(os.Getenv("VRCITEMS_DISCORD_TOKEN")),
+		VRCItemsClientID:     vrcClientID,
+		VRCItemsSecret:       strings.TrimSpace(os.Getenv("VRCITEMS_CLIENT_SECRET")),
+		VRCItemsMode:         mode,
+		VRCItemsSharding:     parseBoolEnv(os.Getenv("VRCITEMS_USE_SHARD_MANAGER")),
+		VRCItemsShards:       shards,
+		BlockedShops:         parseCSV(os.Getenv("VRCITEMS_BLOCKED_SHOPS")),
+		BlockedItems:         parseCSV(os.Getenv("VRCITEMS_BLOCKED_ITEMS")),
+		TTSToken:             strings.TrimSpace(os.Getenv("TTS_DISCORD_TOKEN")),
+		VoicevoxURL:          envOr("VOICEVOX_URL", "http://voicevox.railway.internal:50021"),
+		VoicevoxAPIKey:       strings.TrimSpace(os.Getenv("VOICEVOX_API_KEY")),
+		OpenJTalkBin:         envOr("OPEN_JTALK_BIN", "open_jtalk"),
+		OpenJTalkDicDir:      envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
+		OpenJTalkVoiceDir:    envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
+		OpenJTalkConcurrency: ojtConcurrency,
+		LogLevel:             parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }
 
