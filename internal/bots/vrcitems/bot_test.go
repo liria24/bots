@@ -60,6 +60,9 @@ func TestVRCItemsCommandsGuildContextAndFormatting(t *testing.T) {
 	}
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
+		if sc.Name == "vrc-items" || sc.Name == "vrcitems" {
+			t.Fatalf("bot-name prefix top-level command /%s is forbidden", sc.Name)
+		}
 		if _, known := expectedNames[sc.Name]; !known {
 			t.Fatalf("unexpected top-level command %q", sc.Name)
 		}
@@ -89,10 +92,12 @@ type dummySource struct {
 	name string
 }
 
-func (d dummySource) ID() string                                                      { return d.id }
-func (d dummySource) DisplayName() string                                             { return d.name }
-func (d dummySource) BrandColor() int                                                 { return 0xFFFFFF }
-func (d dummySource) FetchPage(context.Context, int) (vrcitems.FetchPageResult, error) { return vrcitems.FetchPageResult{}, nil }
+func (d dummySource) ID() string          { return d.id }
+func (d dummySource) DisplayName() string { return d.name }
+func (d dummySource) BrandColor() int     { return 0xFFFFFF }
+func (d dummySource) FetchPage(context.Context, int) (vrcitems.FetchPageResult, error) {
+	return vrcitems.FetchPageResult{}, nil
+}
 
 func TestVRCItemsMultiSourceMapDrivenBot(t *testing.T) {
 	b := NewBot(Config{

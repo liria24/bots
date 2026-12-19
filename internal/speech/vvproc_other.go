@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -18,7 +19,11 @@ func currentEUID() int {
 	return 1000
 }
 
-func prepareRuntimeDirs(sockDir, cacheDir string, _ bool) error {
+func prepareRuntimeDirs(sockPath, cacheDir string, _ bool) error {
+	var sockDir string
+	if sockPath != "" {
+		sockDir = filepath.Dir(sockPath)
+	}
 	for _, dir := range []string{sockDir, cacheDir} {
 		if dir == "" {
 			continue

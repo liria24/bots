@@ -20,7 +20,11 @@ func currentEUID() int {
 	return os.Geteuid()
 }
 
-func prepareRuntimeDirs(sockDir, cacheDir string, dropPrivileges bool) error {
+func prepareRuntimeDirs(sockPath, cacheDir string, dropPrivileges bool) error {
+	var sockDir string
+	if sockPath != "" {
+		sockDir = filepath.Dir(sockPath)
+	}
 	dirs := []string{sockDir, cacheDir}
 	for _, dir := range dirs {
 		if dir == "" {
@@ -49,6 +53,53 @@ func prepareRuntimeDirs(sockDir, cacheDir string, dropPrivileges bool) error {
 				return fmt.Errorf("chmod %s to 0700: %w", dir, err)
 			}
 		}
+	}
+	if dropPrivileges && sockPath != "" {
+		if err := ensureSocketLockOwnership(sockPath+".lock", VoicevoxUID, VoicevoxGID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureSocketLockOwnership(lockPath string, uid, gid int) error {
+	fd, err := syscall.Open(lockPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EISDIR) {
+			if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove unsafe lock file %s: %w", lockPath, rmErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return fmt.Errorf("fstat lock file %s: %w", lockPath, err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove non-regular lock file %s: %w", lockPath, rmErr)
+		}
+		return nil
+	}
+
+	if err := syscall.Fchown(fd, uid, gid); err != nil {
+		_ = syscall.Close(fd)
+		return fmt.Errorf("fchown lock file %s to %d:%d: %w", lockPath, uid, gid, err)
+	}
+	if err := syscall.Fchmod(fd, 0o600); err != nil {
+		_ = syscall.Close(fd)
+		return fmt.Errorf("fchmod lock file %s to 0600: %w", lockPath, err)
+	}
+	if err := syscall.Close(fd); err != nil {
+		return fmt.Errorf("close lock file %s: %w", lockPath, err)
 	}
 	return nil
 }

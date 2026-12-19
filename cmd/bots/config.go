@@ -16,24 +16,24 @@ import (
 )
 
 type AppConfig struct {
-	HTTPAddr          string
-	DataDir           string
-	PublicBaseURL     string
-	OIDCAudience      string
-	OIDCServicesJSON  string
-	OIDCServicesFile  string
-	OAuthStateSecret  string
-	AllowedGuildIDs   []snowflake.ID
-	LiriaToken        string
-	LiriaOwnerUserIDs []snowflake.ID
-	VRCItemsToken     string
-	VRCItemsClientID  snowflake.ID
-	VRCItemsSecret    string
-	VRCItemsMode      string
-	VRCItemsSharding  bool
-	VRCItemsShards    int
-	BlockedShops      []string
-	BlockedItems      []string
+	HTTPAddr             string
+	DataDir              string
+	PublicBaseURL        string
+	OIDCAudience         string
+	OIDCServicesJSON     string
+	OIDCServicesFile     string
+	OAuthStateSecret     string
+	AllowedGuildIDs      []snowflake.ID
+	LiriaToken           string
+	LiriaOwnerUserIDs    []snowflake.ID
+	VRCItemsToken        string
+	VRCItemsClientID     snowflake.ID
+	VRCItemsSecret       string
+	VRCItemsMode         string
+	VRCItemsSharding     bool
+	VRCItemsShards       int
+	BlockedShops         []string
+	BlockedItems         []string
 	TTSToken             string
 	VoicevoxMode         string
 	VoicevoxURL          string

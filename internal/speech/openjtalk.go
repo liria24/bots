@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	DefaultOpenJTalkBin     = "open_jtalk"
-	DefaultOpenJTalkDicDir  = "/var/lib/mecab/dic/open-jtalk/naist-jdic"
+	DefaultOpenJTalkBin      = "open_jtalk"
+	DefaultOpenJTalkDicDir   = "/var/lib/mecab/dic/open-jtalk/naist-jdic"
 	DefaultOpenJTalkVoiceDir = "/usr/share/hts-voice"
-	defaultOpenJTalkTimeout = 15 * time.Second
-	maxOpenJTalkStderrBytes = 4096
+	defaultOpenJTalkTimeout  = 15 * time.Second
+	maxOpenJTalkStderrBytes  = 4096
 )
 
 // OpenJTalkConfig configures the built-in local Open JTalk synthesizer.

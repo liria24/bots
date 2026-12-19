@@ -30,6 +30,7 @@ const (
 	DefaultVoicevoxStopGrace      = 15 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB = 512
 	DefaultVoicevoxMaxRSSMB       = 1536
+	DefaultEmbeddedHTTPTimeout    = 70 * time.Second
 
 	defaultHealthPollInterval   = 25 * time.Millisecond
 	defaultStartupTimeout       = 5 * time.Second
@@ -98,15 +99,15 @@ type VoicevoxSupervisorConfig struct {
 }
 
 type managedProcess struct {
-	gen          uint64
-	cmd          *exec.Cmd
-	parentW      *os.File
+	gen           uint64
+	cmd           *exec.Cmd
+	parentW       *os.File
 	closePipeOnce sync.Once
-	stopStarted  atomic.Bool
-	expectedStop atomic.Bool
-	stderr       *stderrRingBuffer
-	waitDone     chan struct{}
-	waitErr      error
+	stopStarted   atomic.Bool
+	expectedStop  atomic.Bool
+	stderr        *stderrRingBuffer
+	waitDone      chan struct{}
+	waitErr       error
 }
 
 func (mp *managedProcess) closePipe() {
@@ -208,7 +209,7 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	}
 	s.transport = tr
 	s.httpClient = &http.Client{
-		Timeout:   25 * time.Second,
+		Timeout:   DefaultEmbeddedHTTPTimeout,
 		Transport: tr,
 	}
 	return s
@@ -357,9 +358,9 @@ func (s *VoicevoxSupervisor) BinaryFingerprint() (string, error) {
 
 // DumpSpeakers runs `voicevox-go --dump-speakers` without loading ONNX Runtime and returns talk styles.
 func (s *VoicevoxSupervisor) DumpSpeakers(ctx context.Context) ([]Style, error) {
-	sockDir := filepath.Dir(s.ResolvedSocketPath())
+	sockPath := s.ResolvedSocketPath()
 	cacheDir := s.ResolvedCacheDir()
-	if err := prepareRuntimeDirs(sockDir, cacheDir, s.shouldDropPrivileges()); err != nil {
+	if err := prepareRuntimeDirs(sockPath, cacheDir, s.shouldDropPrivileges()); err != nil {
 		return nil, fmt.Errorf("prepare voicevox runtime dirs: %w", err)
 	}
 
@@ -405,7 +406,6 @@ func (s *VoicevoxSupervisor) ensureRunningGen(ctx context.Context) (uint64, erro
 			s.mu.Unlock()
 			return 0, ErrSupervisorClosed
 		}
-		s.cancelStopTimerLocked()
 
 		switch s.state {
 		case StateRunning:
@@ -505,7 +505,6 @@ func (s *VoicevoxSupervisor) RecoverFromError(ctx context.Context, failedGen uin
 		mp.expectedStop.Store(true)
 		s.state = StateStopping
 		s.stoppingDone = mp.waitDone
-		s.cancelStopTimerLocked()
 	}
 	s.mu.Unlock()
 
@@ -528,7 +527,7 @@ func (s *VoicevoxSupervisor) RecoverFromError(ctx context.Context, failedGen uin
 func (s *VoicevoxSupervisor) ScheduleStop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || (s.state != StateRunning && s.state != StateStarting) {
+	if s.closed {
 		return
 	}
 	s.stopTimerGen++
@@ -562,8 +561,8 @@ func (s *VoicevoxSupervisor) executeScheduledStop(timerGen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	if s.state == StateStarting {
-		// Wait until startup finishes before evaluating stop again.
+	if s.state == StateStarting || s.state == StateStopping {
+		// Wait until startup or stop transition finishes before evaluating stop again.
 		s.stopTimer = time.AfterFunc(s.cfg.StopGrace, func() {
 			s.executeScheduledStop(timerGen)
 		})
@@ -767,7 +766,7 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 func (s *VoicevoxSupervisor) spawnProcess(gen uint64) (*managedProcess, error) {
 	sockPath := s.ResolvedSocketPath()
 	cacheDir := s.ResolvedCacheDir()
-	if err := prepareRuntimeDirs(filepath.Dir(sockPath), cacheDir, s.shouldDropPrivileges()); err != nil {
+	if err := prepareRuntimeDirs(sockPath, cacheDir, s.shouldDropPrivileges()); err != nil {
 		return nil, fmt.Errorf("prepare voicevox runtime dirs: %w", err)
 	}
 
@@ -814,7 +813,6 @@ func (s *VoicevoxSupervisor) waitLoop(mp *managedProcess) {
 		s.proc = nil
 		s.state = StateStopped
 		s.stoppingDone = nil
-		s.cancelStopTimerLocked()
 		if wasUnexpectedCrash && !s.closed {
 			s.recordFailureLocked()
 		}

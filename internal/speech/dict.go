@@ -69,10 +69,10 @@ func ValidateDictPattern(pattern string, isRegex bool) error {
 func ValidateAndCompileDictEntry(entry store.TTSDictEntry) (DictRule, error) {
 	pattern := strings.TrimSpace(entry.Pattern)
 	if err := ValidateDictPattern(pattern, entry.IsRegex); err != nil {
-		return DictRule{}, fmt.Errorf("dict: %w", err)
+		return DictRule{}, err
 	}
 	if utf8.RuneCountInString(entry.Replacement) > MaxDictReplacementRunes {
-		return DictRule{}, fmt.Errorf("dict: replacement exceeds %d runes", MaxDictReplacementRunes)
+		return DictRule{}, fmt.Errorf("読み替え後の文字列は %d 文字以内で指定してください", MaxDictReplacementRunes)
 	}
 
 	rule := DictRule{
@@ -86,7 +86,7 @@ func ValidateAndCompileDictEntry(entry store.TTSDictEntry) (DictRule, error) {
 	if entry.IsRegex {
 		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return DictRule{}, fmt.Errorf("dict: invalid RE2 regex %q: %w", pattern, err)
+			return DictRule{}, fmt.Errorf("正規表現が不正です: %w", err)
 		}
 		rule.compiled = re
 	}

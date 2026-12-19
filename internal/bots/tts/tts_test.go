@@ -3,6 +3,7 @@ package tts
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
@@ -40,16 +42,20 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 
 	cmds := buildSlashCommands()
-	if len(cmds) != 7 {
-		t.Fatalf("expected 7 top-level commands, got %d", len(cmds))
+	if len(cmds) != 9 {
+		t.Fatalf("expected 9 top-level commands, got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
-		"join": false, "leave": false, "skip": false, "speed": false, "volume": false, "tts": false, "help": false,
+		"join": false, "leave": false, "skip": false, "speed": false, "volume": false,
+		"voice": false, "dict": false, "settings": false, "help": false,
 	}
-	var ttsCmd *discord.SlashCommandCreate
+	subCmds := make(map[string]map[string]bool)
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
+		if sc.Name == "tts" {
+			t.Fatalf("bot-name prefix top-level command /%s is forbidden", sc.Name)
+		}
 		if _, ok := expectedNames[sc.Name]; !ok {
 			t.Fatalf("unexpected top-level command %q", sc.Name)
 		}
@@ -60,27 +66,303 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		if len(sc.Contexts) != 1 || sc.Contexts[0] != discord.InteractionContextTypeGuild {
 			t.Fatalf("%s must force Guild context only", sc.Name)
 		}
-		if sc.Name == "tts" {
-			copied := sc
-			ttsCmd = &copied
+		for _, opt := range sc.Options {
+			if sub, ok := opt.(discord.ApplicationCommandOptionSubCommand); ok {
+				if subCmds[sc.Name] == nil {
+					subCmds[sc.Name] = make(map[string]bool)
+				}
+				subCmds[sc.Name][sub.Name] = true
+			}
 		}
 	}
-	if ttsCmd == nil || len(ttsCmd.Options) != 4 {
-		t.Fatalf("expected /tts with 4 options, got %+v", ttsCmd)
+	for name, seen := range expectedNames {
+		if !seen {
+			t.Fatalf("missing expected command %q", name)
+		}
+	}
+	for _, s := range []string{"set", "reset", "show"} {
+		if !subCmds["voice"][s] {
+			t.Fatalf("/voice missing subcommand %q", s)
+		}
+	}
+	for _, s := range []string{"add", "remove", "list"} {
+		if !subCmds["dict"][s] {
+			t.Fatalf("/dict missing subcommand %q", s)
+		}
 	}
 
-	embed := buildHelpEmbed()
-	var buf strings.Builder
-	buf.WriteString(embed.Description)
-	for _, f := range embed.Fields {
-		buf.WriteString(f.Name)
-		buf.WriteString(f.Value)
+	msg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
+		t.Fatal("help message must set MessageFlagIsComponentsV2")
 	}
-	text := buf.String()
-	for _, must := range []string{"CC BY 3.0", "Modified BSD", "MMDAgent Project Team", "Nagoya Institute of Technology", "Nara Institute of Science and Technology"} {
+	if !msg.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Fatal("help message must be ephemeral")
+	}
+	if msg.Content != "" || len(msg.Embeds) != 0 {
+		t.Fatalf("V2 help message must not set content or embeds (content=%q embeds=%d)", msg.Content, len(msg.Embeds))
+	}
+	raw, err := json.Marshal(msg.Components)
+	if err != nil {
+		t.Fatalf("marshal help components: %v", err)
+	}
+	text := string(raw)
+	for _, must := range []string{
+		`"type":24`, `"type":11`, `"size":4`,
+		"CC BY 3.0", "Modified BSD", "MMDAgent Project Team",
+		"Nagoya Institute of Technology", "Nara Institute of Science and Technology",
+	} {
 		if !strings.Contains(text, must) {
-			t.Fatalf("help embed missing required license notice %q", must)
+			t.Fatalf("help components missing %q", must)
 		}
+	}
+	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("help components must not expose internal text %q", forbidden)
+		}
+	}
+	count, overflowMax := inspectComponents(t, msg.Components)
+	if count > 40 {
+		t.Fatalf("help components exceed 40 limit: %d", count)
+	}
+	if overflowMax > 8 {
+		t.Fatalf("help overflow menu items exceed 8 limit: %d", overflowMax)
+	}
+}
+
+func inspectComponents(t *testing.T, comps any) (total int, maxOverflowItems int) {
+	t.Helper()
+	raw, err := json.Marshal(comps)
+	if err != nil {
+		t.Fatalf("marshal components: %v", err)
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatalf("unmarshal components: %v", err)
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		switch v := node.(type) {
+		case []any:
+			for _, elem := range v {
+				walk(elem)
+			}
+		case map[string]any:
+			typeVal, hasType := v["type"].(float64)
+			if hasType {
+				total++
+				cType := int(typeVal)
+				if cType == int(discord.ComponentTypeSection) {
+					if v["accessory"] == nil {
+						t.Fatalf("Section component must have non-nil accessory: %+v", v)
+					}
+				}
+				if cType == int(discord.ComponentTypeOverflowMenu) {
+					items := 0
+					if groups, ok := v["groups"].([]any); ok {
+						for _, g := range groups {
+							if gm, ok := g.(map[string]any); ok {
+								if gComps, ok := gm["components"].([]any); ok {
+									items += len(gComps)
+								}
+							}
+						}
+					}
+					if items > maxOverflowItems {
+						maxOverflowItems = items
+					}
+				}
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return total, maxOverflowItems
+}
+
+func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
+	cfg := store.TTSGuildSettings{
+		GuildID:             "100",
+		DefaultProvider:     speech.ProviderOpenJTalk,
+		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
+		StyleID:             speech.DefaultStyleID,
+		SpeedScale:          1.0,
+		VolumePercent:       100,
+		MaxChars:            90,
+		AutoAssignOpenJTalk: true,
+		AutoReadTextInVoice: true,
+	}
+	avatar := "https://cdn.discordapp.com/embed/avatars/0.png"
+	req := speech.SynthesisRequest{
+		Provider:   speech.ProviderOpenJTalk,
+		VoiceID:    speech.DefaultOpenJTalkVoiceID,
+		SpeedScale: 1.0,
+	}
+	voiceOpts := []discord.StringSelectMenuOption{
+		discord.NewStringSelectMenuOption("メイ（ノーマル）", "mei_normal").WithDefault(true),
+	}
+
+	var manyEntries []store.TTSDictEntry
+	for i := 1; i <= 25; i++ {
+		manyEntries = append(manyEntries, store.TTSDictEntry{
+			EntryID:     int64(i),
+			Pattern:     fmt.Sprintf("word%d", i),
+			Replacement: fmt.Sprintf("よみ%d", i),
+			Priority:    100,
+		})
+	}
+
+	cases := []struct {
+		name      string
+		comps     []discord.LayoutComponent
+		wantTypes []string
+		noSection bool
+	}{
+		{
+			name:      "join panel with avatar",
+			comps:     buildJoinPanelComponents(200, 300, cfg, avatar),
+			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`},
+		},
+		{
+			name:      "join panel without avatar omits Section",
+			comps:     buildJoinPanelComponents(200, 300, cfg, ""),
+			wantTypes: []string{`"type":25`, `"type":26`},
+			noSection: true,
+		},
+		{
+			name:      "voice card with avatar",
+			comps:     buildVoiceCardComponents(req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
+		},
+		{
+			name:      "voice card without avatar omits Section",
+			comps:     buildVoiceCardComponents(req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
+			noSection: true,
+		},
+		{
+			name:      "dict list empty",
+			comps:     buildDictListComponents(nil, 0, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
+		},
+		{
+			name:      "dict list 1 page",
+			comps:     buildDictListComponents(manyEntries[:5], 0, false, ""),
+			wantTypes: []string{`"type":24`},
+		},
+		{
+			name:      "dict list 25 entries page 1",
+			comps:     buildDictListComponents(manyEntries, 1, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
+		},
+		{
+			name:      "settings card admin",
+			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts),
+			wantTypes: []string{`"type":11`, `"size":4`},
+		},
+		{
+			name:      "settings card readonly no avatar",
+			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", "", false, "", voiceOpts),
+			noSection: true,
+		},
+		{
+			name:      "disconnected panel",
+			comps:     buildDisconnectedPanelComponents(avatar),
+			wantTypes: []string{`"type":11`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			count, maxOverflow := inspectComponents(t, tc.comps)
+			if count > 40 {
+				t.Fatalf("component count %d exceeds Discord limit 40", count)
+			}
+			if maxOverflow > 8 {
+				t.Fatalf("overflow menu items %d exceed Discord limit 8", maxOverflow)
+			}
+			raw, err := json.Marshal(tc.comps)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			s := string(raw)
+			for _, wt := range tc.wantTypes {
+				if !strings.Contains(s, wt) {
+					t.Fatalf("expected JSON to contain %s, got %s", wt, s)
+				}
+			}
+			if tc.noSection && strings.Contains(s, `"type":9`) {
+				t.Fatalf("expected no Section component when avatar is empty, got %s", s)
+			}
+		})
+	}
+
+	modals := []discord.ModalCreate{
+		buildVoiceEditModal(req, "global"),
+		buildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild"),
+		buildSettingsEditModal(cfg),
+		buildDictAddModal(0),
+		buildDictRemoveModal(0),
+	}
+	for _, m := range modals {
+		if utf8.RuneCountInString(m.Title) > 45 {
+			t.Fatalf("modal %s title exceeds 45 runes: %q", m.CustomID, m.Title)
+		}
+		if len(m.Components) == 0 || len(m.Components) > 5 {
+			t.Fatalf("modal %s must have 1..5 top-level labels, got %d", m.CustomID, len(m.Components))
+		}
+		for _, comp := range m.Components {
+			lbl, ok := comp.(discord.LabelComponent)
+			if !ok {
+				t.Fatalf("modal %s component must be LabelComponent, got %T", m.CustomID, comp)
+			}
+			if utf8.RuneCountInString(lbl.Label) > 45 {
+				t.Fatalf("modal %s label exceeds 45 runes: %q", m.CustomID, lbl.Label)
+			}
+			if utf8.RuneCountInString(lbl.Description) > 100 {
+				t.Fatalf("modal %s label description exceeds 100 runes: %q", m.CustomID, lbl.Description)
+			}
+		}
+	}
+}
+
+func TestMenuActionItemInteractionUnmarshal(t *testing.T) {
+	payload := `{
+		"id": "1234567890",
+		"application_id": "999",
+		"type": 3,
+		"token": "tok",
+		"version": 1,
+		"guild_id": "100",
+		"channel_id": "200",
+		"message": {
+			"id": "555",
+			"channel_id": "200",
+			"content": "",
+			"timestamp": "2026-12-19T00:00:00.000Z",
+			"author": {"id": "999", "username": "bot", "discriminator": "0000"}
+		},
+		"data": {
+			"component_type": 26,
+			"id": 7,
+			"custom_id": "tts:join:open_voice"
+		}
+	}`
+	inter, err := discord.UnmarshalInteraction([]byte(payload))
+	if err != nil {
+		t.Fatalf("UnmarshalInteraction failed for component_type 26: %v", err)
+	}
+	ci, ok := inter.(discord.ComponentInteraction)
+	if !ok {
+		t.Fatalf("expected discord.ComponentInteraction, got %T", inter)
+	}
+	mi, ok := ci.Data.(discord.MenuActionItemInteractionData)
+	if !ok {
+		t.Fatalf("expected MenuActionItemInteractionData, got %T", ci.Data)
+	}
+	if mi.CustomID() != "tts:join:open_voice" {
+		t.Fatalf("unexpected custom_id: %q", mi.CustomID())
 	}
 }
 
@@ -126,13 +408,13 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
 		GuildID: "g1", DefaultProvider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90,
 	})
-	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "guild-default", ""); got != speech.ProviderVoicevox {
-		t.Fatalf("L-1: expected guild-default autocomplete provider voicevox, got %s", got)
+	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "settings", ""); got != speech.ProviderVoicevox {
+		t.Fatalf("L-1: expected settings autocomplete provider voicevox, got %s", got)
 	}
 	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
 		GuildID: "", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_happy", SpeedScale: 1.0,
 	})
-	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "set", ""); got != speech.ProviderOpenJTalk {
+	if got := b.resolveAutocompleteProvider(ctx, "g1", "u1", "voice", ""); got != speech.ProviderOpenJTalk {
 		t.Fatalf("L-1: expected user effective provider openjtalk for voice set autocomplete, got %s", got)
 	}
 }
@@ -381,5 +663,97 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 	}
 	if err := b.SyncEmbeddedCatalogOnStartup(ctx); err == nil {
 		t.Fatal("expected SyncEmbeddedCatalogOnStartup to invoke --dump-speakers when vvm_tier changed")
+	}
+}
+
+func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
+	if prewarmCallTimeout != 60*time.Second {
+		t.Fatalf("expected prewarmCallTimeout=60s, got %s", prewarmCallTimeout)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var (
+		totalHits   atomic.Int32
+		prewarmHits atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			prewarmHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	guildID := snowflake.ID(100)
+	vcID := snowflake.ID(200)
+	tcID := snowflake.ID(300)
+	userVV := snowflake.ID(2)
+
+	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: "mei_normal",
+		StyleID: 3, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: false,
+	})
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+		GuildID: guildID.String(), UserID: userVV.String(), Provider: speech.ProviderVoicevox, StyleID: 14, SpeedScale: 1.0,
+	})
+
+	// 1. Disconnected delayed typing prewarm must skip HTTP and roll back the cooldown lease.
+	lease, ok := b.prewarm.TryAcquirePrewarm(14)
+	if !ok {
+		t.Fatal("expected initial TryAcquirePrewarm(14) to succeed")
+	}
+	if _, locked := b.prewarm.TryAcquirePrewarm(14); locked {
+		t.Fatal("expected style 14 cooldown to be held while lease is active")
+	}
+	b.runTypingPrewarm(guildID, 14, lease)
+	if got := totalHits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits when disconnected during runTypingPrewarm, got %d", got)
+	}
+	probeLease, ok := b.prewarm.TryAcquirePrewarm(14)
+	if !ok {
+		t.Fatal("expected prewarm cooldown rolled back after disconnected runTypingPrewarm")
+	}
+	b.prewarm.Rollback(probeLease)
+
+	// 2. Disconnected delayed /join prewarm must skip HTTP and leave cooldown unlocked.
+	b.runJoinPrewarm(guildID, 14)
+	b.handleJoinPrewarm(guildID, userVV)
+	time.Sleep(50 * time.Millisecond)
+	if got := totalHits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP hits when disconnected during join prewarm, got %d", got)
+	}
+	probeLease2, ok := b.prewarm.TryAcquirePrewarm(14)
+	if !ok {
+		t.Fatal("expected prewarm cooldown unlocked after disconnected join prewarm")
+	}
+	b.prewarm.Rollback(probeLease2)
+
+	// 3. Connected sanity check: runJoinPrewarm sends /v1/prewarm.
+	ready := make(chan error, 1)
+	if err := b.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+	b.runJoinPrewarm(guildID, 14)
+	if got := prewarmHits.Load(); got != 1 {
+		t.Fatalf("expected 1 /v1/prewarm hit when connected, got %d", got)
 	}
 }
