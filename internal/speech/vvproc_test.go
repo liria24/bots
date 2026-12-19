@@ -223,6 +223,9 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	if got := rootSup.ResolvedSocketMode(); got != "0660" {
 		t.Fatalf("unexpected root socket mode: %q", got)
 	}
+	if got := rootSup.HTTPClient().Timeout; got != DefaultEmbeddedHTTPTimeout {
+		t.Fatalf("unexpected embedded HTTP timeout: got %s, want %s", got, DefaultEmbeddedHTTPTimeout)
+	}
 
 	workerEnv := rootSup.BuildChildEnv(false)
 	workerJoined := strings.Join(workerEnv, "\n")
@@ -417,5 +420,148 @@ func TestVoicevoxSupervisorCrashBackoffAndStderrTail(t *testing.T) {
 	}
 	if elapsed < 50*time.Millisecond {
 		t.Fatalf("expected crash backoff delay >= 50ms, got %s", elapsed)
+	}
+}
+
+func waitForSupervisorStopped(t *testing.T, sup *VoicevoxSupervisor, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if sup.State() == StateStopped && !sup.IsRunning() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for supervisor to stop; state=%s running=%v", sup.State(), sup.IsRunning())
+}
+
+func TestVoicevoxSupervisorScheduledStopSurvivesEnsureRunningWhileRunning(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+
+	sup, _ := newTestHelperSupervisor(t, []string{"TEST_VV_PID_LOG=" + pidLog}, 180*time.Millisecond)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("initial EnsureRunning: %v", err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 PID, got %v", pids)
+	}
+	pid, _ := strconv.Atoi(pids[0])
+
+	// Schedule stop while running, then call EnsureRunning before StopGrace expires (no CancelScheduledStop).
+	sup.ScheduleStop()
+	time.Sleep(20 * time.Millisecond)
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("EnsureRunning during armed stop timer: %v", err)
+	}
+
+	waitForSupervisorStopped(t, sup, 2*time.Second)
+	if got := readLines(pidLog); len(got) != 1 {
+		t.Fatalf("expected still 1 PID spawned, got %v", got)
+	}
+	if runtime.GOOS != "windows" && isProcessAlive(pid) {
+		t.Fatalf("expected child PID %d reaped after StopGrace", pid)
+	}
+}
+
+func TestVoicevoxSupervisorScheduledStopFromStoppedStopsDelayedStart(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+
+	sup, _ := newTestHelperSupervisor(t, []string{"TEST_VV_PID_LOG=" + pidLog}, 180*time.Millisecond)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	if sup.State() != StateStopped {
+		t.Fatalf("expected initial StateStopped, got %s", sup.State())
+	}
+
+	// Simulate /join followed immediately by /leave while still StateStopped, then delayed Prewarm.
+	sup.ScheduleStop()
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("delayed EnsureRunning: %v", err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 PID spawned, got %v", pids)
+	}
+	pid, _ := strconv.Atoi(pids[0])
+
+	// Without CancelScheduledStop, StopGrace must still stop the delayed child.
+	waitForSupervisorStopped(t, sup, 3*time.Second)
+	if runtime.GOOS != "windows" && isProcessAlive(pid) {
+		t.Fatalf("expected delayed child PID %d reaped after StopGrace", pid)
+	}
+}
+
+func TestVoicevoxSupervisorScheduledStopDuringStoppingReevaluatesRespawn(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+	delayFile := filepath.Join(pidDir, "delay.txt")
+
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_STOP_DELAY_MS=" + delayFile,
+	}, 150*time.Millisecond)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("initial EnsureRunning: %v", err)
+	}
+	if err := os.WriteFile(delayFile, []byte("200"), 0o600); err != nil {
+		t.Fatalf("write delayFile: %v", err)
+	}
+	sup.ScheduleStop()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && sup.State() != StateStopping {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sup.State() != StateStopping {
+		t.Fatalf("expected StateStopping, got %s", sup.State())
+	}
+
+	// Re-arm stop while StateStopping, then let EnsureRunning respawn Child #2.
+	sup.ScheduleStop()
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("EnsureRunning during StateStopping: %v", err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct PIDs, got %v", pids)
+	}
+	secondPID, _ := strconv.Atoi(pids[1])
+	_ = os.Remove(delayFile)
+
+	// Without CancelScheduledStop, Child #2 must be stopped when the re-evaluated timer fires.
+	waitForSupervisorStopped(t, sup, 3*time.Second)
+	if runtime.GOOS != "windows" && isProcessAlive(secondPID) {
+		t.Fatalf("expected second child PID %d reaped after StopGrace", secondPID)
 	}
 }

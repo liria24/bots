@@ -25,9 +25,9 @@ import (
 )
 
 const (
-	defaultStatusMessage  = "Let me in with /join"
-	prewarmCallTimeout    = 15 * time.Second
-	autoReconnectMaxAgeS  = 120
+	defaultStatusMessage = "Let me in with /join"
+	prewarmCallTimeout   = 60 * time.Second
+	autoReconnectMaxAgeS = 120
 )
 
 // Config configures the private TTS bot module (`tts`).
@@ -313,6 +313,8 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.onGuildAvailable),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
+		bot.WithEventListenerFunc(b.handleComponent),
+		bot.WithEventListenerFunc(b.handleModalSubmit),
 		bot.WithEventListenerFunc(b.onAutocomplete),
 		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
 		bot.WithEventListenerFunc(b.onGuildMessageCreate),
@@ -675,18 +677,24 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 	}
 
 	styleID := req.StyleID
-	go func() {
-		pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
-		defer pCancel()
-		if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
-			b.prewarm.Rollback(lease)
-			b.logger.Debug("predictive TYPING_START prewarm failed",
-				slog.String("guild_id", guildID.String()),
-				slog.Int("style_id", styleID),
-				slog.Any("err", err),
-			)
-		}
-	}()
+	go b.runTypingPrewarm(guildID, styleID, lease)
+}
+
+func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
+	if _, _, connected := b.pipeline.MonitoredChannels(guildID); !connected {
+		b.prewarm.Rollback(lease)
+		return
+	}
+	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
+	defer pCancel()
+	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
+		b.prewarm.Rollback(lease)
+		b.logger.Debug("predictive TYPING_START prewarm failed",
+			slog.String("guild_id", guildID.String()),
+			slog.Int("style_id", styleID),
+			slog.Any("err", err),
+		)
+	}
 }
 
 // handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using voicevox.
@@ -709,17 +717,22 @@ func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 	}
 	styleID := req.StyleID
 
-	go func() {
-		pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
-		defer pCancel()
-		if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
-			b.logger.Debug("caller /join prewarm failed",
-				slog.String("guild_id", guildID.String()),
-				slog.Int("style_id", styleID),
-				slog.Any("err", err),
-			)
-		}
-	}()
+	go b.runJoinPrewarm(guildID, styleID)
+}
+
+func (b *Bot) runJoinPrewarm(guildID snowflake.ID, styleID int) {
+	if _, _, connected := b.pipeline.MonitoredChannels(guildID); !connected {
+		return
+	}
+	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
+	defer pCancel()
+	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
+		b.logger.Debug("caller /join prewarm failed",
+			slog.String("guild_id", guildID.String()),
+			slog.Int("style_id", styleID),
+			slog.Any("err", err),
+		)
+	}
 }
 
 func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {

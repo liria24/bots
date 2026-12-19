@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	maxSynthesisWAVBytes  int64 = 16 * 1024 * 1024
-	maxSynthesisOpusBytes int64 = 8 * 1024 * 1024
-	defaultVoicevoxBitrate      = 48000
-	defaultCatalogSyncTTL       = 6 * time.Hour
+	maxSynthesisWAVBytes   int64 = 16 * 1024 * 1024
+	maxSynthesisOpusBytes  int64 = 8 * 1024 * 1024
+	defaultVoicevoxBitrate       = 48000
+	defaultCatalogSyncTTL        = 6 * time.Hour
 
 	// DefaultPrewarmCooldown suppresses duplicate TYPING_START prewarms for the same style_id.
 	DefaultPrewarmCooldown = 30 * time.Second

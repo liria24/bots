@@ -205,6 +205,9 @@ func TestLiriaCommandsGuildLockedAndFlattened(t *testing.T) {
 
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
+		if sc.Name == "liria" {
+			t.Fatalf("bot-name prefix top-level command /%s is forbidden", sc.Name)
+		}
 		if _, known := expectedNames[sc.Name]; !known {
 			t.Fatalf("unexpected top-level command %q", sc.Name)
 		}

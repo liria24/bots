@@ -35,15 +35,15 @@ func (f *fakeSource) FetchPage(_ context.Context, page int) (FetchPageResult, er
 }
 
 type fakeDiscordAPI struct {
-	mu                sync.Mutex
-	sentMessages      map[snowflake.ID][]discord.MessageCreate
-	channels          map[snowflake.ID]discord.Channel
-	guildChannels     map[snowflake.ID][]discord.GuildChannel
-	deletedWebhooks   []string
-	tokenResp         *discord.AccessTokenResponse
-	failChannel404    map[snowflake.ID]bool
-	failChannel403    map[snowflake.ID]bool
-	getChannelCalls   atomic.Int32
+	mu              sync.Mutex
+	sentMessages    map[snowflake.ID][]discord.MessageCreate
+	channels        map[snowflake.ID]discord.Channel
+	guildChannels   map[snowflake.ID][]discord.GuildChannel
+	deletedWebhooks []string
+	tokenResp       *discord.AccessTokenResponse
+	failChannel404  map[snowflake.ID]bool
+	failChannel403  map[snowflake.ID]bool
+	getChannelCalls atomic.Int32
 }
 
 func newFakeDiscordAPI() *fakeDiscordAPI {
