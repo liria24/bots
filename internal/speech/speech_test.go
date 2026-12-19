@@ -64,6 +64,9 @@ type fakeVoiceConn struct {
 	openGate    chan struct{}
 	openErr     error
 	providerSeq atomic.Int32
+	gateway     voice.Gateway
+	udp         voice.UDPConn
+	onClose     func(context.Context)
 }
 
 func (f *fakeVoiceConn) Open(ctx context.Context, channelID snowflake.ID, _, _ bool) error {
@@ -78,13 +81,19 @@ func (f *fakeVoiceConn) Open(ctx context.Context, channelID snowflake.ID, _, _ b
 	return f.openErr
 }
 
-func (f *fakeVoiceConn) Close(_ context.Context) {
+func (f *fakeVoiceConn) Close(ctx context.Context) {
+	if f.onClose != nil {
+		f.onClose(ctx)
+	}
 	f.closeCh <- struct{}{}
 }
 
 func (f *fakeVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider) {
 	f.providerSeq.Add(1)
 }
+
+func (f *fakeVoiceConn) Gateway() voice.Gateway { return f.gateway }
+func (f *fakeVoiceConn) UDP() voice.UDPConn     { return f.udp }
 
 type fakeVoiceMgr struct {
 	mu      sync.Mutex
@@ -962,4 +971,114 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 		t.Fatalf("expected both chunks of message to use identical 1.30x boost, got %v", rec.speeds)
 	}
 	rec.mu.Unlock()
+}
+
+type spyVoiceUDP struct {
+	voice.UDPConn
+	record func(string)
+}
+
+func (u *spyVoiceUDP) Close() error {
+	u.record("udp.Close")
+	return nil
+}
+
+type spyVoiceGateway struct {
+	voice.Gateway
+	record func(string)
+}
+
+func (g *spyVoiceGateway) Close() {
+	g.record("gateway.Close")
+}
+
+type orderRecordingSynth struct {
+	started chan struct{}
+	record  func(string)
+}
+
+func (s *orderRecordingSynth) Synthesize(ctx context.Context, _ SynthesisRequest) ([]byte, bool, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	s.record("synthCanceled")
+	return nil, false, ctx.Err()
+}
+
+func TestPipelineDisconnectClosesWorkerUDPAndGatewayBeforeConnClose(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		events   []string
+		closeRem time.Duration
+		hadDL    bool
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	synth := &orderRecordingSynth{
+		started: make(chan struct{}, 1),
+		record:  record,
+	}
+	p := NewPipeline(synth, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+
+	conn := &fakeVoiceConn{
+		openCh:  make(chan snowflake.ID, 1),
+		closeCh: make(chan struct{}, 1),
+		udp:     &spyVoiceUDP{record: record},
+		gateway: &spyVoiceGateway{record: record},
+		onClose: func(ctx context.Context) {
+			if dl, ok := ctx.Deadline(); ok {
+				mu.Lock()
+				hadDL = true
+				closeRem = time.Until(dl)
+				mu.Unlock()
+			}
+			record("conn.Close")
+		},
+	}
+	p.SetVoiceManager(&fakeVoiceMgr{conn: conn}, snowflake.ID(900))
+
+	ctx := context.Background()
+	ready := make(chan error, 1)
+	if err := p.Join(ctx, 1, 10, 100, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-conn.openCh
+	if err := <-ready; err != nil {
+		t.Fatalf("Join ready: %v", err)
+	}
+
+	if _, err := p.EnqueueText(1, 100, "切断テスト", SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"}, nil, 90, true); err != nil {
+		t.Fatalf("EnqueueText: %v", err)
+	}
+	select {
+	case <-synth.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for synthesis start")
+	}
+
+	if !p.Leave(ctx, 1) {
+		t.Fatal("Leave returned false")
+	}
+	select {
+	case <-conn.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for conn.Close")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"synthCanceled", "udp.Close", "gateway.Close", "conn.Close"}
+	if strings.Join(events, ",") != strings.Join(want, ",") {
+		t.Fatalf("unexpected teardown order: got %v, want %v", events, want)
+	}
+	if !hadDL || closeRem <= 0 || closeRem > voiceCloseTimeout {
+		t.Fatalf("expected conn.Close context deadline within (0, %s], hadDL=%v rem=%s", voiceCloseTimeout, hadDL, closeRem)
+	}
 }

@@ -27,6 +27,8 @@ type smokeVoiceConn struct {
 func (smokeVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error { return nil }
 func (smokeVoiceConn) Close(_ context.Context)                                 {}
 func (smokeVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider)          {}
+func (smokeVoiceConn) Gateway() voice.Gateway                                  { return nil }
+func (smokeVoiceConn) UDP() voice.UDPConn                                      { return nil }
 
 type smokeVoiceMgr struct{}
 

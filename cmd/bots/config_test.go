@@ -31,8 +31,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxVVMTier != speech.DefaultVoicevoxVVMTier || cfg.VoicevoxVVMTierSet {
 		t.Fatalf("expected default commercial tier (unset flag), got tier=%q set=%v", cfg.VoicevoxVVMTier, cfg.VoicevoxVVMTierSet)
 	}
-	if cfg.VoicevoxIdleTTL != 180*time.Second {
-		t.Fatalf("expected 180s idle TTL, got %s", cfg.VoicevoxIdleTTL)
+	if cfg.VoicevoxIdleTTL != 60*time.Second {
+		t.Fatalf("expected 60s idle TTL, got %s", cfg.VoicevoxIdleTTL)
 	}
 	if cfg.VoicevoxStopGrace != 15*time.Second {
 		t.Fatalf("expected 15s stop grace, got %s", cfg.VoicevoxStopGrace)

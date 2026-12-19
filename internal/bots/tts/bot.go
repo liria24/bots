@@ -70,9 +70,12 @@ type Bot struct {
 	logger       *slog.Logger
 	nowFn        func() time.Time
 
-	mu      sync.Mutex
-	client  *bot.Client
-	healthy atomic.Bool
+	mu            sync.Mutex
+	client        *bot.Client
+	healthy       atomic.Bool
+	prewarmMu     sync.Mutex
+	prewarmSeq    uint64
+	guildPrewarms map[snowflake.ID]map[uint64]context.CancelFunc
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -148,20 +151,21 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{
-		cfg:          cfg,
-		store:        st,
-		guard:        guard,
-		catalog:      catalog,
-		prewarm:      prewarm,
-		vvSupervisor: vvSup,
-		wakeup:       wakeup,
-		voicevox:     vv,
-		openjtalk:    ojt,
-		router:       router,
-		dictCache:    dictCache,
-		pipeline:     pipeline,
-		logger:       l,
-		nowFn:        time.Now,
+		cfg:           cfg,
+		store:         st,
+		guard:         guard,
+		catalog:       catalog,
+		prewarm:       prewarm,
+		vvSupervisor:  vvSup,
+		wakeup:        wakeup,
+		voicevox:      vv,
+		openjtalk:     ojt,
+		router:        router,
+		dictCache:     dictCache,
+		pipeline:      pipeline,
+		logger:        l,
+		nowFn:         time.Now,
+		guildPrewarms: make(map[snowflake.ID]map[uint64]context.CancelFunc),
 	}
 
 	if vvSup != nil {
@@ -169,16 +173,19 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 			vvSup.CancelScheduledStop()
 		})
 		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
+			b.cancelAllPrewarms()
 			vvSup.ScheduleStop()
 		})
 	} else {
 		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+			b.cancelAllPrewarms()
 			if err := b.voicevox.UnloadAll(ctx); err != nil {
 				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
 			}
 		})
 	}
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
+		b.cancelGuildPrewarms(guildID)
 		if b.store == nil {
 			return
 		}
@@ -387,6 +394,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	}
 
 	b.pipeline.Shutdown(ctx)
+	b.cancelAllPrewarms()
 
 	if b.vvSupervisor != nil {
 		if err := b.vvSupervisor.Shutdown(ctx); err != nil {
@@ -680,13 +688,75 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 	go b.runTypingPrewarm(guildID, styleID, lease)
 }
 
-func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
+func (b *Bot) beginPrewarmContext(guildID snowflake.ID) (context.Context, func(), bool) {
+	b.prewarmMu.Lock()
+	if b.pipeline.ActiveSessionCount() == 0 {
+		b.prewarmMu.Unlock()
+		return nil, nil, false
+	}
 	if _, _, connected := b.pipeline.MonitoredChannels(guildID); !connected {
+		b.prewarmMu.Unlock()
+		return nil, nil, false
+	}
+	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
+	b.prewarmSeq++
+	id := b.prewarmSeq
+	if b.guildPrewarms[guildID] == nil {
+		b.guildPrewarms[guildID] = make(map[uint64]context.CancelFunc)
+	}
+	b.guildPrewarms[guildID][id] = pCancel
+	b.prewarmMu.Unlock()
+
+	cleanup := func() {
+		pCancel()
+		b.prewarmMu.Lock()
+		if m := b.guildPrewarms[guildID]; m != nil {
+			delete(m, id)
+			if len(m) == 0 {
+				delete(b.guildPrewarms, guildID)
+			}
+		}
+		b.prewarmMu.Unlock()
+	}
+	return pCtx, cleanup, true
+}
+
+func (b *Bot) cancelGuildPrewarms(guildID snowflake.ID) {
+	b.prewarmMu.Lock()
+	m := b.guildPrewarms[guildID]
+	delete(b.guildPrewarms, guildID)
+	cancels := make([]context.CancelFunc, 0, len(m))
+	for _, fn := range m {
+		cancels = append(cancels, fn)
+	}
+	b.prewarmMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (b *Bot) cancelAllPrewarms() {
+	b.prewarmMu.Lock()
+	var cancels []context.CancelFunc
+	for gid, m := range b.guildPrewarms {
+		for _, fn := range m {
+			cancels = append(cancels, fn)
+		}
+		delete(b.guildPrewarms, gid)
+	}
+	b.prewarmMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
+	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
+	if !ok {
 		b.prewarm.Rollback(lease)
 		return
 	}
-	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
-	defer pCancel()
+	defer cleanup()
 	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
 		b.prewarm.Rollback(lease)
 		b.logger.Debug("predictive TYPING_START prewarm failed",
@@ -721,11 +791,11 @@ func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 }
 
 func (b *Bot) runJoinPrewarm(guildID snowflake.ID, styleID int) {
-	if _, _, connected := b.pipeline.MonitoredChannels(guildID); !connected {
+	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
+	if !ok {
 		return
 	}
-	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
-	defer pCancel()
+	defer cleanup()
 	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
 		b.logger.Debug("caller /join prewarm failed",
 			slog.String("guild_id", guildID.String()),

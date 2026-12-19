@@ -20,6 +20,9 @@ const (
 	// silenceFlushGrace waits for disgo's defaultAudioSender to emit 5x 20ms Opus silence frames
 	// (0xF8, 0xFF, 0xFE) and SpeakingFlagNone before attaching the next utterance provider.
 	silenceFlushGrace = 160 * time.Millisecond
+
+	// voiceCloseTimeout bounds waiting for worker shutdown and closing voice.Conn on disconnect.
+	voiceCloseTimeout = 3 * time.Second
 )
 
 // utteranceOpusProvider wraps disgo's voice.NewOpusReader per utterance.
@@ -191,7 +194,21 @@ type guildSession struct {
 	mu          sync.Mutex
 	conn        voice.Conn
 	stream      *sessionOpusProvider
+	workerDone  chan struct{}
 	synthCancel context.CancelFunc
+}
+
+func (s *guildSession) getWorkerDone() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.workerDone
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *guildSession) setWorkerDone(ch chan struct{}) {
+	s.mu.Lock()
+	s.workerDone = ch
+	s.mu.Unlock()
 }
 
 func (s *guildSession) getConn() voice.Conn {
@@ -454,10 +471,12 @@ func (p *Pipeline) joinInternal(
 	}
 
 	var oldConn voice.Conn
+	var oldWorkerDone <-chan struct{}
 	// Replacing an existing session in the same guild MUST NOT trigger onAllSessionsClosed or onSessionLeft.
 	if existing, ok := p.sessions[guildID]; ok {
 		p.stopSessionLocked(guildID, existing)
 		oldConn = existing.getConn()
+		oldWorkerDone = existing.getWorkerDone()
 	}
 
 	sCtx, cancel := context.WithCancel(context.Background())
@@ -491,8 +510,9 @@ func (p *Pipeline) joinInternal(
 	// CRITICAL: conn.Close / conn.Open MUST run asynchronously outside Gateway event listener threads.
 	go func() {
 		if oldConn != nil {
-			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			oldConn.Close(cCtx)
+			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+			waitWorkerDone(cCtx, oldWorkerDone)
+			closeVoiceConn(cCtx, oldConn)
 			cCancel()
 		}
 
@@ -531,11 +551,13 @@ func (p *Pipeline) joinInternal(
 		p.mu.Lock()
 		if cur, ok := p.sessions[guildID]; !ok || cur != sess {
 			p.mu.Unlock()
-			cCtx, cCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			conn.Close(cCtx)
+			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+			closeVoiceConn(cCtx, conn)
 			cCancel()
 			return
 		}
+		workerDone := make(chan struct{})
+		sess.setWorkerDone(workerDone)
 		sess.moving = false
 		stream := newSessionOpusProvider()
 		sess.setStream(stream)
@@ -543,7 +565,10 @@ func (p *Pipeline) joinInternal(
 
 		conn.SetOpusFrameProvider(stream)
 		sess.workerOnce.Do(func() {
-			go p.runSessionWorker(sCtx, sess)
+			go func() {
+				defer close(workerDone)
+				p.runSessionWorker(sCtx, sess)
+			}()
 		})
 		if onReady != nil {
 			onReady(nil)
@@ -610,7 +635,7 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(sess.getConn(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
 	return true
 }
 
@@ -633,7 +658,7 @@ func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) {
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), cur.getWorkerDone(), becameEmpty, cb)
 }
 
 func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession, gen uint64) {
@@ -655,7 +680,7 @@ func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession,
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), cur.getWorkerDone(), becameEmpty, cb)
 }
 
 func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
@@ -789,7 +814,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			if leftCb != nil {
 				leftCb(vs.GuildID)
 			}
-			p.closeConnAndMaybeNotifyEmpty(sess.getConn(), becameEmpty, cb)
+			p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
 			return
 		}
 
@@ -811,7 +836,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				if leftCb != nil {
 					leftCb(vs.GuildID)
 				}
-				p.closeConnAndMaybeNotifyEmpty(sess.getConn(), becameEmpty, cb)
+				p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
 				return
 			}
 			if inspector != nil {
@@ -831,7 +856,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 					if leftCb != nil {
 						leftCb(vs.GuildID)
 					}
-					p.closeConnAndMaybeNotifyEmpty(sess.getConn(), becameEmpty, cb)
+					p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
 					return
 				}
 			}
@@ -852,8 +877,8 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 
 			go func() {
 				if oldConn != nil {
-					cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					oldConn.Close(cCtx)
+					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+					closeVoiceConn(cCtx, oldConn)
 					cCancel()
 				}
 				if mgr == nil {
@@ -888,8 +913,8 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				cur2, ok := p.sessions[vs.GuildID]
 				if !ok || cur2 != sess || cur2.moveGen != myGen {
 					p.mu.Unlock()
-					nCtx, nCancel := context.WithTimeout(context.Background(), 3*time.Second)
-					newConn.Close(nCtx)
+					nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+					closeVoiceConn(nCtx, newConn)
 					nCancel()
 					return
 				}
@@ -950,18 +975,44 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 		if leftCb != nil {
 			leftCb(vs.GuildID)
 		}
-		p.closeConnAndMaybeNotifyEmpty(sess.getConn(), becameEmpty, cb)
+		p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
 		return
 	}
 	p.mu.Unlock()
 }
 
-func (p *Pipeline) closeConnAndMaybeNotifyEmpty(conn voice.Conn, becameEmpty bool, cb func(ctx context.Context)) {
+func waitWorkerDone(ctx context.Context, done <-chan struct{}) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// closeVoiceConn closes UDP and the voice gateway websocket before sending VOICE_STATE_UPDATE
+// (channel_id=nil) via conn.Close so Discord's 1006 close cannot race disgo's reconnect loop (1006 -> 4006).
+func closeVoiceConn(ctx context.Context, conn voice.Conn) {
+	if conn == nil {
+		return
+	}
+	if udp := conn.UDP(); udp != nil {
+		_ = udp.Close()
+	}
+	if gw := conn.Gateway(); gw != nil {
+		gw.Close()
+	}
+	conn.Close(ctx)
+}
+
+func (p *Pipeline) closeConnAndMaybeNotifyEmpty(conn voice.Conn, workerDone <-chan struct{}, becameEmpty bool, cb func(ctx context.Context)) {
 	if conn != nil {
 		go func() {
-			cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cCtx, cancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
 			defer cancel()
-			conn.Close(cCtx)
+			waitWorkerDone(cCtx, workerDone)
+			closeVoiceConn(cCtx, conn)
 			if becameEmpty && cb != nil && !p.isShuttingDown() && p.ActiveSessionCount() == 0 {
 				uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer uCancel()
@@ -989,7 +1040,10 @@ func (p *Pipeline) Shutdown(ctx context.Context) {
 
 	for _, sess := range sessions {
 		if conn := sess.getConn(); conn != nil {
-			conn.Close(ctx)
+			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
+			waitWorkerDone(cCtx, sess.getWorkerDone())
+			closeVoiceConn(cCtx, conn)
+			cancel()
 		}
 	}
 }

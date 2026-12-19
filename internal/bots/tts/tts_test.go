@@ -29,6 +29,8 @@ type fakeVoiceConn struct {
 func (f *fakeVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error { return nil }
 func (f *fakeVoiceConn) Close(_ context.Context)                                 {}
 func (f *fakeVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider)          {}
+func (f *fakeVoiceConn) Gateway() voice.Gateway                                  { return nil }
+func (f *fakeVoiceConn) UDP() voice.UDPConn                                      { return nil }
 
 type fakeVoiceMgr struct{}
 
@@ -755,5 +757,131 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	b.runJoinPrewarm(guildID, 14)
 	if got := prewarmHits.Load(); got != 1 {
 		t.Fatalf("expected 1 /v1/prewarm hit when connected, got %d", got)
+	}
+}
+
+func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var (
+		mu       sync.Mutex
+		started  = make(map[int]chan struct{})
+		canceled = make(map[int]chan struct{})
+	)
+	for _, id := range []int{11, 22} {
+		started[id] = make(chan struct{}, 1)
+		canceled[id] = make(chan struct{})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			var req struct {
+				StyleIDs []int `json:"style_ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			id := req.StyleIDs[0]
+			mu.Lock()
+			sCh := started[id]
+			cCh := canceled[id]
+			mu.Unlock()
+			select {
+			case sCh <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			close(cCh)
+		case "/v1/unload":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	g1, g2 := snowflake.ID(101), snowflake.ID(102)
+	r1 := make(chan error, 1)
+	r2 := make(chan error, 1)
+	_ = b.pipeline.Join(ctx, g1, 201, 301, map[snowflake.ID]struct{}{1: {}}, func(err error) { r1 <- err })
+	_ = b.pipeline.Join(ctx, g2, 202, 302, map[snowflake.ID]struct{}{2: {}}, func(err error) { r2 <- err })
+	<-r1
+	<-r2
+
+	lease1, ok := b.prewarm.TryAcquirePrewarm(11)
+	if !ok {
+		t.Fatal("TryAcquirePrewarm(11) failed")
+	}
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		b.runTypingPrewarm(g1, 11, lease1)
+	}()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		b.runJoinPrewarm(g2, 22)
+	}()
+
+	select {
+	case <-started[11]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for guild 1 prewarm start")
+	}
+	select {
+	case <-started[22]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for guild 2 prewarm start")
+	}
+
+	// Leaving guild 1 cancels ONLY guild 1's prewarm and rolls back its typing lease.
+	if !b.pipeline.Leave(ctx, g1) {
+		t.Fatal("Leave(g1) returned false")
+	}
+	select {
+	case <-canceled[11]:
+	case <-time.After(time.Second):
+		t.Fatal("expected guild 1 prewarm canceled on Leave(g1)")
+	}
+	select {
+	case <-done1:
+	case <-time.After(time.Second):
+		t.Fatal("expected runTypingPrewarm(g1) to return after cancel")
+	}
+	select {
+	case <-canceled[22]:
+		t.Fatal("guild 2 prewarm must NOT be canceled when only guild 1 leaves")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if probe, ok := b.prewarm.TryAcquirePrewarm(11); !ok {
+		t.Fatal("expected guild 1 typing lease rolled back after cancel")
+	} else {
+		b.prewarm.Rollback(probe)
+	}
+
+	// Leaving guild 2 (0-VC transition) cancels guild 2's prewarm promptly.
+	if !b.pipeline.Leave(ctx, g2) {
+		t.Fatal("Leave(g2) returned false")
+	}
+	select {
+	case <-canceled[22]:
+	case <-time.After(time.Second):
+		t.Fatal("expected guild 2 prewarm canceled on 0-VC transition")
+	}
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("expected runJoinPrewarm(g2) to return after cancel")
 	}
 }

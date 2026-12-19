@@ -66,6 +66,30 @@ func runVoicevoxHelperProcess() {
 	}
 
 	var draining atomic.Bool
+	var sawSynth atomic.Bool
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	if idleStr := strings.TrimSpace(os.Getenv("TEST_VV_IDLE_EXIT_MS")); idleStr != "" {
+		if idleMs, err := strconv.Atoi(idleStr); err == nil && idleMs > 0 {
+			ttl := time.Duration(idleMs) * time.Millisecond
+			go func() {
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+						if sawSynth.Load() && time.Since(time.Unix(0, lastActivity.Load())) >= ttl {
+							draining.Store(true)
+							triggerStop()
+							return
+						}
+					}
+				}
+			}()
+		}
+	}
 	if strings.EqualFold(os.Getenv("VV_WATCH_STDIN"), "true") {
 		go func() {
 			_, _ = io.ReadAll(os.Stdin)
@@ -85,6 +109,8 @@ func runVoicevoxHelperProcess() {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("POST /v1/tts", func(w http.ResponseWriter, _ *http.Request) {
+		lastActivity.Store(time.Now().UnixNano())
+		sawSynth.Store(true)
 		if behFile := os.Getenv("TEST_VV_TTS_BEHAVIOR"); behFile != "" {
 			raw, _ := os.ReadFile(behFile)
 			mode := strings.TrimSpace(string(raw))
@@ -104,7 +130,32 @@ func runVoicevoxHelperProcess() {
 		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
 		_, _ = w.Write(makeDummyOpusLE32(2))
 	})
-	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, r *http.Request) {
+		lastActivity.Store(time.Now().UnixNano())
+		logPath := os.Getenv("TEST_VV_PREWARM_LOG")
+		appendLog := func(line string) {
+			if logPath == "" {
+				return
+			}
+			if f, fErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); fErr == nil {
+				_, _ = f.WriteString(line + "\n")
+				_ = f.Close()
+			}
+		}
+		if delayStr := strings.TrimSpace(os.Getenv("TEST_VV_PREWARM_DELAY_MS")); delayStr != "" {
+			if ms, cErr := strconv.Atoi(delayStr); cErr == nil && ms > 0 {
+				appendLog("started")
+				t := time.NewTimer(time.Duration(ms) * time.Millisecond)
+				select {
+				case <-r.Context().Done():
+					t.Stop()
+					appendLog("canceled")
+					return
+				case <-t.C:
+				}
+			}
+		}
+		appendLog("completed")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{}`))
 	})
@@ -240,11 +291,21 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_UNIX_SOCKET=/run/voicevox/voicevox.sock",
 		"VV_UNIX_SOCKET_MODE=0660",
 		"VV_WATCH_STDIN=true",
+		"VV_IDLE_EXIT_TTL=1m0s",
 		"VV_LAZY_VVM_TIER=commercial",
 		"VV_CPU_NUM_THREADS=2",
-		"VV_BASE_SLOTS=2",
-		"VV_MAX_SLOTS=4",
+		"VV_BASE_SLOTS=1",
+		"VV_MAX_SLOTS=2",
+		"VV_BASE_IDLE_TTL=90s",
+		"VV_BURST_IDLE_TTL=45s",
+		"VV_UNCLAIMED_PREWARM_TTL=30s",
 		"VV_MAX_RSS_MB=1536",
+		"VV_CORE_ORT_ARENA=disabled",
+		"VV_CORE_ARENA_SHRINK=true",
+		"VV_CORE_GLOBAL_THREADS=2",
+		"VV_CORE_TALK_ONLY=true",
+		"VV_CORE_LAZY_JTALK=true",
+		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 	} {
 		if !strings.Contains(workerJoined, want) {
 			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
@@ -563,5 +624,137 @@ func TestVoicevoxSupervisorScheduledStopDuringStoppingReevaluatesRespawn(t *test
 	waitForSupervisorStopped(t, sup, 3*time.Second)
 	if runtime.GOOS != "windows" && isProcessAlive(secondPID) {
 		t.Fatalf("expected second child PID %d reaped after StopGrace", secondPID)
+	}
+}
+
+func TestVoicevoxSupervisorIdleAutoExitAndColdStartRecovery(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+
+	var exitCalls atomic.Int32
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_IDLE_EXIT_MS=120",
+	}, 2*time.Second)
+	sup.cfg.OnExit = func() {
+		exitCalls.Add(1)
+	}
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+
+	// 1. Initial synthesis spawns PID #1.
+	blob1, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "初回テスト", StyleID: 3})
+	if err != nil || len(blob1) == 0 {
+		t.Fatalf("initial SynthesizeRaw failed: len=%d err=%v", len(blob1), err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 PID after initial synth, got %v", pids)
+	}
+	firstPID, _ := strconv.Atoi(pids[0])
+
+	// 2. Wait for helper idle auto-exit (exit 0) and confirm supervisor returns to StateStopped without crash backoff.
+	waitForSupervisorStopped(t, sup, 2*time.Second)
+	if exitCalls.Load() != 1 {
+		t.Fatalf("expected OnExit called once after idle auto-exit, got %d", exitCalls.Load())
+	}
+	if runtime.GOOS != "windows" && isProcessAlive(firstPID) {
+		t.Fatalf("expected idle-exited PID %d reaped", firstPID)
+	}
+	sup.mu.Lock()
+	crashCount := sup.crashCount
+	backoff := sup.nextStartAllowed
+	sup.mu.Unlock()
+	if crashCount != 0 || !backoff.IsZero() {
+		t.Fatalf("clean idle auto-exit must not trigger crash backoff: crashCount=%d backoff=%v", crashCount, backoff)
+	}
+
+	// 3. Subsequent synthesis cold-starts PID #2 seamlessly without backoff delay.
+	start := time.Now()
+	blob2, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "復帰テスト", StyleID: 3})
+	if err != nil || len(blob2) == 0 {
+		t.Fatalf("cold-start recovery SynthesizeRaw failed: len=%d err=%v", len(blob2), err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cold-start recovery took unexpectedly long: %s", elapsed)
+	}
+	pids = readLines(pidLog)
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected distinct PID #2 after cold-start recovery, got %v", pids)
+	}
+}
+
+func TestVoicevoxSupervisorDelayedPrewarmCanceledOnZeroVCStopsAfterGrace(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+	pidLog := filepath.Join(pidDir, "pids.log")
+	prewarmLog := filepath.Join(pidDir, "prewarm.log")
+
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_PREWARM_DELAY_MS=2000",
+		"TEST_VV_PREWARM_LOG=" + prewarmLog,
+	}, 150*time.Millisecond)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 PID, got %v", pids)
+	}
+	pid, _ := strconv.Atoi(pids[0])
+
+	pCtx, pCancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- vv.Prewarm(pCtx, []int{3}, true)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if lines := readLines(prewarmLog); len(lines) > 0 && lines[0] == "started" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lines := readLines(prewarmLog); len(lines) == 0 || lines[0] != "started" {
+		t.Fatalf("expected prewarm request started, got log %v", lines)
+	}
+
+	// Simulate 0-VC transition: cancel in-flight prewarm and arm ScheduleStop.
+	pCancel()
+	sup.ScheduleStop()
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("expected prewarm canceled error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected canceled prewarm to return promptly")
+	}
+
+	waitForSupervisorStopped(t, sup, 2*time.Second)
+	if runtime.GOOS != "windows" && isProcessAlive(pid) {
+		t.Fatalf("expected child PID %d reaped after StopGrace", pid)
 	}
 }
