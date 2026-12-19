@@ -30,6 +30,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "smoke-tts" {
+		if err := runSmokeTTS(); err != nil {
+			fmt.Fprintf(os.Stderr, "smoke-tts error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if err := runServer(); err != nil {
 		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
@@ -111,12 +118,23 @@ func runServer() error {
 
 	ttsBot := tts.NewBot(tts.Config{
 		Token:                cfg.TTSToken,
+		VoicevoxMode:         cfg.VoicevoxMode,
 		VoicevoxURL:          cfg.VoicevoxURL,
 		VoicevoxAPIKey:       cfg.VoicevoxAPIKey,
+		VoicevoxBin:          cfg.VoicevoxBin,
+		VoicevoxUnixSocket:   cfg.VoicevoxUnixSocket,
+		VoicevoxModelsDir:    cfg.VoicevoxModelsDir,
+		VoicevoxVVMTier:      cfg.VoicevoxVVMTier,
+		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
+		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
+		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
+		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
+		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
 		OpenJTalkBin:         cfg.OpenJTalkBin,
 		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
 		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
 		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+		LogLevel:             cfg.LogLevel,
 	}, st, guard, logger)
 
 	var sup *platform.Supervisor

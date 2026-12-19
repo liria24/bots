@@ -1,0 +1,224 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/bots/tts"
+	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/speech"
+)
+
+type smokeVoiceConn struct {
+	voice.Conn
+}
+
+func (smokeVoiceConn) Open(_ context.Context, _ snowflake.ID, _, _ bool) error { return nil }
+func (smokeVoiceConn) Close(_ context.Context)                                 {}
+func (smokeVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider)          {}
+
+type smokeVoiceMgr struct{}
+
+func (smokeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return smokeVoiceConn{} }
+func (smokeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return smokeVoiceConn{} }
+func (smokeVoiceMgr) Close(_ context.Context)              {}
+
+func runSmokeTTS() error {
+	if ld := os.Getenv("LD_PRELOAD"); ld != "" {
+		return fmt.Errorf("parent LD_PRELOAD must be empty, got %q", ld)
+	}
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if cfg.VoicevoxMode != speech.VoicevoxModeEmbedded {
+		return fmt.Errorf("expected embedded voicevox mode, got %q", cfg.VoicevoxMode)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cCancel()
+		_ = st.Close(cCtx)
+	}()
+
+	ttsBot := tts.NewBot(tts.Config{
+		VoicevoxMode:         cfg.VoicevoxMode,
+		VoicevoxBin:          cfg.VoicevoxBin,
+		VoicevoxUnixSocket:   cfg.VoicevoxUnixSocket,
+		VoicevoxModelsDir:    cfg.VoicevoxModelsDir,
+		VoicevoxVVMTier:      cfg.VoicevoxVVMTier,
+		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
+		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
+		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
+		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
+		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
+		OpenJTalkBin:         cfg.OpenJTalkBin,
+		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
+		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
+		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+		LogLevel:             cfg.LogLevel,
+	}, st, guildguard.New(nil, logger), logger)
+	defer func() {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer sCancel()
+		_ = ttsBot.Shutdown(sCtx)
+	}()
+
+	// 1. Startup --dump-speakers catalog sync (must leave 0 running voicevox-go processes).
+	if err := ttsBot.SyncEmbeddedCatalogOnStartup(ctx); err != nil {
+		return fmt.Errorf("startup catalog sync: %w", err)
+	}
+	styleCount := len(ttsBot.Catalog().All())
+	if styleCount <= 10 {
+		return fmt.Errorf("expected > 10 catalog styles after --dump-speakers (tier=%q), got %d", cfg.VoicevoxVVMTier, styleCount)
+	}
+	if procs, err := findVoicevoxProcesses(); err != nil {
+		return fmt.Errorf("scan /proc after catalog sync: %w", err)
+	} else if len(procs) != 0 {
+		return fmt.Errorf("expected 0 voicevox-go processes after catalog sync, found %+v", procs)
+	}
+	fmt.Printf("smoke-tts: catalog sync OK (%d styles, 0 running voicevox-go)\n", styleCount)
+
+	// 2. Open JTalk synthesis must NOT spawn voicevox-go.
+	ojtBlob, ojtHit, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+		Provider:      speech.ProviderOpenJTalk,
+		VoiceID:       speech.DefaultOpenJTalkVoiceID,
+		Text:          "テストです",
+		SpeedScale:    1.0,
+		VolumePercent: 100,
+	})
+	if err != nil || len(ojtBlob) == 0 {
+		return fmt.Errorf("openjtalk synthesize failed: hit=%v len=%d err=%w", ojtHit, len(ojtBlob), err)
+	}
+	if procs, err := findVoicevoxProcesses(); err != nil {
+		return fmt.Errorf("scan /proc after openjtalk: %w", err)
+	} else if len(procs) != 0 {
+		return fmt.Errorf("expected 0 voicevox-go processes after openjtalk, found %+v", procs)
+	}
+	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, 0 running voicevox-go)\n", len(ojtBlob))
+
+	// 3. Join stub VC + VOICEVOX synthesis spawns voicevox-go on demand.
+	ttsBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))
+	ready := make(chan error, 1)
+	if err := ttsBot.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, func(err error) {
+		ready <- err
+	}); err != nil {
+		return fmt.Errorf("pipeline join: %w", err)
+	}
+	if err := <-ready; err != nil {
+		return fmt.Errorf("pipeline join open: %w", err)
+	}
+
+	vvBlob, vvHit, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+		Provider:      speech.ProviderVoicevox,
+		StyleID:       speech.DefaultStyleID,
+		Text:          "ずんだもんです",
+		SpeedScale:    1.0,
+		VolumePercent: 100,
+	})
+	if err != nil || len(vvBlob) == 0 {
+		return fmt.Errorf("voicevox synthesize failed: hit=%v len=%d err=%w", vvHit, len(vvBlob), err)
+	}
+
+	procs, err := findVoicevoxProcesses()
+	if err != nil {
+		return fmt.Errorf("scan /proc after voicevox: %w", err)
+	}
+	if len(procs) != 1 {
+		return fmt.Errorf("expected exactly 1 voicevox-go process, found %+v", procs)
+	}
+	child := procs[0]
+	if child.State == "Z" {
+		return fmt.Errorf("voicevox-go process %d is a zombie", child.PID)
+	}
+
+	euid := currentProcEUID()
+	wantUID := euid
+	if euid == 0 {
+		wantUID = speech.VoicevoxUID
+	}
+	if child.UID != wantUID {
+		return fmt.Errorf("expected voicevox-go UID %d (parent euid=%d), got %d", wantUID, euid, child.UID)
+	}
+
+	// Verify /v1/status reports jemalloc allocator.
+	sup := ttsBot.VoicevoxSupervisor()
+	if sup == nil {
+		return errors.New("expected non-nil VoicevoxSupervisor")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/status", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := sup.HTTPClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("GET /v1/status: %w", err)
+	}
+	statusBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET /v1/status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(statusBody)))
+	}
+	var stResp struct {
+		Allocator string `json:"allocator"`
+	}
+	if err := json.Unmarshal(statusBody, &stResp); err != nil {
+		return fmt.Errorf("decode /v1/status: %w (%s)", err, string(statusBody))
+	}
+	if !strings.Contains(strings.ToLower(stResp.Allocator), "jemalloc") {
+		return fmt.Errorf("expected jemalloc allocator in /v1/status, got %q (body: %s)", stResp.Allocator, string(statusBody))
+	}
+
+	envCheck := "skipped (EACCES)"
+	if child.EnvironReadable {
+		envCheck = "verified"
+		for _, kv := range child.Environ {
+			for _, forbidden := range []string{"TTS_DISCORD_TOKEN=", "LIRIA_DISCORD_TOKEN=", "VRCITEMS_DISCORD_TOKEN=", "VRCITEMS_CLIENT_SECRET=", "OAUTH_STATE_SECRET=", "OIDC_SERVICES_JSON="} {
+				if strings.HasPrefix(kv, forbidden) {
+					return fmt.Errorf("secret leaked to voicevox-go environ: %s", forbidden)
+				}
+			}
+		}
+	}
+	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, env=%s)\n",
+		len(vvBlob), child.PID, child.UID, stResp.Allocator, envCheck)
+
+	// 4. Leave all VCs -> voicevox-go must exit cleanly after VOICEVOX_STOP_GRACE.
+	if !ttsBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
+		return errors.New("pipeline leave returned false")
+	}
+	deadline := time.Now().Add(cfg.VoicevoxStopGrace + 10*time.Second)
+	for time.Now().Before(deadline) {
+		p, err := findVoicevoxProcesses()
+		if err != nil {
+			return fmt.Errorf("scan /proc waiting for exit: %w", err)
+		}
+		if len(p) == 0 && !sup.IsRunning() {
+			fmt.Println("smoke-tts: graceful stop OK (0 running voicevox-go)")
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	remaining, _ := findVoicevoxProcesses()
+	return fmt.Errorf("timed out waiting for voicevox-go to exit after Leave (remaining=%+v, running=%v)", remaining, sup.IsRunning())
+}

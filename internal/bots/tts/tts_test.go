@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,5 +238,148 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	time.Sleep(50 * time.Millisecond)
 	if verHits.Load() != callsBefore {
 		t.Fatal("M-2: expected TYPING_START skipped on DB lookup error")
+	}
+}
+
+type fakeInspector struct {
+	stage map[snowflake.ID]bool
+}
+
+func (f fakeInspector) IsStageChannel(id snowflake.ID) bool { return f.stage[id] }
+func (f fakeInspector) NonBotMemberCount(_, _ snowflake.ID) (int, bool) {
+	return 1, true
+}
+
+func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	now := time.Unix(1750000000, 0).UTC()
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, guildguard.New(nil, nil), nil)
+	b.nowFn = func() time.Time { return now }
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+
+	ready := make(chan error, 1)
+	if err := b.pipeline.Join(ctx, 100, 200, 300, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+
+	// Shutdown must persist active session without deleting it.
+	if err := b.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	saved, err := st.ListTTSActiveSessions(ctx)
+	if err != nil || len(saved) != 1 || saved[0].GuildID != "100" || saved[0].VoiceChannelID != "200" {
+		t.Fatalf("expected active session persisted across Shutdown, got %+v err=%v", saved, err)
+	}
+
+	// Fresh Bot simulates restart; auto-reconnect skips if VC is empty and consumes row atomically.
+	b2 := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, guildguard.New(nil, nil), nil)
+	b2.nowFn = func() time.Time { return now.Add(30 * time.Second) }
+	b2.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+
+	joined, err := b2.autoReconnectGuild(ctx, 100, fakeInspector{}, func(_ snowflake.ID) map[snowflake.ID]struct{} { return nil })
+	if err != nil || joined {
+		t.Fatalf("expected empty VC skipped, got joined=%v err=%v", joined, err)
+	}
+	if rem, _ := st.ListTTSActiveSessions(ctx); len(rem) != 0 {
+		t.Fatalf("expected saved session atomically consumed, got %+v", rem)
+	}
+
+	// Stale (>120s) session is skipped.
+	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
+	})
+	b2.nowFn = func() time.Time { return now.Add(121 * time.Second) }
+	joined, err = b2.autoReconnectGuild(ctx, 100, fakeInspector{}, func(_ snowflake.ID) map[snowflake.ID]struct{} {
+		return map[snowflake.ID]struct{}{42: {}}
+	})
+	if err != nil || joined {
+		t.Fatalf("expected stale (>120s) session skipped, got joined=%v err=%v", joined, err)
+	}
+
+	// Fresh session with non-bot member reconnects once and does not overwrite manual /join.
+	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
+		{GuildID: "101", VoiceChannelID: "201", TextChannelID: "301", SavedAt: now},
+	})
+	b2.nowFn = func() time.Time { return now.Add(10 * time.Second) }
+	ready101 := make(chan error, 1)
+	_ = b2.pipeline.Join(ctx, 101, 999, 888, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready101 <- err })
+	<-ready101
+
+	if joined, err := b2.autoReconnectGuild(ctx, 101, fakeInspector{}, func(_ snowflake.ID) map[snowflake.ID]struct{} {
+		return map[snowflake.ID]struct{}{42: {}}
+	}); err != nil || joined {
+		t.Fatalf("expected auto-reconnect not to overwrite manual /join, got joined=%v err=%v", joined, err)
+	}
+	if vc, tc, ok := b2.pipeline.MonitoredChannels(101); !ok || vc != 999 || tc != 888 {
+		t.Fatalf("manual /join overwritten: vc=%d tc=%d ok=%v", vc, tc, ok)
+	}
+
+	joined, err = b2.autoReconnectGuild(ctx, 100, fakeInspector{}, func(_ snowflake.ID) map[snowflake.ID]struct{} {
+		return map[snowflake.ID]struct{}{42: {}}
+	})
+	if err != nil || !joined {
+		t.Fatalf("expected fresh session auto-reconnected, got joined=%v err=%v", joined, err)
+	}
+	// Explicit Leave deletes any saved session row.
+	_ = st.SaveTTSActiveSessions(ctx, []store.TTSActiveSession{
+		{GuildID: "100", VoiceChannelID: "200", TextChannelID: "300", SavedAt: now},
+	})
+	b2.pipeline.Leave(ctx, 100)
+	if rem, _ := st.ListTTSActiveSessions(ctx); len(rem) != 0 {
+		t.Fatalf("expected Leave to delete saved active session, got %+v", rem)
+	}
+	_ = b2.Shutdown(ctx)
+}
+
+func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{
+		VoicevoxMode:      speech.VoicevoxModeEmbedded,
+		VoicevoxBin:       os.Args[0],
+		VoicevoxVVMTier:   "commercial",
+		VoicevoxStopGrace: 100 * time.Millisecond,
+	}, st, guildguard.New(nil, nil), nil)
+
+	fp, err := b.VoicevoxSupervisor().BinaryFingerprint()
+	if err != nil {
+		t.Fatalf("BinaryFingerprint: %v", err)
+	}
+	meta := store.TTSCatalogMeta{
+		VVMTier:        "commercial",
+		BinFingerprint: fp,
+		SyncedAt:       time.Now().UTC(),
+	}
+	if err := b.Catalog().UpdateFromSpeakersWithMeta(ctx, []speech.Style{
+		{ID: 3, SpeakerName: "ずんだもん", StyleName: "ノーマル", SpeakerUUID: "z"},
+	}, meta); err != nil {
+		t.Fatalf("seed catalog meta: %v", err)
+	}
+
+	// Matching (vvm_tier, bin_fingerprint) must skip spawning --dump-speakers entirely.
+	if err := b.SyncEmbeddedCatalogOnStartup(ctx); err != nil {
+		t.Fatalf("expected unchanged catalog metadata to skip --dump-speakers, got %v", err)
+	}
+
+	// Changing vvm_tier must trigger DumpSpeakers execution (which fails here because os.Args[0] is not voicevox-go).
+	meta.VVMTier = "full"
+	if err := st.UpsertTTSCatalogMeta(ctx, meta); err != nil {
+		t.Fatalf("UpsertTTSCatalogMeta: %v", err)
+	}
+	if err := b.SyncEmbeddedCatalogOnStartup(ctx); err == nil {
+		t.Fatal("expected SyncEmbeddedCatalogOnStartup to invoke --dump-speakers when vvm_tier changed")
 	}
 }

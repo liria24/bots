@@ -67,7 +67,15 @@ This repository and its container image bundle or integrate the following third-
 - Library: `discord/libdave` (`v1.3.0`)
 - License: MIT License (with BoringSSL / OpenSSL third-party terms as published upstream)
 
-## VOICEVOX (`ghcr.io/liry24/voicevox-go`)
+## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.2.0-minimal`)
 
-- Deployed as a separate container service over Railway private networking (not bundled inside the `bots` image).
+- Bundled via multi-stage OCI copy inside the `bots` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
+- Bundled artifacts:
+  - `/usr/local/bin/voicevox-go`
+  - `/usr/local/lib/libvoicevox_core.so` (`voicevox_core` `0.17.1`)
+  - `/usr/local/lib/libvoicevox_onnxruntime.so*` (`voicevox_onnxruntime` `1.23.2`)
+  - `/var/lib/voicevox/models/0.vvm` (`voicevox_vvm` `0.17.1`)
+  - Runtime packages: `libjemalloc2` (loaded via `LD_PRELOAD` exclusively for the `voicevox-go` child process), `libgomp1`
+- Upstream licenses and terms copied into container image: `/usr/share/licenses/bots/voicevox-go/` (including `TERMS.txt`, `ONNXRUNTIME_TERMS.txt`, `VOICEVOX_CORE_LICENSE`, `OPEN_JTALK_COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`).
+- Shares the system Open JTalk dictionary `/var/lib/mecab/dic/open-jtalk/naist-jdic` with `open-jtalk`.
 - Audio generated via VOICEVOX must follow the respective VOICEVOX character terms of use and include appropriate attribution (e.g., `VOICEVOX:ずんだもん`).

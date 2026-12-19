@@ -232,8 +232,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("expected bots.db schema_migrations version 4, got %d", version)
+	if version != 5 {
+		t.Fatalf("expected bots.db schema_migrations version 5, got %d", version)
 	}
 
 	var cacheVersion int

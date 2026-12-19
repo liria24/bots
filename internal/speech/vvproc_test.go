@@ -1,0 +1,421 @@
+package speech
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func runVoicevoxHelperProcess() {
+	for _, arg := range os.Args[1:] {
+		if arg == "--dump-speakers" {
+			_, _ = os.Stdout.WriteString(`[
+				{"name":"ずんだもん","speaker_uuid":"uuid-z","styles":[{"id":3,"name":"ノーマル","type":"streaming_talk"}]},
+				{"name":"冥鳴ひまり","speaker_uuid":"uuid-h","styles":[{"id":14,"name":"ノーマル","type":"talk"},{"id":999,"name":"歌","type":"frame_decode"}]}
+			]`)
+			os.Exit(0)
+		}
+	}
+
+	if os.Getenv("TEST_VV_MODE") == "crash" {
+		_, _ = os.Stderr.WriteString("helper-crash-sentinel: failed to boot\n")
+		os.Exit(2)
+	}
+
+	sockPath := os.Getenv("VV_UNIX_SOCKET")
+	if sockPath == "" {
+		_, _ = os.Stderr.WriteString("missing VV_UNIX_SOCKET\n")
+		os.Exit(1)
+	}
+	_ = os.MkdirAll(filepath.Dir(sockPath), 0o700)
+	_ = os.Remove(sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		_, _ = os.Stderr.WriteString("listen unix: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	if pidLog := os.Getenv("TEST_VV_PID_LOG"); pidLog != "" {
+		f, fErr := os.OpenFile(pidLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if fErr == nil {
+			_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
+			_ = f.Close()
+		}
+	}
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}
+
+	var draining atomic.Bool
+	if strings.EqualFold(os.Getenv("VV_WATCH_STDIN"), "true") {
+		go func() {
+			_, _ = io.ReadAll(os.Stdin)
+			draining.Store(true)
+			triggerStop()
+		}()
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"worker_draining"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("POST /v1/tts", func(w http.ResponseWriter, _ *http.Request) {
+		if behFile := os.Getenv("TEST_VV_TTS_BEHAVIOR"); behFile != "" {
+			raw, _ := os.ReadFile(behFile)
+			mode := strings.TrimSpace(string(raw))
+			switch mode {
+			case "503_once":
+				_ = os.Remove(behFile)
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"worker_draining","detail":"draining"}`))
+				return
+			case "429":
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"pool_exhausted","detail":"busy"}`))
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+		_, _ = w.Write(makeDummyOpusLE32(2))
+	})
+	mux.HandleFunc("POST /v1/prewarm", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("POST /v1/unload", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			All          bool `json:"all"`
+			ExitWhenIdle bool `json:"exit_when_idle"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if unloadLog := os.Getenv("TEST_VV_UNLOAD_LOG"); unloadLog != "" {
+			f, fErr := os.OpenFile(unloadLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if fErr == nil {
+				_, _ = f.WriteString(strconv.FormatBool(req.All) + ":" + strconv.FormatBool(req.ExitWhenIdle) + "\n")
+				_ = f.Close()
+			}
+		}
+		if req.ExitWhenIdle {
+			draining.Store(true)
+			if delayFile := os.Getenv("TEST_VV_STOP_DELAY_MS"); delayFile != "" {
+				if raw, rErr := os.ReadFile(delayFile); rErr == nil {
+					if ms, cErr := strconv.Atoi(strings.TrimSpace(string(raw))); cErr == nil && ms > 0 {
+						time.Sleep(time.Duration(ms) * time.Millisecond)
+					}
+				}
+			}
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"exiting":true}`))
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				triggerStop()
+			}()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"exiting":false}`))
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	<-stopCh
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	os.Exit(0)
+}
+
+func readLines(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func newTestHelperSupervisor(t *testing.T, extraEnv []string, stopGrace time.Duration) (*VoicevoxSupervisor, string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "vvtest-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	env := append([]string{"TEST_VV_HELPER=1"}, platformBaseTestEnv()...)
+	env = append(env, extraEnv...)
+
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:          os.Args[0],
+		SocketPath:          filepath.Join(dir, "vv.sock"),
+		LazyCacheDir:        filepath.Join(dir, "cache"),
+		StopGrace:           stopGrace,
+		StartupTimeout:      3 * time.Second,
+		HealthPollInterval:  15 * time.Millisecond,
+		InitialCrashBackoff: 80 * time.Millisecond,
+		MaxCrashBackoff:     320 * time.Millisecond,
+		KillGrace:           1 * time.Second,
+		euidFn:              func() int { return 1000 },
+		skipJemallocPreload: true,
+		testEnv:             env,
+	}, nil)
+	return sup, dir
+}
+
+func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
+	secrets := map[string]string{
+		"LIRIA_DISCORD_TOKEN":    "secret-liria",
+		"TTS_DISCORD_TOKEN":      "secret-tts",
+		"VRCITEMS_DISCORD_TOKEN": "secret-vrc",
+		"VRCITEMS_CLIENT_SECRET": "secret-client",
+		"OAUTH_STATE_SECRET":     "secret-oauth",
+		"OIDC_SERVICES_JSON":     `{"svc":"secret"}`,
+	}
+	for k, v := range secrets {
+		t.Setenv(k, v)
+	}
+
+	rootSup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath: "/usr/local/bin/voicevox-go",
+		euidFn:     func() int { return 0 },
+	}, nil)
+	if got := rootSup.ResolvedSocketPath(); got != "/run/voicevox/voicevox.sock" {
+		t.Fatalf("unexpected root socket path: %q", got)
+	}
+	if got := rootSup.ResolvedCacheDir(); got != "/var/cache/voicevox/models" {
+		t.Fatalf("unexpected root cache dir: %q", got)
+	}
+	if got := rootSup.ResolvedSocketMode(); got != "0660" {
+		t.Fatalf("unexpected root socket mode: %q", got)
+	}
+
+	workerEnv := rootSup.BuildChildEnv(false)
+	workerJoined := strings.Join(workerEnv, "\n")
+	for k, v := range secrets {
+		if strings.Contains(workerJoined, k+"=") || strings.Contains(workerJoined, v) {
+			t.Fatalf("secret %s leaked into worker cmd.Env", k)
+		}
+	}
+	for _, want := range []string{
+		"LD_PRELOAD=libjemalloc.so.2",
+		"MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2",
+		"VV_UNIX_SOCKET=/run/voicevox/voicevox.sock",
+		"VV_UNIX_SOCKET_MODE=0660",
+		"VV_WATCH_STDIN=true",
+		"VV_LAZY_VVM_TIER=commercial",
+		"VV_CPU_NUM_THREADS=2",
+		"VV_BASE_SLOTS=2",
+		"VV_MAX_SLOTS=4",
+		"VV_MAX_RSS_MB=1536",
+	} {
+		if !strings.Contains(workerJoined, want) {
+			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
+		}
+	}
+	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
+
+	dumpEnv := rootSup.BuildChildEnv(true)
+	dumpJoined := strings.Join(dumpEnv, "\n")
+	if strings.Contains(dumpJoined, "LD_PRELOAD=") || strings.Contains(dumpJoined, "MALLOC_CONF=") {
+		t.Fatalf("--dump-speakers env must omit jemalloc preload: %s", dumpJoined)
+	}
+	for k := range secrets {
+		if strings.Contains(dumpJoined, k+"=") {
+			t.Fatalf("secret %s leaked into --dump-speakers cmd.Env", k)
+		}
+	}
+
+	nonRootSup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath: "/usr/local/bin/voicevox-go",
+		euidFn:     func() int { return 1000 },
+	}, nil)
+	if !strings.Contains(nonRootSup.ResolvedSocketPath(), "bots-voicevox-1000") || nonRootSup.ResolvedSocketMode() != "0600" {
+		t.Fatalf("unexpected non-root fallback: path=%q mode=%q", nonRootSup.ResolvedSocketPath(), nonRootSup.ResolvedSocketMode())
+	}
+	assertCommandCredential(t, nonRootSup.buildCommand(nil, nil, false), false)
+}
+
+func TestVoicevoxSupervisorLifecycleCoalescingStoppingAndRetries(t *testing.T) {
+	pidDir, err := os.MkdirTemp("", "vvlog-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pidDir) })
+
+	pidLog := filepath.Join(pidDir, "pids.log")
+	unloadLog := filepath.Join(pidDir, "unload.log")
+	delayFile := filepath.Join(pidDir, "delay.txt")
+	behFile := filepath.Join(pidDir, "tts-beh.txt")
+
+	sup, _ := newTestHelperSupervisor(t, []string{
+		"TEST_VV_PID_LOG=" + pidLog,
+		"TEST_VV_UNLOAD_LOG=" + unloadLog,
+		"TEST_VV_STOP_DELAY_MS=" + delayFile,
+		"TEST_VV_TTS_BEHAVIOR=" + behFile,
+	}, 150*time.Millisecond)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	// 1. DumpSpeakers works without starting the server.
+	styles, err := sup.DumpSpeakers(context.Background())
+	if err != nil || len(styles) != 2 || styles[0].ID != 3 || styles[1].ID != 14 {
+		t.Fatalf("DumpSpeakers unexpected: styles=%+v err=%v", styles, err)
+	}
+	if sup.IsRunning() {
+		t.Fatal("DumpSpeakers must not leave supervisor running")
+	}
+
+	// 2. Concurrent EnsureRunning calls coalesce onto a single spawned PID.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- sup.EnsureRunning(context.Background())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent EnsureRunning failed: %v", e)
+		}
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected exactly 1 spawned child PID, got %v", pids)
+	}
+	firstPID, _ := strconv.Atoi(pids[0])
+
+	// 3. CancelScheduledStop aborts a pending debounce stop.
+	sup.ScheduleStop()
+	time.Sleep(40 * time.Millisecond)
+	sup.CancelScheduledStop()
+	time.Sleep(220 * time.Millisecond)
+	if !sup.IsRunning() {
+		t.Fatal("expected CancelScheduledStop to keep child running")
+	}
+
+	// 4. Stopping -> EnsureRunning serializes strictly after old child exits.
+	_ = os.WriteFile(delayFile, []byte("250"), 0o600)
+	sup.ScheduleStop()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && sup.State() != StateStopping {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sup.State() != StateStopping {
+		t.Fatalf("expected supervisor in StateStopping, got %s", sup.State())
+	}
+	// While StateStopping is active, EnsureRunning must wait for exit and spawn a fresh PID.
+	if err := sup.EnsureRunning(context.Background()); err != nil {
+		t.Fatalf("EnsureRunning during Stopping failed: %v", err)
+	}
+	pids = readLines(pidLog)
+	if len(pids) != 2 || pids[1] == pids[0] {
+		t.Fatalf("expected new PID spawned after Stopping completed, got %v", pids)
+	}
+	if runtime.GOOS != "windows" && isProcessAlive(firstPID) {
+		t.Fatalf("expected first child PID %d fully reaped", firstPID)
+	}
+	if unloads := readLines(unloadLog); len(unloads) == 0 || unloads[0] != "true:true" {
+		t.Fatalf("expected /v1/unload {all:true,exit_when_idle:true}, got %v", unloads)
+	}
+
+	// 5. VoicevoxClient embedded mode: 503 worker_draining retries ONCE and recovers; 429 does NOT restart.
+	vv := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	_ = os.WriteFile(behFile, []byte("503_once"), 0o600)
+	if blob, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "リカバリ", StyleID: 3}); err != nil || len(blob) == 0 {
+		t.Fatalf("expected 503 worker_draining recovery, got len=%d err=%v", len(blob), err)
+	}
+	pidsAfter503 := readLines(pidLog)
+	if len(pidsAfter503) != 3 {
+		t.Fatalf("expected child restart on 503 worker_draining (3 PIDs), got %v", pidsAfter503)
+	}
+
+	_ = os.WriteFile(behFile, []byte("429"), 0o600)
+	if _, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Text: "混雑", StyleID: 3}); err == nil {
+		t.Fatal("expected 429 pool_exhausted error returned")
+	}
+	if got := readLines(pidLog); len(got) != 3 {
+		t.Fatalf("429 pool_exhausted must NOT restart child, got PIDs %v", got)
+	}
+	_ = os.Remove(behFile)
+	_ = os.Remove(delayFile)
+
+	// 6. Shutdown stops child cleanly and leaves no zombie process.
+	lastPID, _ := strconv.Atoi(pidsAfter503[len(pidsAfter503)-1])
+	sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sCancel()
+	if err := sup.Shutdown(sCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if sup.IsRunning() || sup.State() != StateStopped {
+		t.Fatalf("expected stopped after Shutdown, got state=%s", sup.State())
+	}
+	if runtime.GOOS != "windows" && isProcessAlive(lastPID) {
+		t.Fatalf("expected child PID %d reaped after Shutdown", lastPID)
+	}
+}
+
+func TestVoicevoxSupervisorCrashBackoffAndStderrTail(t *testing.T) {
+	sup, _ := newTestHelperSupervisor(t, []string{"TEST_VV_MODE=crash"}, time.Second)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	err1 := sup.EnsureRunning(context.Background())
+	if err1 == nil || !strings.Contains(err1.Error(), "helper-crash-sentinel") {
+		t.Fatalf("expected startup error with stderr tail, got %v", err1)
+	}
+
+	start := time.Now()
+	err2 := sup.EnsureRunning(context.Background())
+	elapsed := time.Since(start)
+	if err2 == nil {
+		t.Fatal("expected second crash failure")
+	}
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("expected crash backoff delay >= 50ms, got %s", elapsed)
+	}
+}

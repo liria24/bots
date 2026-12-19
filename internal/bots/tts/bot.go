@@ -25,44 +25,58 @@ import (
 )
 
 const (
-	defaultStatusMessage = "Let me in with /join"
-	prewarmCallTimeout   = 15 * time.Second
+	defaultStatusMessage  = "Let me in with /join"
+	prewarmCallTimeout    = 15 * time.Second
+	autoReconnectMaxAgeS  = 120
 )
 
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
 	Token                string
+	VoicevoxMode         string
 	VoicevoxURL          string
 	VoicevoxAPIKey       string
+	VoicevoxBin          string
+	VoicevoxUnixSocket   string
+	VoicevoxModelsDir    string
+	VoicevoxVVMTier      string
+	VoicevoxVVMTierSet   bool
+	VoicevoxLazyCacheDir string
+	VoicevoxVVMBaseURL   string
+	VoicevoxIdleTTL      time.Duration
+	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
 	OpenJTalkConcurrency int
+	LogLevel             slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk
-// and external Serverless voicevox-go with smart prewarming and immediate unload.
+// and embedded on-demand (or remote) voicevox-go with smart prewarming and immediate unload.
 type Bot struct {
-	cfg       Config
-	store     *store.Store
-	guard     *guildguard.Guard
-	catalog   *speech.SpeakerCatalog
-	prewarm   *speech.PrewarmTracker
-	wakeup    *speech.WakeupGate
-	voicevox  *speech.VoicevoxClient
-	openjtalk *speech.OpenJTalkProvider
-	router    *speech.Router
-	dictCache *speech.DictCache
-	pipeline  *speech.Pipeline
-	logger    *slog.Logger
+	cfg          Config
+	store        *store.Store
+	guard        *guildguard.Guard
+	catalog      *speech.SpeakerCatalog
+	prewarm      *speech.PrewarmTracker
+	vvSupervisor *speech.VoicevoxSupervisor
+	wakeup       *speech.WakeupGate
+	voicevox     *speech.VoicevoxClient
+	openjtalk    *speech.OpenJTalkProvider
+	router       *speech.Router
+	dictCache    *speech.DictCache
+	pipeline     *speech.Pipeline
+	logger       *slog.Logger
+	nowFn        func() time.Time
 
 	mu      sync.Mutex
 	client  *bot.Client
 	healthy atomic.Bool
 }
 
-// NewBot creates a new TTS Bot module wired with Open JTalk, voicevox-go, smart prewarm/unload,
-// guild dictionary caching, and Window-LRU/LFU audio caching.
+// NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
+// smart prewarm/unload, guild dictionary caching, and bounded audio caching.
 func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.Logger) *Bot {
 	if logger == nil {
 		logger = slog.Default()
@@ -70,16 +84,59 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	l := logger.With(slog.String("module", "tts"))
 	catalog := speech.NewSpeakerCatalog(st, l)
 	prewarm := speech.NewPrewarmTracker(speech.DefaultPrewarmCooldown)
-	wakeup := speech.NewWakeupGate(cfg.VoicevoxURL, l)
-	vv := speech.NewVoicevoxClient(
-		cfg.VoicevoxURL,
-		wakeup,
-		st,
-		l,
-		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
-		speech.WithSpeakerCatalog(catalog),
-		speech.WithPrewarmTracker(prewarm),
+
+	mode := strings.ToLower(strings.TrimSpace(cfg.VoicevoxMode))
+	if mode == "" {
+		if strings.TrimSpace(cfg.VoicevoxURL) == "" {
+			mode = speech.VoicevoxModeEmbedded
+		} else {
+			mode = speech.VoicevoxModeRemote
+		}
+	}
+
+	var (
+		vvSup  *speech.VoicevoxSupervisor
+		wakeup *speech.WakeupGate
+		vv     *speech.VoicevoxClient
 	)
+	if mode == speech.VoicevoxModeEmbedded {
+		vvSup = speech.NewVoicevoxSupervisor(speech.VoicevoxSupervisorConfig{
+			BinaryPath:      cfg.VoicevoxBin,
+			SocketPath:      cfg.VoicevoxUnixSocket,
+			ModelsDir:       cfg.VoicevoxModelsDir,
+			OpenJTalkDicDir: cfg.OpenJTalkDicDir,
+			VVMTier:         cfg.VoicevoxVVMTier,
+			VVMTierSet:      cfg.VoicevoxVVMTierSet,
+			LazyCacheDir:    cfg.VoicevoxLazyCacheDir,
+			VVMBaseURL:      cfg.VoicevoxVVMBaseURL,
+			IdleTTL:         cfg.VoicevoxIdleTTL,
+			StopGrace:       cfg.VoicevoxStopGrace,
+			LogLevel:        cfg.LogLevel,
+			OnExit:          prewarm.Reset,
+		}, l)
+		vv = speech.NewVoicevoxClient(
+			"",
+			nil,
+			st,
+			l,
+			speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+			speech.WithSpeakerCatalog(catalog),
+			speech.WithPrewarmTracker(prewarm),
+			speech.WithVoicevoxSupervisor(vvSup),
+		)
+	} else {
+		wakeup = speech.NewWakeupGate(cfg.VoicevoxURL, l)
+		vv = speech.NewVoicevoxClient(
+			cfg.VoicevoxURL,
+			wakeup,
+			st,
+			l,
+			speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+			speech.WithSpeakerCatalog(catalog),
+			speech.WithPrewarmTracker(prewarm),
+		)
+	}
+
 	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
 		BinaryPath:     cfg.OpenJTalkBin,
 		DicDir:         cfg.OpenJTalkDicDir,
@@ -91,27 +148,108 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{
-		cfg:       cfg,
-		store:     st,
-		guard:     guard,
-		catalog:   catalog,
-		prewarm:   prewarm,
-		wakeup:    wakeup,
-		voicevox:  vv,
-		openjtalk: ojt,
-		router:    router,
-		dictCache: dictCache,
-		pipeline:  pipeline,
-		logger:    l,
+		cfg:          cfg,
+		store:        st,
+		guard:        guard,
+		catalog:      catalog,
+		prewarm:      prewarm,
+		vvSupervisor: vvSup,
+		wakeup:       wakeup,
+		voicevox:     vv,
+		openjtalk:    ojt,
+		router:       router,
+		dictCache:    dictCache,
+		pipeline:     pipeline,
+		logger:       l,
+		nowFn:        time.Now,
 	}
 
-	pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
-		if err := b.voicevox.UnloadAll(ctx); err != nil {
-			b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
+	if vvSup != nil {
+		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+			vvSup.CancelScheduledStop()
+		})
+		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
+			vvSup.ScheduleStop()
+		})
+	} else {
+		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+			if err := b.voicevox.UnloadAll(ctx); err != nil {
+				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
+			}
+		})
+	}
+	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
+		if b.store == nil {
+			return
+		}
+		dCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := b.store.DeleteTTSActiveSession(dCtx, guildID.String()); err != nil {
+			b.logger.Warn("failed to delete tts active session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 		}
 	})
 
 	return b
+}
+
+// Catalog returns the speaker catalog managed by this Bot.
+func (b *Bot) Catalog() *speech.SpeakerCatalog { return b.catalog }
+
+// Router returns the multi-provider speech Router managed by this Bot.
+func (b *Bot) Router() *speech.Router { return b.router }
+
+// Pipeline returns the voice playback Pipeline managed by this Bot.
+func (b *Bot) Pipeline() *speech.Pipeline { return b.pipeline }
+
+// VoicevoxSupervisor returns the embedded voicevox-go supervisor (nil in remote mode).
+func (b *Bot) VoicevoxSupervisor() *speech.VoicevoxSupervisor { return b.vvSupervisor }
+
+// SyncEmbeddedCatalogOnStartup runs `voicevox-go --dump-speakers` (zero ONNX RAM) only when
+// the catalog is empty or the (vvm_tier, binary fingerprint) changed since the last sync.
+func (b *Bot) SyncEmbeddedCatalogOnStartup(ctx context.Context) error {
+	if b.vvSupervisor == nil {
+		return nil
+	}
+	fp, err := b.vvSupervisor.BinaryFingerprint()
+	if err != nil {
+		return err
+	}
+	tier := b.vvSupervisor.ResolvedVVMTier()
+
+	needSync := !b.catalog.IsSynced()
+	if !needSync && b.store != nil {
+		meta, err := b.store.GetTTSCatalogMeta(ctx)
+		if err != nil {
+			needSync = true
+		} else if meta == nil || meta.VVMTier != tier || meta.BinFingerprint != fp {
+			needSync = true
+		}
+	}
+	if !needSync {
+		return nil
+	}
+
+	styles, err := b.vvSupervisor.DumpSpeakers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(styles) == 0 {
+		return nil
+	}
+	now := b.nowFn().UTC()
+	meta := store.TTSCatalogMeta{
+		VVMTier:        tier,
+		BinFingerprint: fp,
+		SyncedAt:       now,
+	}
+	if err := b.catalog.UpdateFromSpeakersWithMeta(ctx, styles, meta); err != nil {
+		return err
+	}
+	b.logger.Info("synced embedded voicevox speaker catalog",
+		slog.String("vvm_tier", tier),
+		slog.Int("styles", len(styles)),
+	)
+	return nil
 }
 
 // Name returns the supervisor module name.
@@ -125,6 +263,14 @@ func (b *Bot) Healthy() bool { return b.healthy.Load() }
 
 // Start connects the tts Discord client with DAVE E2EE support (`golibdave.NewSession` when built with CGO).
 func (b *Bot) Start(ctx context.Context) error {
+	if b.vvSupervisor != nil {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := b.SyncEmbeddedCatalogOnStartup(syncCtx); err != nil {
+			b.logger.Warn("embedded voicevox startup catalog sync failed", slog.Any("err", err))
+		}
+		syncCancel()
+	}
+
 	if b.cfg.Token == "" {
 		b.logger.Warn("TTS_DISCORD_TOKEN not set; tts Discord client disabled")
 		b.healthy.Store(true)
@@ -215,10 +361,40 @@ func (b *Bot) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown disconnects all active voice connections (triggering /v1/unload if active) and closes the gateway.
+// Shutdown persists active VC sessions, disconnects all voice connections (without firing
+// onAllSessionsClosed or deleting saved sessions), stops the embedded voicevox-go subprocess,
+// and closes the Discord gateway client in strict serial order.
 func (b *Bot) Shutdown(ctx context.Context) error {
 	b.healthy.Store(false)
+
+	if b.store != nil {
+		snaps := b.pipeline.ActiveSessions()
+		now := b.nowFn().UTC()
+		rows := make([]store.TTSActiveSession, 0, len(snaps))
+		for _, snap := range snaps {
+			rows = append(rows, store.TTSActiveSession{
+				GuildID:        snap.GuildID.String(),
+				VoiceChannelID: snap.VoiceChannelID.String(),
+				TextChannelID:  snap.TextChannelID.String(),
+				SavedAt:        now,
+			})
+		}
+		if err := b.store.SaveTTSActiveSessions(ctx, rows); err != nil {
+			b.logger.Warn("failed to persist active tts sessions on shutdown", slog.Any("err", err))
+		}
+	}
+
 	b.pipeline.Shutdown(ctx)
+
+	if b.vvSupervisor != nil {
+		if err := b.vvSupervisor.Shutdown(ctx); err != nil {
+			b.logger.Warn("voicevox supervisor shutdown incomplete", slog.Any("err", err))
+		}
+	} else if b.voicevox != nil {
+		if err := b.voicevox.UnloadAll(ctx); err != nil {
+			b.logger.Debug("voicevox /v1/unload failed on shutdown", slog.Any("err", err))
+		}
+	}
 
 	b.mu.Lock()
 	client := b.client
@@ -239,6 +415,102 @@ func (b *Bot) onReady(e *events.Ready) {
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
 	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+	if b.guard != nil && !b.guard.IsAllowed(e.Guild.ID) {
+		return
+	}
+	client := e.Client()
+	guildID := e.Guild.ID
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = b.autoReconnectGuild(ctx, guildID, disgoVoiceInspector{client: client}, func(vcID snowflake.ID) map[snowflake.ID]struct{} {
+			members := make(map[snowflake.ID]struct{})
+			for vs := range client.Caches.VoiceStates(guildID) {
+				if vs.ChannelID == nil || *vs.ChannelID != vcID || vs.UserID == client.ID() {
+					continue
+				}
+				if m, ok := client.Caches.Member(guildID, vs.UserID); ok && m.User.Bot {
+					continue
+				}
+				members[vs.UserID] = struct{}{}
+			}
+			return members
+		})
+	}()
+}
+
+func (b *Bot) autoReconnectGuild(
+	ctx context.Context,
+	guildID snowflake.ID,
+	inspector speech.VoiceChannelInspector,
+	initialMembers func(vcID snowflake.ID) map[snowflake.ID]struct{},
+) (bool, error) {
+	if b.store == nil {
+		return false, nil
+	}
+	saved, err := b.store.PopTTSActiveSession(ctx, guildID.String())
+	if err != nil {
+		b.logger.Warn("failed to pop saved tts session", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		return false, err
+	}
+	if saved == nil {
+		return false, nil
+	}
+	if b.nowFn().UTC().Unix()-saved.SavedAt.Unix() > autoReconnectMaxAgeS {
+		b.logger.Info("skipping stale saved tts session",
+			slog.String("guild_id", guildID.String()),
+			slog.Time("saved_at", saved.SavedAt),
+		)
+		return false, nil
+	}
+
+	vcID, err := snowflake.Parse(saved.VoiceChannelID)
+	if err != nil || vcID == 0 {
+		return false, fmt.Errorf("invalid saved voice_channel_id %q", saved.VoiceChannelID)
+	}
+	tcID, err := snowflake.Parse(saved.TextChannelID)
+	if err != nil || tcID == 0 {
+		return false, fmt.Errorf("invalid saved text_channel_id %q", saved.TextChannelID)
+	}
+	if inspector != nil && inspector.IsStageChannel(vcID) {
+		return false, nil
+	}
+
+	var members map[snowflake.ID]struct{}
+	if initialMembers != nil {
+		members = initialMembers(vcID)
+	}
+	if len(members) == 0 {
+		b.logger.Info("skipping auto-reconnect; no non-bot members in VC",
+			slog.String("guild_id", guildID.String()),
+			slog.String("voice_channel_id", vcID.String()),
+		)
+		return false, nil
+	}
+
+	joined, err := b.pipeline.JoinIfNotConnected(context.Background(), guildID, vcID, tcID, members, func(openErr error) {
+		if openErr != nil {
+			b.logger.Error("auto-reconnect voice open failed", slog.String("guild_id", guildID.String()), slog.Any("err", openErr))
+		}
+	})
+	if err != nil {
+		b.logger.Warn("auto-reconnect join failed", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		return false, err
+	}
+	if !joined {
+		return false, nil
+	}
+	if cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String()); err == nil {
+		b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
+	} else {
+		b.pipeline.SetAutoReadVCChat(guildID, false)
+	}
+	b.logger.Info("auto-reconnected tts session after restart",
+		slog.String("guild_id", guildID.String()),
+		slog.String("voice_channel_id", vcID.String()),
+		slog.String("text_channel_id", tcID.String()),
+	)
+	return true, nil
 }
 
 func (b *Bot) onGuildAvailable(e *events.GuildAvailable) {

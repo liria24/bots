@@ -37,14 +37,28 @@ var ErrUnknownProvider = errors.New("speech: unknown TTS provider")
 
 // SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.
 type SynthesisRequest struct {
-	Provider      string
-	VoiceID       string
-	StyleID       int
-	Text          string
-	SpeedScale    float64
-	PitchScale    float64
-	AlphaScale    *float64
-	VolumePercent int
+	Provider             string
+	VoiceID              string
+	StyleID              int
+	Text                 string
+	SpeedScale           float64
+	PitchScale           float64
+	AlphaScale           *float64
+	VolumePercent        int
+	SpeedBoostMultiplier float64 // transient per-message burst boost; excluded from CacheKeyV3
+}
+
+// BurstSpeedBoostMultiplier returns a temporary playback speed multiplier based on the number of
+// remaining queued messages after popping the current message.
+func BurstSpeedBoostMultiplier(pending int) float64 {
+	switch {
+	case pending >= 4:
+		return 1.30
+	case pending >= 2:
+		return 1.15
+	default:
+		return 1.0
+	}
 }
 
 // ClampSpeedScale clamps speed_scale to [0.50, 2.00], defaulting invalid/non-positive values to 1.00.
@@ -113,6 +127,9 @@ func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 	out.Text = strings.TrimSpace(out.Text)
 	out.SpeedScale = ClampSpeedScale(out.SpeedScale)
 	out.VolumePercent = NormalizeVolumePercent(out.VolumePercent)
+	if math.IsNaN(out.SpeedBoostMultiplier) || math.IsInf(out.SpeedBoostMultiplier, 0) || out.SpeedBoostMultiplier <= 1.0 {
+		out.SpeedBoostMultiplier = 0
+	}
 
 	switch out.Provider {
 	case ProviderVoicevox:
@@ -257,12 +274,19 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		}
 	}
 
-	opusBlob, err := provider.SynthesizeRaw(ctx, norm)
+	boosted := norm.SpeedBoostMultiplier > 1.0
+	synthReq := norm
+	if boosted {
+		synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
+	}
+
+	opusBlob, err := provider.SynthesizeRaw(ctx, synthReq)
 	if err != nil {
 		return nil, false, err
 	}
 
-	if r.store != nil && len(opusBlob) > 0 {
+	// Skip caching boosted utterances so normal-speed cache entries are never polluted.
+	if !boosted && r.store != nil && len(opusBlob) > 0 {
 		if err := r.store.PutAudioCache(ctx, store.AudioCacheEntry{
 			CacheKey:       cacheKey,
 			Provider:       norm.Provider,

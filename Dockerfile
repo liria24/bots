@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 
+FROM ghcr.io/liry24/voicevox-go:0.2.0-minimal AS voicevox-dist
+
 FROM debian:trixie-slim AS voices-downloader
 
 ENV MMDAGENT_URL="https://downloads.sourceforge.net/project/mmdagent/MMDAgent_Example/MMDAgent_Example-1.8/MMDAgent_Example-1.8.zip"
@@ -85,12 +87,15 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
     ca-certificates \
     libopus0 \
     libstdc++6 \
+    libjemalloc2 \
+    libgomp1 \
     tzdata \
     open-jtalk \
     open-jtalk-mecab-naist-jdic \
     hts-voice-nitech-jp-atr503-m001 \
   && rm -rf /var/lib/apt/lists/* \
-  && mkdir -p /usr/share/licenses/bots \
+  && useradd -r -u 10001 -s /usr/sbin/nologin voicevox \
+  && mkdir -p /usr/share/licenses/bots /var/lib/voicevox/models \
   && cp /usr/share/doc/open-jtalk/copyright /usr/share/licenses/bots/open-jtalk-copyright \
   && cp /usr/share/doc/open-jtalk-mecab-naist-jdic/copyright /usr/share/licenses/bots/open-jtalk-mecab-naist-jdic-copyright \
   && cp /usr/share/doc/hts-voice-nitech-jp-atr503-m001/copyright /usr/share/licenses/bots/hts-voice-nitech-jp-atr503-m001-copyright
@@ -98,6 +103,11 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
 COPY --from=voices-downloader /out/voices/mei/ /usr/share/hts-voice/mei/
 COPY --from=voices-downloader /out/voices/takumi/ /usr/share/hts-voice/takumi/
 COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/bots/
+COPY --from=voicevox-dist /usr/local/bin/voicevox-go /usr/local/bin/voicevox-go
+COPY --from=voicevox-dist /usr/local/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+COPY --from=voicevox-dist /usr/local/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
+COPY --from=voicevox-dist /var/lib/voicevox/models/0.vvm /var/lib/voicevox/models/0.vvm
+COPY --from=voicevox-dist /usr/share/licenses/voicevox-go/ /usr/share/licenses/bots/voicevox-go/
 COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
 
 COPY --from=builder /out/bots /usr/local/bin/bots

@@ -1,4 +1,4 @@
-import { defineRailway, github, image, preserve, project, service, volume } from "railway/iac";
+import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
 export default defineRailway(() => {
     // Volume auto-backups require Railway Pro plan; data resides on /data with manual backup support.
@@ -45,7 +45,7 @@ export default defineRailway(() => {
             PUBLIC_BASE_URL: "https://discord.liria.me",
             OIDC_AUDIENCE: "https://discord.liria.me",
             VRCITEMS_MODE: "active",
-            VOICEVOX_URL: "http://voicevox.railway.internal:50021",
+            VOICEVOX_VVM_TIER: "commercial",
             LIRIA_DISCORD_TOKEN: preserve(),
             LIRIA_OWNER_USER_IDS: preserve(),
             VRCITEMS_DISCORD_TOKEN: preserve(),
@@ -61,31 +61,6 @@ export default defineRailway(() => {
             VRCITEMS_BLOCKED_ITEMS: preserve(),
             VRCITEMS_USE_SHARD_MANAGER: preserve(),
             VRCITEMS_SHARDS: preserve(),
-            VOICEVOX_API_KEY: preserve(),
-        },
-    });
-
-    const voicevox = service("voicevox", {
-        source: image("ghcr.io/liry24/voicevox-go:latest", {
-            autoUpdates: {
-                type: "patch",
-            },
-        }),
-        deploy: {
-            sleepApplication: true,
-            restartPolicyType: "ON_FAILURE",
-            restartPolicyMaxRetries: 3,
-            multiRegionConfig: {
-                "asia-southeast1-eqsg3a": {
-                    numReplicas: 1,
-                },
-            },
-        },
-        variables: {
-            VV_HOST: "",
-            VV_PORT: "50021",
-            VV_CPU_NUM_THREADS: "2",
-            VV_API_KEY: preserve(),
         },
     });
 
@@ -93,7 +68,6 @@ export default defineRailway(() => {
         resources: [
             botsData,
             bots,
-            voicevox,
         ],
     });
 });

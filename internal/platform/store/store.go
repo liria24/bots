@@ -44,6 +44,11 @@ type Store struct {
 	pendingTouch  map[string]pendingCacheTouch
 	lastTouchSync map[string]time.Time
 
+	cacheKeysMu        sync.RWMutex
+	knownCacheKeys     map[[16]byte]uint16
+	knownCacheEntries  int
+	maxTTSCacheEntries int
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -75,13 +80,21 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("store: open tts_cache.db: %w", err)
 	}
 
-	return &Store{
-		dataDir:       absDir,
-		bots:          botsPair,
-		ttsCache:      ttsPair,
-		pendingTouch:  make(map[string]pendingCacheTouch),
-		lastTouchSync: make(map[string]time.Time),
-	}, nil
+	s := &Store{
+		dataDir:            absDir,
+		bots:               botsPair,
+		ttsCache:           ttsPair,
+		pendingTouch:       make(map[string]pendingCacheTouch),
+		lastTouchSync:      make(map[string]time.Time),
+		knownCacheKeys:     make(map[[16]byte]uint16),
+		maxTTSCacheEntries: MaxTTSCacheEntries,
+	}
+	if err := s.loadKnownCacheKeys(ctx); err != nil {
+		_ = closePair(ctx, &ttsPair)
+		_ = closePair(ctx, &botsPair)
+		return nil, fmt.Errorf("store: load tts cache keys: %w", err)
+	}
+	return s, nil
 }
 
 func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error) (dbPair, error) {

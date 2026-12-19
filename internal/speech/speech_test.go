@@ -30,6 +30,10 @@ func TestMain(m *testing.M) {
 		runFakeOpenJTalkHelper()
 		return
 	}
+	if os.Getenv("TEST_VV_HELPER") == "1" {
+		runVoicevoxHelperProcess()
+		return
+	}
 	os.Exit(m.Run())
 }
 
@@ -790,4 +794,172 @@ func TestParseWAVMonoAndStereoValidation(t *testing.T) {
 	if pcm, err := ParsePCM48kMonoWAV(mono); err != nil || len(pcm) != 200 {
 		t.Fatalf("expected 200 bytes mono PCM, got len=%d err=%v", len(pcm), err)
 	}
+}
+
+func TestPipelineShutdownSkipsCallbacksAndJoinIfNotConnected(t *testing.T) {
+	ctx := context.Background()
+	p := NewPipeline(&blockingSynth{blob: makeDummyOpusLE32(1)}, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+
+	var closedCalls, leftCalls atomic.Int32
+	p.SetOnAllSessionsClosed(func(_ context.Context) { closedCalls.Add(1) })
+	p.SetOnSessionLeft(func(_ snowflake.ID) { leftCalls.Add(1) })
+
+	conn := &fakeVoiceConn{openCh: make(chan snowflake.ID, 4), closeCh: make(chan struct{}, 4)}
+	p.SetVoiceManager(&fakeVoiceMgr{conn: conn}, snowflake.ID(900))
+
+	ready := make(chan error, 1)
+	joined, err := p.JoinIfNotConnected(ctx, 1, 10, 100, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err })
+	if err != nil || !joined {
+		t.Fatalf("first JoinIfNotConnected failed: joined=%v err=%v", joined, err)
+	}
+	<-conn.openCh
+	<-ready
+
+	// Second JoinIfNotConnected on the same guild must NOT overwrite the existing session.
+	joined2, err := p.JoinIfNotConnected(ctx, 1, 20, 200, nil, nil)
+	if err != nil || joined2 {
+		t.Fatalf("expected duplicate JoinIfNotConnected skipped, got joined=%v err=%v", joined2, err)
+	}
+	if vc, tc, ok := p.MonitoredChannels(1); !ok || vc != 10 || tc != 100 {
+		t.Fatalf("existing session was modified: vc=%d tc=%d ok=%v", vc, tc, ok)
+	}
+
+	snaps := p.ActiveSessions()
+	if len(snaps) != 1 || snaps[0].GuildID != 1 || snaps[0].VoiceChannelID != 10 || snaps[0].TextChannelID != 100 {
+		t.Fatalf("unexpected ActiveSessions snapshot: %+v", snaps)
+	}
+
+	p.Shutdown(ctx)
+	<-conn.closeCh
+	if closedCalls.Load() != 0 || leftCalls.Load() != 0 {
+		t.Fatalf("Shutdown must NOT fire onAllSessionsClosed (%d) or onSessionLeft (%d)", closedCalls.Load(), leftCalls.Load())
+	}
+}
+
+type recordingProvider struct {
+	name   string
+	mu     sync.Mutex
+	speeds []float64
+	texts  []string
+	done   chan struct{}
+	target int
+}
+
+func (p *recordingProvider) Name() string { return p.name }
+func (p *recordingProvider) SynthesizeRaw(_ context.Context, req SynthesisRequest) ([]byte, error) {
+	p.mu.Lock()
+	p.speeds = append(p.speeds, req.SpeedScale)
+	p.texts = append(p.texts, req.Text)
+	n := len(p.speeds)
+	p.mu.Unlock()
+	if p.target > 0 && n == p.target && p.done != nil {
+		close(p.done)
+	}
+	return makeDummyOpusLE32(1), nil
+}
+
+func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
+	if got := BurstSpeedBoostMultiplier(0); got != 1.0 {
+		t.Fatalf("pending 0 = %v", got)
+	}
+	if got := BurstSpeedBoostMultiplier(1); got != 1.0 {
+		t.Fatalf("pending 1 = %v", got)
+	}
+	if got := BurstSpeedBoostMultiplier(2); got != 1.15 {
+		t.Fatalf("pending 2 = %v", got)
+	}
+	if got := BurstSpeedBoostMultiplier(3); got != 1.15 {
+		t.Fatalf("pending 3 = %v", got)
+	}
+	if got := BurstSpeedBoostMultiplier(4); got != 1.30 {
+		t.Fatalf("pending 4 = %v", got)
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	prov := &recordingProvider{name: ProviderOpenJTalk}
+	router := NewRouter(st, nil, nil, prov)
+
+	// Normal speed cache miss -> cached.
+	baseReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "キャッシュ済み", SpeedScale: 1.0, VolumePercent: 100}
+	if _, hit, err := router.Synthesize(ctx, baseReq); err != nil || hit {
+		t.Fatalf("seed cache: hit=%v err=%v", hit, err)
+	}
+	// Boosted request for already-cached text -> immediate cache HIT without invoking provider!
+	boostedHitReq := baseReq
+	boostedHitReq.SpeedBoostMultiplier = 1.30
+	if _, hit, err := router.Synthesize(ctx, boostedHitReq); err != nil || !hit {
+		t.Fatalf("expected cache hit at normal speed before boost: hit=%v err=%v", hit, err)
+	}
+	if len(prov.speeds) != 1 {
+		t.Fatalf("expected provider not called on cache hit, got %d calls", len(prov.speeds))
+	}
+
+	// Boosted cache miss -> synthesized at boosted speed AND NOT written to cache.
+	missReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "未キャッシュ", SpeedScale: 1.0, VolumePercent: 100, SpeedBoostMultiplier: 1.30}
+	if _, hit, err := router.Synthesize(ctx, missReq); err != nil || hit {
+		t.Fatalf("boosted miss failed: hit=%v err=%v", hit, err)
+	}
+	if math.Abs(prov.speeds[1]-1.30) > 1e-9 {
+		t.Fatalf("expected boosted speed 1.30, got %v", prov.speeds[1])
+	}
+	normalKey, _ := CacheKeyV3(missReq)
+	if cached, err := st.GetAudioCache(ctx, normalKey, time.Now()); err != nil || cached != nil {
+		t.Fatalf("boosted miss must NOT pollute cache, got entry=%+v err=%v", cached, err)
+	}
+
+	// Multi-chunk message evaluated once per message in runSessionWorker:
+	// with 4 remaining messages queued behind it, every chunk receives 1.30x (clamped at 2.00).
+	rec := &recordingProvider{name: ProviderOpenJTalk, done: make(chan struct{}), target: 2}
+	r2 := NewRouter(st, nil, nil, rec)
+	p := NewPipeline(r2, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	sess := &guildSession{
+		guildID: 1,
+		queue:   NewGuildQueue(MaxGuildQueueSize),
+		ctx:     ctx,
+		stream:  newSessionOpusProvider(),
+	}
+	_ = sess.queue.Push(UtteranceTask{
+		Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0, VolumePercent: 100},
+		Chunks:  []string{"チャンク1", "チャンク2"},
+	})
+	for i := 0; i < 4; i++ {
+		_ = sess.queue.Push(UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0, VolumePercent: 100},
+			Chunks:  []string{"待機"},
+		})
+	}
+	// Pop only the first task inside worker to verify both chunks share 1.30x even before other tasks drain.
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	go func() {
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			default:
+				_, _ = sess.stream.ProvideOpusFrame()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	go p.runSessionWorker(workerCtx, sess)
+	select {
+	case <-rec.done:
+	case <-time.After(2 * time.Second):
+		workerCancel()
+		t.Fatal("timed out waiting for multi-chunk boosted synthesis")
+	}
+	workerCancel()
+	rec.mu.Lock()
+	if len(rec.speeds) < 2 || math.Abs(rec.speeds[0]-1.30) > 1e-9 || math.Abs(rec.speeds[1]-1.30) > 1e-9 {
+		t.Fatalf("expected both chunks of message to use identical 1.30x boost, got %v", rec.speeds)
+	}
+	rec.mu.Unlock()
 }
