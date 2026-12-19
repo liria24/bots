@@ -1,10 +1,48 @@
 package vrcitemsbot
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/vrcitems"
 )
+
+type fakeChannelGetter struct {
+	channels map[snowflake.ID]discord.Channel
+}
+
+func (f *fakeChannelGetter) GetChannel(channelID snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	ch, ok := f.channels[channelID]
+	if !ok {
+		return nil, fmt.Errorf("missing channel %s", channelID)
+	}
+	return ch, nil
+}
+
+func TestValidateGuildNotificationChannelCrossGuild(t *testing.T) {
+	var foreignCh discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(`{"id":"200","guild_id":"999","type":0,"name":"other"}`), &foreignCh)
+	var ownCh discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(`{"id":"100","guild_id":"111","type":0,"name":"own"}`), &ownCh)
+
+	rc := &fakeChannelGetter{channels: map[snowflake.ID]discord.Channel{100: ownCh, 200: foreignCh}}
+	ctx := context.Background()
+
+	if err := validateGuildNotificationChannel(ctx, rc, 111, 200); err == nil {
+		t.Fatal("expected cross-guild channel rejected")
+	}
+	if err := validateGuildNotificationChannel(ctx, rc, 111, 0); err == nil {
+		t.Fatal("expected zero channel rejected")
+	}
+	if err := validateGuildNotificationChannel(ctx, rc, 111, 100); err != nil {
+		t.Fatalf("expected same-guild text channel accepted, got %v", err)
+	}
+}
 
 func TestVRCItemsCommandsGuildContextAndFormatting(t *testing.T) {
 	cmds := buildSlashCommands()
@@ -43,5 +81,43 @@ func TestVRCItemsCommandsGuildContextAndFormatting(t *testing.T) {
 	}
 	if got := formatComma(999); got != "999" {
 		t.Fatalf("expected 999, got %q", got)
+	}
+}
+
+type dummySource struct {
+	id   string
+	name string
+}
+
+func (d dummySource) ID() string                                                      { return d.id }
+func (d dummySource) DisplayName() string                                             { return d.name }
+func (d dummySource) BrandColor() int                                                 { return 0xFFFFFF }
+func (d dummySource) FetchPage(context.Context, int) (vrcitems.FetchPageResult, error) { return vrcitems.FetchPageResult{}, nil }
+
+func TestVRCItemsMultiSourceMapDrivenBot(t *testing.T) {
+	b := NewBot(Config{
+		Sources: []vrcitems.ItemSource{
+			dummySource{id: "jinxxy", name: "Jinxxy"},
+			dummySource{id: "booth", name: "BOOTH"},
+		},
+	}, nil, nil, nil, nil, nil)
+
+	if b.defaultSourceID() != "jinxxy" {
+		t.Fatalf("expected first registered source jinxxy, got %s", b.defaultSourceID())
+	}
+	ids := b.sourceIDs()
+	if len(ids) != 2 || ids[0] != "jinxxy" || ids[1] != "booth" {
+		t.Fatalf("unexpected sourceIDs: %+v", ids)
+	}
+
+	cmds := buildSlashCommandsForSources(b.sources)
+	for _, cmd := range cmds {
+		sc := cmd.(discord.SlashCommandCreate)
+		if sc.Name == "check" {
+			opt := sc.Options[0].(discord.ApplicationCommandOptionString)
+			if len(opt.Choices) != 2 || opt.Choices[0].Value != "jinxxy" || opt.Choices[1].Value != "booth" {
+				t.Fatalf("unexpected /check source choices: %+v", opt.Choices)
+			}
+		}
 	}
 }

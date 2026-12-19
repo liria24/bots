@@ -14,6 +14,8 @@ import (
 	"github.com/liria24/bots/internal/platform/services"
 )
 
+const maxEmbedTotalRunes = 6000
+
 var topicPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // NotificationField represents an Embed field in a notification payload.
@@ -96,16 +98,79 @@ func NormalizeAndValidatePayload(p NotificationPayload, profile services.Service
 		})
 	}
 	p.Fields = cleanedFields
-	return p, nil
+	return enforceEmbedBudget(profile, p), nil
+}
+
+func embedDisplayAndFooter(profile services.ServiceProfile, topic string) (string, string) {
+	displayName := strings.TrimSpace(profile.DisplayName)
+	if displayName == "" {
+		displayName = profile.ServiceID
+	}
+	displayName = truncateRunes(displayName, 256)
+	footerText := truncateRunes(fmt.Sprintf("service: %s • topic: %s", profile.ServiceID, topic), 2048)
+	return displayName, footerText
+}
+
+func enforceEmbedBudget(profile services.ServiceProfile, p NotificationPayload) NotificationPayload {
+	displayName, footerText := embedDisplayAndFooter(profile, p.Topic)
+	budget := maxEmbedTotalRunes - utf8.RuneCountInString(displayName) - utf8.RuneCountInString(footerText)
+	if budget < 0 {
+		budget = 0
+	}
+
+	titleCap := 256
+	if budget < titleCap {
+		titleCap = max(1, budget)
+	}
+	p.Title = truncateRunes(p.Title, titleCap)
+	budget -= utf8.RuneCountInString(p.Title)
+	if budget < 0 {
+		budget = 0
+	}
+
+	bodyCap := 4000
+	if budget < bodyCap {
+		bodyCap = budget
+	}
+	if bodyCap == 0 {
+		p.Body = ""
+	} else {
+		p.Body = truncateRunes(p.Body, bodyCap)
+	}
+	budget -= utf8.RuneCountInString(p.Body)
+	if budget < 0 {
+		budget = 0
+	}
+
+	if len(p.Fields) > 0 {
+		kept := make([]NotificationField, 0, len(p.Fields))
+		for _, f := range p.Fields {
+			nameLen := utf8.RuneCountInString(f.Name)
+			valLen := utf8.RuneCountInString(f.Value)
+			if nameLen+1 > budget {
+				break
+			}
+			if nameLen+valLen <= budget {
+				kept = append(kept, f)
+				budget -= nameLen + valLen
+				continue
+			}
+			f.Value = truncateRunes(f.Value, budget-nameLen)
+			if f.Value != "" {
+				kept = append(kept, f)
+			}
+			break
+		}
+		p.Fields = kept
+	}
+	return p
 }
 
 // StampMessage builds a source-stamped Discord message with `[DisplayName]` content prefix
 // for OS push notifications, forced Embed Author/Color/Footer, and webhook persona metadata.
 func StampMessage(profile services.ServiceProfile, p NotificationPayload) StampedMessage {
-	displayName := profile.DisplayName
-	if displayName == "" {
-		displayName = profile.ServiceID
-	}
+	p = enforceEmbedBudget(profile, p)
+	displayName, footerText := embedDisplayAndFooter(profile, p.Topic)
 
 	severityTag := ""
 	color := profile.BrandColor
@@ -137,7 +202,7 @@ func StampMessage(profile services.ServiceProfile, p NotificationPayload) Stampe
 		WithTitle(p.Title).
 		WithColor(color).
 		WithAuthor(displayName, profile.URL, profile.IconURL).
-		WithFooter(fmt.Sprintf("service: %s • topic: %s", profile.ServiceID, p.Topic), profile.IconURL).
+		WithFooter(footerText, profile.IconURL).
 		WithTimestamp(ts)
 
 	if p.Body != "" {

@@ -210,6 +210,15 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 		t.Fatalf("expected rev 4 ignored_stale, got %d %s", recAdm4.Code, recAdm4.Body.String())
 	}
 
+	// Missing/null admins field must be rejected with 400.
+	reqAdmMissing := httptest.NewRequest(http.MethodPut, "/v1/service/admins", strings.NewReader(`{"revision":6}`))
+	reqAdmMissing.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-adm-missing"))
+	recAdmMissing := httptest.NewRecorder()
+	handler.ServeHTTP(recAdmMissing, reqAdmMissing)
+	if recAdmMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when admins field is omitted, got %d (%s)", recAdmMissing.Code, recAdmMissing.Body.String())
+	}
+
 	// 6. GET /install/vrc-items sets state cookie + redirects, callback verifies CSRF & cleans webhook.
 	reqInst := httptest.NewRequest(http.MethodGet, "/install/vrc-items", nil)
 	recInst := httptest.NewRecorder()
@@ -235,5 +244,16 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 	}
 	if len(fakeRest.deletedWebhooks) != 1 || fakeRest.deletedWebhooks[0] != "888:wh-tok" {
 		t.Fatalf("expected incoming webhook deleted on callback, got %+v", fakeRest.deletedWebhooks)
+	}
+
+	// 7. POST /v1/notify returns 503 Service Unavailable once dispatcher has shut down.
+	sCtx := t.Context()
+	disp.Shutdown(sCtx)
+	reqAfterShutdown := httptest.NewRequest(http.MethodPost, "/v1/notify", strings.NewReader(`{"topic":"feedback","title":"After"}`))
+	reqAfterShutdown.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-notify-after"))
+	recAfterShutdown := httptest.NewRecorder()
+	handler.ServeHTTP(recAfterShutdown, reqAfterShutdown)
+	if recAfterShutdown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after dispatcher shutdown, got %d (%s)", recAfterShutdown.Code, recAfterShutdown.Body.String())
 	}
 }

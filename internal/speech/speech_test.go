@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,12 +24,21 @@ import (
 
 type fakeVoiceConn struct {
 	voice.Conn
-	openCh  chan snowflake.ID
-	closeCh chan struct{}
+	openCh      chan snowflake.ID
+	closeCh     chan struct{}
+	openGate    chan struct{}
+	openErr     error
+	providerSeq atomic.Int32
 }
 
 func (f *fakeVoiceConn) Open(_ context.Context, channelID snowflake.ID, _, _ bool) error {
+	if f.openErr != nil {
+		return f.openErr
+	}
 	f.openCh <- channelID
+	if f.openGate != nil {
+		<-f.openGate
+	}
 	return nil
 }
 
@@ -36,13 +46,23 @@ func (f *fakeVoiceConn) Close(_ context.Context) {
 	f.closeCh <- struct{}{}
 }
 
-type fakeVoiceMgr struct {
-	conn *fakeVoiceConn
+func (f *fakeVoiceConn) SetOpusFrameProvider(_ voice.OpusFrameProvider) {
+	f.providerSeq.Add(1)
 }
 
-func (m *fakeVoiceMgr) CreateConn(_ snowflake.ID) voice.Conn { return m.conn }
-func (m *fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn    { return m.conn }
-func (m *fakeVoiceMgr) Close(_ context.Context)              {}
+type fakeVoiceMgr struct {
+	conn     *fakeVoiceConn
+	createFn func(guildID snowflake.ID) voice.Conn
+}
+
+func (m *fakeVoiceMgr) CreateConn(guildID snowflake.ID) voice.Conn {
+	if m.createFn != nil {
+		return m.createFn(guildID)
+	}
+	return m.conn
+}
+func (m *fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn { return m.conn }
+func (m *fakeVoiceMgr) Close(_ context.Context)           {}
 
 type fakeOpusEncoder struct{}
 
@@ -545,5 +565,349 @@ func TestSynthesizeVolumeScalingAndCacheIsolation(t *testing.T) {
 	}
 	if synthCalls.Load() != 2 {
 		t.Fatalf("cache hit must not call /synthesis, got %d", synthCalls.Load())
+	}
+}
+
+func TestSanitizeDiscordSpoilerLinksEmojiAndDictionaryAndChunkCap(t *testing.T) {
+	raw := "> ## **重要** ||ネタバレ https://secret.example|| [公式サイト](https://example.com) <:super_zunda:123> ~~取消~~"
+	got := SanitizeDiscordText(raw)
+	want := "重要 伏せ字 公式サイト super zunda 取消"
+	if got != want {
+		t.Fatalf("SanitizeDiscordText(%q) = %q, want %q", raw, got, want)
+	}
+
+	if err := ValidateDictPattern("", false); err == nil {
+		t.Fatal("expected empty dict pattern rejected")
+	}
+	if err := ValidateDictPattern(".*", true); err == nil {
+		t.Fatal("expected empty-matching regex rejected")
+	}
+	if err := ValidateDictPattern("[invalid", true); err == nil {
+		t.Fatal("expected invalid regex rejected")
+	}
+
+	rules := []DictRule{
+		{Pattern: "VRChat", Reading: "ブイアールチャット"},
+		{Pattern: "VRC", Reading: "ブイアールシー"},
+		{Pattern: `(?i)w{2,}`, Reading: "わらわら", IsRegex: true},
+	}
+	chunks := ChunkTextWithDictionary("VRChat楽しいwww VRC最高", DefaultMaxChunkRunes, rules)
+	if len(chunks) != 1 || chunks[0] != "ブイアールチャット楽しいわらわら ブイアールシー最高" {
+		t.Fatalf("unexpected dictionary chunk output: %+v", chunks)
+	}
+
+	many := make([]string, 8)
+	for i := range many {
+		many[i] = strings.Repeat("あ", HardMaxChunkRunes)
+	}
+	capped := CapMessageChunks(many, DefaultMaxMessageChunks)
+	if len(capped) != DefaultMaxMessageChunks {
+		t.Fatalf("expected %d capped chunks, got %d", DefaultMaxMessageChunks, len(capped))
+	}
+	last := capped[len(capped)-1]
+	if !strings.HasSuffix(last, "以下省略") || utf8.RuneCountInString(last) > HardMaxChunkRunes {
+		t.Fatalf("unexpected capped final chunk: len=%d %q", utf8.RuneCountInString(last), last)
+	}
+}
+
+type fakeInspector struct {
+	stageChannels map[snowflake.ID]bool
+	memberCounts  map[snowflake.ID]int
+}
+
+func (f *fakeInspector) IsStageChannel(channelID snowflake.ID) bool {
+	return f.stageChannels[channelID]
+}
+
+func (f *fakeInspector) NonBotMemberCount(_ snowflake.ID, channelID snowflake.ID) (int, bool) {
+	c, ok := f.memberCounts[channelID]
+	return c, ok
+}
+
+type blockingSynth struct {
+	started   chan struct{}
+	cancelled chan struct{}
+	blob      []byte
+}
+
+func (b *blockingSynth) Synthesize(ctx context.Context, _ string, _ int, _ float64, _ int) ([]byte, bool, error) {
+	if b.started != nil {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		close(b.cancelled)
+		return nil, false, ctx.Err()
+	}
+	return b.blob, false, nil
+}
+
+func TestPipelineRejoinForcedMoveTransientNilStageAndSkip(t *testing.T) {
+	ctx := context.Background()
+	blob, _ := (&fakeOpusEncoder{}).EncodePCM48kStereo([]byte{1, 2, 3, 4})
+	p := NewPipeline(&blockingSynth{blob: blob}, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+
+	conn := &fakeVoiceConn{
+		openCh:  make(chan snowflake.ID, 8),
+		closeCh: make(chan struct{}, 8),
+	}
+	mgr := &fakeVoiceMgr{conn: conn}
+	botID := snowflake.ID(900)
+	p.SetVoiceManager(mgr, botID)
+
+	guildID := snowflake.ID(1)
+	vc1 := snowflake.ID(10)
+	vc2 := snowflake.ID(20)
+	vcStage := snowflake.ID(30)
+	tc1 := snowflake.ID(100)
+	tc2 := snowflake.ID(200)
+
+	ins := &fakeInspector{
+		stageChannels: map[snowflake.ID]bool{vcStage: true},
+		memberCounts:  map[snowflake.ID]int{vc1: 1, vc2: 2, vcStage: 1},
+	}
+	p.SetInspector(ins)
+
+	// 1. Join vc1 monitoring tc1.
+	ready1 := make(chan error, 1)
+	if err := p.Join(ctx, guildID, vc1, tc1, nil, func(err error) { ready1 <- err }); err != nil {
+		t.Fatalf("Join 1: %v", err)
+	}
+	<-conn.openCh
+	if err := <-ready1; err != nil {
+		t.Fatalf("ready 1: %v", err)
+	}
+	if conn.providerSeq.Load() != 1 {
+		t.Fatalf("expected SetOpusFrameProvider called once per conn, got %d", conn.providerSeq.Load())
+	}
+
+	// 2. Re-join SAME VC with new text channel -> immediate update, zero Close/Open.
+	ready2 := make(chan error, 1)
+	if err := p.Join(ctx, guildID, vc1, tc2, nil, func(err error) { ready2 <- err }); err != nil {
+		t.Fatalf("Join same VC: %v", err)
+	}
+	if err := <-ready2; err != nil {
+		t.Fatalf("ready same VC: %v", err)
+	}
+	select {
+	case <-conn.openCh:
+		t.Fatal("same-VC rejoin must not reopen voice conn")
+	case <-conn.closeCh:
+		t.Fatal("same-VC rejoin must not close voice conn")
+	default:
+	}
+	if _, gotTC, ok := p.MonitoredChannels(guildID); !ok || gotTC != tc2 {
+		t.Fatalf("expected monitored text channel updated to %s, got %s (ok=%v)", tc2, gotTC, ok)
+	}
+
+	// 3. Forced move to vc2 + transient ChannelID==nil emitted while closing/reopening -> must NOT tear down!
+	moveGate := make(chan struct{})
+	conn.openGate = moveGate
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vc2}, true)
+	<-conn.closeCh
+	if ch := <-conn.openCh; ch != vc2 {
+		t.Fatalf("expected reopen on vc2, got %s", ch)
+	}
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: nil}, true)
+	close(moveGate)
+	// Wait for move completion to attach the new stream provider before resetting openGate.
+	deadline := time.Now().Add(time.Second)
+	for conn.providerSeq.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	conn.openGate = nil
+	if conn.providerSeq.Load() != 2 {
+		t.Fatalf("expected SetOpusFrameProvider called once on reopened conn (total 2), got %d", conn.providerSeq.Load())
+	}
+	if gotVC, _, ok := p.MonitoredChannels(guildID); !ok || gotVC != vc2 {
+		t.Fatalf("transient nil VoiceStateUpdate broke forced move: vc=%s ok=%v", gotVC, ok)
+	}
+
+	// 4. Other member update in vc2 where inspector reports 2 members -> must NOT auto-leave!
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: snowflake.ID(777), ChannelID: nil}, false)
+	if _, _, ok := p.MonitoredChannels(guildID); !ok {
+		t.Fatal("must not auto-leave vc2 when inspector reports 2 non-bot members")
+	}
+
+	// 5. Enqueue multi-chunk message uses 1 queue entry; auto_read_text_in_voice toggle works.
+	p.SetAutoReadVCChat(guildID, false)
+	if p.ShouldReadChannel(guildID, vc2) {
+		t.Fatal("expected VC chat disabled when auto_read_text_in_voice=false")
+	}
+	p.SetAutoReadVCChat(guildID, true)
+	if !p.ShouldReadChannel(guildID, vc2) {
+		t.Fatal("expected VC chat enabled when auto_read_text_in_voice=true")
+	}
+
+	// 6. Forced move to Stage channel auto-leaves immediately.
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vcStage}, true)
+	<-conn.closeCh
+	if _, _, ok := p.MonitoredChannels(guildID); ok {
+		t.Fatal("expected auto-leave when moved to Stage channel")
+	}
+
+	// 7. Skip cancels in-flight synthesis immediately.
+	bs := &blockingSynth{
+		started:   make(chan struct{}, 1),
+		cancelled: make(chan struct{}),
+	}
+	pSkip := NewPipeline(bs, nil)
+	conn2 := &fakeVoiceConn{openCh: make(chan snowflake.ID, 4), closeCh: make(chan struct{}, 4)}
+	pSkip.SetVoiceManager(&fakeVoiceMgr{conn: conn2}, botID)
+	rSkip := make(chan error, 1)
+	_ = pSkip.Join(ctx, guildID, vc1, tc1, map[snowflake.ID]struct{}{500: {}}, func(err error) { rSkip <- err })
+	<-conn2.openCh
+	<-rSkip
+	if _, err := pSkip.EnqueueText(guildID, tc1, "テスト読み上げ", 3, 1.0, 100, 90); err != nil {
+		t.Fatalf("EnqueueText: %v", err)
+	}
+	<-bs.started
+	if !pSkip.Skip(guildID) {
+		t.Fatal("expected Skip to return true")
+	}
+	select {
+	case <-bs.cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("expected /skip to cancel in-flight Synthesize immediately")
+	}
+	pSkip.Shutdown(context.Background())
+}
+
+func TestWakeupGateDecoupledCallerCancelAndSynthesis503Recovery(t *testing.T) {
+	var versionCalls atomic.Int32
+	var synthMode atomic.Int32
+	wav := makeTestWAV48kStereo(64)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			n := versionCalls.Add(1)
+			if n == 1 {
+				time.Sleep(40 * time.Millisecond)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.25.1"`))
+		case "/audio_query":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"speedScale":1.0}`))
+		case "/synthesis":
+			if synthMode.CompareAndSwap(1, 0) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("sleeping"))
+				return
+			}
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wav)
+		}
+	}))
+	defer srv.Close()
+
+	gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel1()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() { errCh1 <- gate.EnsureAwake(ctx1) }()
+	go func() { errCh2 <- gate.EnsureAwake(ctx2) }()
+
+	if err1 := <-errCh1; !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("expected caller 1 deadline exceeded, got %v", err1)
+	}
+	if err2 := <-errCh2; err2 != nil {
+		t.Fatalf("expected caller 2 to succeed despite caller 1 cancellation, got %v", err2)
+	}
+
+	// /synthesis 503 marks possibly sleeping and recovers automatically.
+	vv := NewVoicevoxClient(srv.URL, gate, nil, nil, WithOpusEncoder(&fakeOpusEncoder{}))
+	synthMode.Store(1)
+	if _, _, err := vv.Synthesize(context.Background(), "テスト", 3, 1.0, 100); err != nil {
+		t.Fatalf("expected /synthesis 503 recovery, got %v", err)
+	}
+}
+
+func TestWakeupGateRefCountCancelsWhenAllWaitersLeave(t *testing.T) {
+	var blocking atomic.Bool
+	blocking.Store(true)
+	var versionAttempts atomic.Int32
+	probeStarted := make(chan struct{}, 4)
+	probeCanceled := make(chan struct{})
+	var closeCancelOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		versionAttempts.Add(1)
+		if blocking.Load() {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			closeCancelOnce.Do(func() {
+				close(probeCanceled)
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`"0.25.1"`))
+	}))
+	defer srv.Close()
+
+	gate := NewWakeupGate(srv.URL, nil, WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, 5*time.Second))
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() { errCh1 <- gate.EnsureAwake(ctx1) }()
+	go func() { errCh2 <- gate.EnsureAwake(ctx2) }()
+
+	// Wait until the shared /version probe is actively blocking.
+	<-probeStarted
+
+	// 1. Cancel caller 1 -> caller 2 keeps the shared probe alive!
+	cancel1()
+	if err1 := <-errCh1; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected caller 1 context.Canceled, got %v", err1)
+	}
+	select {
+	case <-probeCanceled:
+		t.Fatal("shared probe must NOT cancel while caller 2 is still waiting")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 2. Cancel caller 2 (last waiter leaves) -> shared probe cancels immediately!
+	cancel2()
+	if err2 := <-errCh2; !errors.Is(err2, context.Canceled) {
+		t.Fatalf("expected caller 2 context.Canceled, got %v", err2)
+	}
+	select {
+	case <-probeCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected shared probeCtx cancelled promptly when all waiters left")
+	}
+
+	// Wait briefly to verify no stray backoff retries occur after cancellation.
+	attemptsAfterCancel := versionAttempts.Load()
+	time.Sleep(30 * time.Millisecond)
+	if versionAttempts.Load() != attemptsAfterCancel {
+		t.Fatalf("expected no further /version retries after all waiters left (%d -> %d)", attemptsAfterCancel, versionAttempts.Load())
+	}
+
+	// 3. Subsequent caller starts a fresh flight and succeeds.
+	blocking.Store(false)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	if err := gate.EnsureAwake(ctx3); err != nil {
+		t.Fatalf("expected fresh flight to succeed, got %v", err)
 	}
 }

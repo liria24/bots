@@ -114,3 +114,45 @@ func TestBoothZeroResultsSilentFailureInput(t *testing.T) {
 		t.Fatalf("expected 0 items, got %d", len(res.Items))
 	}
 }
+
+func TestBoothShortTitlesOmittedTagsAndSafeURLs(t *testing.T) {
+	htmlInput := `<!DOCTYPE html>
+<html><body><ul>
+  <li class="item-card" data-product-id="700001">
+    <div class="badge-wrapper">
+      <div class="item-card__title">
+        <a class="item-card__title-anchor" href="/ja/items/700001">桔梗</a>
+      </div>
+      <div class="price">¥ 5,000
+      <!-- omitted closing div for .price and .badge-wrapper! -->
+  </li>
+  <li class="item-card" data-product-id="700002">
+    <div class="item-card__title">
+      <a class="item-card__title-anchor" href="/ja/items/700002">森羅</a>
+    </div>
+    <div class="price">¥ 0</div>
+    <a class="item-card__shop-name-anchor" href="https://shop2.booth.pm/">
+      <div class="item-card__shop-name">Shop2</div>
+    </a>
+  </li>
+  <li class="item-card" data-product-id="700003">
+    <div class="item-card__title">
+      <a class="item-card__title-anchor" href="javascript:alert(1)">Evil Link</a>
+    </div>
+  </li>
+</ul></body></html>`
+
+	res, err := ParseStream(bytes.NewBufferString(htmlInput), DefaultBaseURL, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("expected 2 valid items (1-2 char titles preserved, javascript URL rejected), got %d: %+v", len(res.Items), res.Items)
+	}
+	if res.Items[0].Title != "桔梗" || res.Items[0].IsAdult {
+		t.Fatalf("unexpected item 0 (short title + badge-wrapper should not mark adult): %+v", res.Items[0])
+	}
+	if res.Items[1].ExternalID != "700002" || res.Items[1].Title != "森羅" {
+		t.Fatalf("omitted closing tags in item 1 broke item 2 parsing: %+v", res.Items[1])
+	}
+}

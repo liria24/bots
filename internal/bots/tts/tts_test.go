@@ -1,9 +1,11 @@
 package tts
 
 import (
+	"context"
 	"testing"
 
 	"github.com/disgoorg/disgo/discord"
+	"github.com/liria24/bots/internal/platform/store"
 )
 
 func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
@@ -12,8 +14,8 @@ func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
 	}
 
 	cmds := buildSlashCommands()
-	if len(cmds) != 7 {
-		t.Fatalf("expected 7 commands (/join, /leave, /skip, /voice, /speed, /volume, /help), got %d", len(cmds))
+	if len(cmds) != 9 {
+		t.Fatalf("expected 9 commands (/join, /leave, /skip, /voice, /speed, /volume, /dict, /vcchat, /help), got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
@@ -23,6 +25,8 @@ func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
 		"voice":  false,
 		"speed":  false,
 		"volume": false,
+		"dict":   false,
+		"vcchat": false,
 		"help":   false,
 	}
 	var voiceCmd *discord.SlashCommandCreate
@@ -86,5 +90,42 @@ func TestTTSCommandsGuildLockedAndFourZundamonStyles(t *testing.T) {
 	}
 	if volOpt.MinValue == nil || *volOpt.MinValue != 10 || volOpt.MaxValue == nil || *volOpt.MaxValue != 200 {
 		t.Fatalf("unexpected volume bounds: min=%v max=%v", volOpt.MinValue, volOpt.MaxValue)
+	}
+}
+
+func TestBotDictionaryCacheLoadAndInvalidate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot("", "", st, nil, nil)
+	if err := st.UpsertTTSDictionaryEntry(ctx, store.TTSDictionaryEntry{
+		GuildID: "g1",
+		Pattern: "VRC",
+		Reading: "ブイアールシー",
+	}); err != nil {
+		t.Fatalf("UpsertTTSDictionaryEntry: %v", err)
+	}
+
+	rules := b.getGuildDictRules(ctx, "g1")
+	if len(rules) != 1 || rules[0].Reading != "ブイアールシー" {
+		t.Fatalf("unexpected initial dict rules: %+v", rules)
+	}
+
+	_ = st.UpsertTTSDictionaryEntry(ctx, store.TTSDictionaryEntry{
+		GuildID: "g1",
+		Pattern: "草",
+		Reading: "くさ",
+	})
+	// Still cached until invalidated.
+	if cached := b.getGuildDictRules(ctx, "g1"); len(cached) != 1 {
+		t.Fatalf("expected cached length 1, got %d", len(cached))
+	}
+	b.invalidateGuildDict("g1")
+	if refreshed := b.getGuildDictRules(ctx, "g1"); len(refreshed) != 2 {
+		t.Fatalf("expected refreshed length 2 after invalidate, got %d", len(refreshed))
 	}
 }

@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	DefaultBaseURL   = "https://booth.pm"
-	vrchatItemsPath  = "/ja/items?tags%5B%5D=VRChat&sort=new"
-	boothBrandColor  = 0xFC4D50
-	defaultUserAgent = "liria-bots/1.0 (+https://github.com/liria24/bots)"
+	DefaultBaseURL    = "https://booth.pm"
+	vrchatItemsPath   = "/ja/items?tags%5B%5D=VRChat&sort=new"
+	boothBrandColor   = 0xFC4D50
+	defaultUserAgent  = "liria-bots/1.0 (+https://github.com/liria24/bots)"
+	maxBoothHTMLBytes = 16 * 1024 * 1024
 )
 
 var (
@@ -115,7 +116,10 @@ func (s *Source) FetchPage(ctx context.Context, page int) (vrcitems.FetchPageRes
 	if err != nil {
 		return vrcitems.FetchPageResult{}, fmt.Errorf("booth http get: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return vrcitems.FetchPageResult{}, fmt.Errorf("booth returned HTTP %d", resp.StatusCode)
@@ -130,6 +134,7 @@ func (s *Source) FetchPage(ctx context.Context, page int) (vrcitems.FetchPageRes
 		defer gz.Close()
 		reader = gz
 	}
+	reader = io.LimitReader(reader, maxBoothHTMLBytes)
 
 	return ParseStream(reader, s.baseURL, s.nowFn().UTC())
 }
@@ -153,9 +158,9 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 		countTagName  string
 		countBuf      strings.Builder
 
-		// Current item card state
+		// Current item card state (tag stack handles omitted HTML5 closing tags safely)
 		inCard        bool
-		cardDepth     int
+		cardTags      = make([]string, 0, 16)
 		cur           vrcitems.CatalogItem
 		captureTarget string // "title", "price", "shop", "badge"
 		captureDepth  int
@@ -182,8 +187,8 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				cur.ShopName = text
 			}
 		case "badge":
-			lower := strings.ToLower(text)
-			if strings.Contains(lower, "r-18") || strings.Contains(lower, "r18") || strings.Contains(text, "18禁") {
+			norm := normalizeBadgeText(text)
+			if strings.Contains(norm, "r-18") || strings.Contains(norm, "r18") || strings.Contains(norm, "18禁") || strings.Contains(norm, "成人向け") {
 				cur.IsAdult = true
 			}
 		}
@@ -196,7 +201,11 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 		if captureTarget != "" {
 			flushCapture()
 		}
-		if cur.ExternalID != "" && cur.URL != "" && utf8.RuneCountInString(cur.Title) >= 3 {
+		if cur.ShopURL != "" && !isValidHTTPURL(cur.ShopURL) {
+			cur.ShopURL = ""
+			cur.ShopID = ""
+		}
+		if cur.ExternalID != "" && isValidHTTPURL(cur.URL) && utf8.RuneCountInString(cur.Title) >= 1 {
 			if _, dup := seenIDs[cur.ExternalID]; !dup {
 				seenIDs[cur.ExternalID] = struct{}{}
 				cur.Title = truncateRunes(cur.Title, 256)
@@ -211,7 +220,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 			}
 		}
 		inCard = false
-		cardDepth = 0
+		cardTags = cardTags[:0]
 		cur = vrcitems.CatalogItem{}
 	}
 
@@ -245,33 +254,43 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				countTagDepth++
 			}
 
-			if !inCard {
-				if tag == "li" && hasClass(attrMap(t.Attr), "item-card") {
-					attrs := attrMap(t.Attr)
-					productID := strings.TrimSpace(attrs["data-product-id"])
-					if productID != "" {
-						inCard = true
-						cardDepth = 1
-						cur = vrcitems.CatalogItem{
-							SourceID:   "booth",
-							ExternalID: productID,
-						}
-						if adult := strings.ToLower(strings.TrimSpace(attrs["data-product-adult"])); adult == "true" || adult == "1" {
-							cur.IsAdult = true
-						}
+			var attrs map[string]string
+			if tag == "li" || inCard {
+				attrs = attrMap(t.Attr)
+			}
+
+			// A new item-card <li> always closes any preceding unclosed card cleanly so omitted closing tags
+			// never swallow subsequent items on the page.
+			if tag == "li" && hasClass(attrs, "item-card") {
+				if inCard {
+					finishCard()
+				}
+				productID := strings.TrimSpace(attrs["data-product-id"])
+				if productID != "" {
+					inCard = true
+					cardTags = append(cardTags[:0], "li")
+					cur = vrcitems.CatalogItem{
+						SourceID:   "booth",
+						ExternalID: productID,
+					}
+					if adult := strings.ToLower(strings.TrimSpace(attrs["data-product-adult"])); adult == "true" || adult == "1" {
+						cur.IsAdult = true
 					}
 				}
 				continue
 			}
 
-			// Inside item card
-			if !isSelfClosing {
-				cardDepth++
+			if !inCard {
+				continue
 			}
-			attrs := attrMap(t.Attr)
+
+			if !isSelfClosing {
+				cardTags = append(cardTags, tag)
+			}
+			depth := len(cardTags)
 			classes := attrs["class"]
 
-			if hasAnyClass(classes, "item-card__badge--adult", "r18", "adult-badge") {
+			if hasAnyClass(classes, "item-card__badge--adult", "r18", "r18-badge", "adult-badge") {
 				cur.IsAdult = true
 			}
 
@@ -281,31 +300,46 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				}
 			}
 
-			if !isSelfClosing && captureTarget == "" {
+			if !isSelfClosing {
 				switch {
 				case hasAnyClass(classes, "item-card__title-anchor--multiline", "item-card__title-anchor"):
+					if captureTarget != "" {
+						flushCapture()
+					}
 					if href := strings.TrimSpace(attrs["href"]); href != "" {
 						cur.URL = resolveBoothURL(baseURL, href)
 					}
 					captureTarget = "title"
-					captureDepth = cardDepth
+					captureDepth = depth
 					captureBuf.Reset()
 				case hasClass(classes, "price") || (hasClass(classes, "u-tpg-caption2") && hasClass(classes, "text-primary400")):
+					if captureTarget != "" {
+						flushCapture()
+					}
 					captureTarget = "price"
-					captureDepth = cardDepth
+					captureDepth = depth
 					captureBuf.Reset()
 				case hasClass(classes, "item-card__shop-name-anchor"):
+					if captureTarget != "" {
+						flushCapture()
+					}
 					if href := strings.TrimSpace(attrs["href"]); href != "" {
 						cur.ShopURL = resolveBoothURL(baseURL, href)
 						cur.ShopID = extractShopID(cur.ShopURL)
 					}
 				case hasClass(classes, "item-card__shop-name"):
+					if captureTarget != "" {
+						flushCapture()
+					}
 					captureTarget = "shop"
-					captureDepth = cardDepth
+					captureDepth = depth
 					captureBuf.Reset()
-				case strings.Contains(strings.ToLower(classes), "badge"):
+				case isAdultBadgeClass(classes):
+					if captureTarget != "" {
+						flushCapture()
+					}
 					captureTarget = "badge"
-					captureDepth = cardDepth
+					captureDepth = depth
 					captureBuf.Reset()
 				}
 			}
@@ -342,12 +376,17 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 			if !inCard {
 				continue
 			}
-			if captureTarget != "" && cardDepth == captureDepth {
-				flushCapture()
-			}
-			cardDepth--
-			if cardDepth <= 0 {
-				finishCard()
+			for i := len(cardTags) - 1; i >= 0; i-- {
+				if cardTags[i] == tag {
+					if captureTarget != "" && captureDepth > i {
+						flushCapture()
+					}
+					cardTags = cardTags[:i]
+					if len(cardTags) == 0 {
+						finishCard()
+					}
+					break
+				}
 			}
 		}
 	}
@@ -421,21 +460,73 @@ func extractThumbnailURL(attrs map[string]string, baseURL string) string {
 	return ""
 }
 
+func isAdultBadgeClass(classes string) bool {
+	for _, f := range strings.Fields(strings.ToLower(classes)) {
+		if f == "badge" || f == "item-card__badge" || f == "item-card__badge--adult" ||
+			f == "adult-badge" || f == "r18" || f == "r18-badge" ||
+			strings.HasPrefix(f, "badge--") || strings.HasSuffix(f, "__badge") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeBadgeText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			r -= 0xFEE0
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteRune(r)
+		case r == '‐' || r == '‑' || r == '‒' || r == '–' || r == '—' || r == '―' || r == '−':
+			b.WriteByte('-')
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func resolveBoothURL(baseURL, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	if strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://") {
-		return raw
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if ref.Scheme != "" {
+		if !strings.EqualFold(ref.Scheme, "http") && !strings.EqualFold(ref.Scheme, "https") {
+			return ""
+		}
+		if ref.Host == "" {
+			return ""
+		}
+		return ref.String()
 	}
 	if strings.HasPrefix(raw, "//") {
-		return "https:" + raw
+		resolved := "https:" + raw
+		if isValidHTTPURL(resolved) {
+			return resolved
+		}
+		return ""
 	}
-	if strings.HasPrefix(raw, "/") {
-		return baseURL + raw
+	base, err := url.Parse(baseURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return ""
 	}
-	return baseURL + "/" + raw
+	resolved := base.ResolveReference(ref).String()
+	if !isValidHTTPURL(resolved) {
+		return ""
+	}
+	return resolved
 }
 
 func isValidHTTPURL(raw string) bool {

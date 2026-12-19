@@ -30,8 +30,9 @@ const (
 // Authorizer enforces two-tier RBAC combining Discord Application Owner / Team
 // membership with monotonically fenced service admin snapshots in SQLite.
 type Authorizer struct {
-	store *store.Store
-	nowFn func() time.Time
+	store        *store.Store
+	nowFn        func() time.Time
+	staticOwners map[snowflake.ID]struct{}
 
 	mu     sync.RWMutex
 	owners map[snowflake.ID]struct{}
@@ -42,20 +43,24 @@ func NewAuthorizer(st *store.Store, fallbackOwners []snowflake.ID, nowFn func() 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	staticOwners := make(map[snowflake.ID]struct{}, len(fallbackOwners))
 	owners := make(map[snowflake.ID]struct{}, len(fallbackOwners))
 	for _, id := range fallbackOwners {
 		if id != 0 {
+			staticOwners[id] = struct{}{}
 			owners[id] = struct{}{}
 		}
 	}
 	return &Authorizer{
-		store:  st,
-		nowFn:  nowFn,
-		owners: owners,
+		store:        st,
+		nowFn:        nowFn,
+		staticOwners: staticOwners,
+		owners:       owners,
 	}
 }
 
-// SyncApplication refreshes Tier 1 Owners from the Discord Application's Owner and accepted Team members.
+// SyncApplication refreshes Tier 1 Owners from static fallback owners, the Discord Application's Owner,
+// and accepted Team owners/admins (explicitly excluding developer and read_only team members).
 func (a *Authorizer) SyncApplication(app *discord.Application) {
 	if a == nil || app == nil {
 		return
@@ -63,19 +68,28 @@ func (a *Authorizer) SyncApplication(app *discord.Application) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	rebuilt := make(map[snowflake.ID]struct{}, len(a.staticOwners)+4)
+	for id := range a.staticOwners {
+		rebuilt[id] = struct{}{}
+	}
 	if app.Owner != nil && app.Owner.ID != 0 {
-		a.owners[app.Owner.ID] = struct{}{}
+		rebuilt[app.Owner.ID] = struct{}{}
 	}
 	if app.Team != nil {
 		if app.Team.OwnerID != 0 {
-			a.owners[app.Team.OwnerID] = struct{}{}
+			rebuilt[app.Team.OwnerID] = struct{}{}
 		}
 		for _, m := range app.Team.Members {
-			if m.MembershipState == discord.MembershipStateAccepted && m.User.ID != 0 {
-				a.owners[m.User.ID] = struct{}{}
+			if m.MembershipState != discord.MembershipStateAccepted || m.User.ID == 0 {
+				continue
+			}
+			role := strings.ToLower(strings.TrimSpace(string(m.Role)))
+			if role == string(discord.TeamRoleAdmin) || role == "owner" {
+				rebuilt[m.User.ID] = struct{}{}
 			}
 		}
 	}
+	a.owners = rebuilt
 }
 
 // IsOwner returns true if userID is a Tier 1 Application Owner.

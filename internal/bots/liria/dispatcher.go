@@ -22,7 +22,10 @@ import (
 
 const defaultQueueCapacity = 512
 
-var ErrQueueFull = errors.New("liria: notification queue is full")
+var (
+	ErrQueueFull        = errors.New("liria: notification queue is full")
+	ErrDispatcherClosed = errors.New("liria: dispatcher shutting down")
+)
 
 // DeliveryClient abstracts Discord REST calls needed by Dispatcher for testing and production.
 type DeliveryClient interface {
@@ -49,9 +52,13 @@ type Dispatcher struct {
 	clientMu sync.RWMutex
 	client   DeliveryClient
 
-	queue  chan DeliveryJob
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	queue       chan DeliveryJob
+	closed      atomic.Bool
+	stopMu      sync.Mutex
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	shutdownCtx context.Context
+	wg          sync.WaitGroup
 }
 
 // NewDispatcher constructs an async notification dispatcher.
@@ -68,6 +75,7 @@ func NewDispatcher(st *store.Store, az *authz.Authorizer, logger *slog.Logger, c
 		logger:  logger,
 		limiter: rate.NewLimiter(rate.Limit(20), 5),
 		queue:   make(chan DeliveryJob, capacity),
+		stopCh:  make(chan struct{}),
 	}
 }
 
@@ -85,15 +93,27 @@ func (d *Dispatcher) getClient() DeliveryClient {
 	return c
 }
 
-// Start runs the background delivery loop until ctx is cancelled, then drains remaining queued jobs.
+// Start runs the background delivery loop until ctx is cancelled or Shutdown is called,
+// then drains remaining queued jobs.
 func (d *Dispatcher) Start(ctx context.Context) {
+	d.closed.Store(false)
+	d.stopMu.Lock()
+	d.stopCh = make(chan struct{})
+	d.stopOnce = sync.Once{}
+	d.shutdownCtx = nil
+	stopCh := d.stopCh
+	d.stopMu.Unlock()
+
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		for {
 			select {
 			case <-ctx.Done():
-				d.drainRemaining()
+				d.drainRemaining(d.getShutdownCtx())
+				return
+			case <-stopCh:
+				d.drainRemaining(d.getShutdownCtx())
 				return
 			case job := <-d.queue:
 				d.deliverWithTimeout(job, 15*time.Second)
@@ -102,9 +122,19 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	}()
 }
 
-// Shutdown marks the queue closed for new items and waits for in-flight/queued deliveries up to ctx.
+// Shutdown marks the queue closed for new items, signals the worker loop to drain,
+// and waits for in-flight/queued deliveries up to ctx.
 func (d *Dispatcher) Shutdown(ctx context.Context) {
 	d.closed.Store(true)
+	d.stopMu.Lock()
+	d.shutdownCtx = ctx
+	if d.stopCh != nil {
+		d.stopOnce.Do(func() {
+			close(d.stopCh)
+		})
+	}
+	d.stopMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -116,8 +146,21 @@ func (d *Dispatcher) Shutdown(ctx context.Context) {
 	}
 }
 
-func (d *Dispatcher) drainRemaining() {
-	drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (d *Dispatcher) getShutdownCtx() context.Context {
+	d.stopMu.Lock()
+	ctx := d.shutdownCtx
+	d.stopMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (d *Dispatcher) drainRemaining(parentCtx context.Context) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	drainCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
 	for {
 		select {
@@ -136,7 +179,7 @@ func (d *Dispatcher) drainRemaining() {
 // queues the job for asynchronous delivery so HTTP /v1/notify can return 202 Accepted right away.
 func (d *Dispatcher) Enqueue(profile services.ServiceProfile, payload NotificationPayload) (string, error) {
 	if d.closed.Load() {
-		return "", errors.New("liria: dispatcher shutting down")
+		return "", ErrDispatcherClosed
 	}
 	norm, err := NormalizeAndValidatePayload(payload, profile)
 	if err != nil {

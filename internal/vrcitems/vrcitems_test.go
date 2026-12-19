@@ -35,13 +35,15 @@ func (f *fakeSource) FetchPage(_ context.Context, page int) (FetchPageResult, er
 }
 
 type fakeDiscordAPI struct {
-	mu              sync.Mutex
-	sentMessages    map[snowflake.ID][]discord.MessageCreate
-	channels        map[snowflake.ID]discord.Channel
-	guildChannels   map[snowflake.ID][]discord.GuildChannel
-	deletedWebhooks []string
-	tokenResp       *discord.AccessTokenResponse
-	failChannel404  map[snowflake.ID]bool
+	mu                sync.Mutex
+	sentMessages      map[snowflake.ID][]discord.MessageCreate
+	channels          map[snowflake.ID]discord.Channel
+	guildChannels     map[snowflake.ID][]discord.GuildChannel
+	deletedWebhooks   []string
+	tokenResp         *discord.AccessTokenResponse
+	failChannel404    map[snowflake.ID]bool
+	failChannel403    map[snowflake.ID]bool
+	getChannelCalls   atomic.Int32
 }
 
 func newFakeDiscordAPI() *fakeDiscordAPI {
@@ -50,6 +52,7 @@ func newFakeDiscordAPI() *fakeDiscordAPI {
 		channels:       make(map[snowflake.ID]discord.Channel),
 		guildChannels:  make(map[snowflake.ID][]discord.GuildChannel),
 		failChannel404: make(map[snowflake.ID]bool),
+		failChannel403: make(map[snowflake.ID]bool),
 	}
 }
 
@@ -63,11 +66,19 @@ func (f *fakeDiscordAPI) CreateMessage(channelID snowflake.ID, msg discord.Messa
 			Message:  "Unknown Channel",
 		}
 	}
+	if f.failChannel403[channelID] {
+		return nil, &rest.Error{
+			Response: &http.Response{StatusCode: http.StatusForbidden},
+			Code:     rest.JSONErrorCodeMissingAccess,
+			Message:  "Missing Access",
+		}
+	}
 	f.sentMessages[channelID] = append(f.sentMessages[channelID], msg)
 	return &discord.Message{}, nil
 }
 
 func (f *fakeDiscordAPI) GetChannel(channelID snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	f.getChannelCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failChannel404[channelID] {
@@ -373,5 +384,214 @@ func TestOnboardingPathADeletesTempWebhookAndCancelsDebounce(t *testing.T) {
 	}
 	if len(api.deletedWebhooks) != 2 {
 		t.Fatal("expected temporary webhook deleted even when channel type is rejected")
+	}
+
+	// Channel belonging to a different guild than OAuth webhook guild must be rejected.
+	api.channels[556] = makeTextChannel(556, 8888, false)
+	var mismatchTok discord.AccessTokenResponse
+	_ = json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"890","token":"wh-tok3","channel_id":"556","guild_id":"777"}
+	}`), &mismatchTok)
+	api.tokenResp = &mismatchTok
+	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-3"); !errors.Is(err, ErrChannelGuildMismatch) {
+		t.Fatalf("expected ErrChannelGuildMismatch, got %v", err)
+	}
+
+	// Re-setup via OAuth must preserve existing ImageMode and Sources!
+	if _, err := st.UpsertSubscription(ctx, store.Subscription{
+		GuildID:   "777",
+		ChannelID: "555",
+		Sources:   []string{"booth", "jinxxy"},
+		ImageMode: ImageModeTextOnly,
+	}); err != nil {
+		t.Fatalf("seed subscription: %v", err)
+	}
+	var resetupTok discord.AccessTokenResponse
+	_ = json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"891","token":"wh-tok4","channel_id":"555","guild_id":"777"}
+	}`), &resetupTok)
+	api.tokenResp = &resetupTok
+	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-4"); err != nil {
+		t.Fatalf("re-setup HandleOAuthCallback: %v", err)
+	}
+	subAfter, err := st.GetSubscription(ctx, "777")
+	if err != nil || subAfter == nil {
+		t.Fatalf("GetSubscription after re-setup: %v", err)
+	}
+	if subAfter.ImageMode != ImageModeTextOnly || len(subAfter.Sources) != 2 || subAfter.Sources[1] != "jinxxy" {
+		t.Fatalf("expected existing ImageMode & Sources preserved, got %+v", subAfter)
+	}
+}
+
+func TestPollerChronologicalOrderSerializationAndDetachedCommit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	if err := st.MarkKnownItems(ctx, "booth", []string{"old-known"}, time.Now()); err != nil {
+		t.Fatalf("seed known: %v", err)
+	}
+
+	broadcastGate := make(chan struct{})
+	broadcastStarted := make(chan struct{})
+	var broadcastCalls atomic.Int32
+	var delivered []CatalogItem
+
+	src := &fakeSource{
+		id: "booth",
+		pages: map[int]FetchPageResult{
+			1: {Items: []CatalogItem{
+				{SourceID: "booth", ExternalID: "newest", Title: "Newest", Price: "¥ 300", URL: "https://booth.pm/ja/items/3"},
+				{SourceID: "booth", ExternalID: "middle", Title: "Middle", Price: "¥ 200", URL: "https://booth.pm/ja/items/2"},
+				{SourceID: "booth", ExternalID: "oldest", Title: "Oldest", Price: "¥ 100", URL: "https://booth.pm/ja/items/1"},
+				{SourceID: "booth", ExternalID: "old-known", Title: "Known", Price: "¥ 0", URL: "https://booth.pm/ja/items/0"},
+			}},
+		},
+	}
+
+	poller, err := NewPoller(ctx, src, st, nil, nil,
+		WithJitterFunc(func() time.Duration { return 0 }),
+		WithBroadcastTimeout(5*time.Second),
+		WithBroadcaster(func(bCtx context.Context, _ ItemSource, items []CatalogItem) error {
+			broadcastCalls.Add(1)
+			delivered = append([]CatalogItem(nil), items...)
+			close(broadcastStarted)
+			<-broadcastGate
+			if bCtx.Err() != nil {
+				return bCtx.Err()
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+
+	// Start PollOnce and concurrently call CheckNow with a short caller timeout -> both coalesce
+	// via singleflight, and caller timeout MUST NOT abort broadcast or DB commit!
+	pollDone := make(chan error, 1)
+	go func() {
+		_, _, pErr := poller.PollOnce(context.Background())
+		pollDone <- pErr
+	}()
+
+	<-broadcastStarted
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if _, cErr := poller.CheckNow(shortCtx); !errors.Is(cErr, context.DeadlineExceeded) {
+		t.Fatalf("expected caller CheckNow timeout, got %v", cErr)
+	}
+
+	close(broadcastGate)
+	if pErr := <-pollDone; pErr != nil {
+		t.Fatalf("PollOnce failed: %v", pErr)
+	}
+
+	if broadcastCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 coalesced broadcast, got %d", broadcastCalls.Load())
+	}
+	if len(delivered) != 3 || delivered[0].ExternalID != "oldest" || delivered[2].ExternalID != "newest" {
+		t.Fatalf("expected chronological oldest->newest order, got %+v", delivered)
+	}
+
+	// Periodic PollOnce also populated the 3-minute cache so immediate CheckNow hits cache!
+	cachedSum, cErr := poller.CheckNow(context.Background())
+	if cErr != nil || !cachedSum.Cached || cachedSum.NewCount != 3 {
+		t.Fatalf("expected cached summary from PollOnce, got %+v err=%v", cachedSum, cErr)
+	}
+
+	// DB rowid order must also preserve oldest->newest so LoadRecentKnownIDs stays chronological.
+	knownIDs, err := st.LoadRecentKnownIDs(ctx, "booth", 10)
+	if err != nil || len(knownIDs) != 4 || knownIDs[1] != "oldest" || knownIDs[3] != "newest" {
+		t.Fatalf("expected chronological DB known IDs, got %+v err=%v", knownIDs, err)
+	}
+}
+
+func TestSafetyNormalizationBroadcasterEfficiencyAnd403Strikes(t *testing.T) {
+	// Fullwidth R18/NSFW must trigger; 裸足/裸眼 must NOT trigger.
+	if !IsNSFWWarning(CatalogItem{Title: "【Ｒ１８】新作衣装"}) {
+		t.Fatal("expected fullwidth 【Ｒ１８】 to trigger caution")
+	}
+	if !IsNSFWWarning(CatalogItem{Title: "ＮＳＦＷ差分"}) {
+		t.Fatal("expected fullwidth ＮＳＦＷ to trigger caution")
+	}
+	if IsNSFWWarning(CatalogItem{Title: "裸足サンダル & 裸眼モデル"}) {
+		t.Fatal("did not expect 裸足 / 裸眼 to trigger caution")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g-ok", ChannelID: "101", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+	_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g-403", ChannelID: "102", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+
+	api := newFakeDiscordAPI()
+	api.channels[101] = makeTextChannel(101, 1, false)
+	api.channels[102] = makeTextChannel(102, 2, false)
+	api.failChannel403[102] = true
+
+	bc := NewBroadcaster(st, nil, WithBroadcastRate(1000), WithBroadcastWorkers(4), WithForbiddenStrikeLimit(3))
+	bc.SetClient(api)
+
+	// 1. SFW broadcast must make 0 GetChannel calls!
+	sfwItems := []CatalogItem{{
+		SourceID: "booth", ExternalID: "sfw-1", Title: "Normal Outfit", Price: "¥ 500",
+		URL: "https://booth.pm/ja/items/1", ThumbnailURL: "https://img.example/ok.png",
+	}}
+	if err := bc.Broadcast(ctx, &fakeSource{id: "booth"}, sfwItems); err != nil {
+		t.Fatalf("SFW broadcast: %v", err)
+	}
+	if api.getChannelCalls.Load() != 0 {
+		t.Fatalf("expected 0 GetChannel calls for SFW-only batch, got %d", api.getChannelCalls.Load())
+	}
+
+	// 2. Two more 403 broadcasts reach strike 3 -> purges g-403 while g-ok stays subscribed.
+	for i := 0; i < 2; i++ {
+		if err := bc.Broadcast(ctx, &fakeSource{id: "booth"}, sfwItems); err != nil {
+			t.Fatalf("broadcast %d: %v", i, err)
+		}
+	}
+	if sub403, _ := st.GetSubscription(ctx, "g-403"); sub403 != nil {
+		t.Fatalf("expected g-403 purged after 3 consecutive 403 strikes, got %+v", sub403)
+	}
+	if subOK, _ := st.GetSubscription(ctx, "g-ok"); subOK == nil {
+		t.Fatal("expected g-ok subscription preserved")
+	}
+
+	// 3. UpdateChannelNSFW updates cache directly so caution items render without GetChannel call.
+	bc.UpdateChannelNSFW(101, true)
+	cautionItems := []CatalogItem{{
+		SourceID: "booth", ExternalID: "nsfw-1", Title: "【Ｒ１８】Item", Price: "¥ 500",
+		URL: "https://booth.pm/ja/items/2", ThumbnailURL: "https://img.example/r18.png",
+	}}
+	if err := bc.Broadcast(ctx, &fakeSource{id: "booth"}, cautionItems); err != nil {
+		t.Fatalf("caution broadcast: %v", err)
+	}
+	if api.getChannelCalls.Load() != 0 {
+		t.Fatalf("expected UpdateChannelNSFW cache hit with 0 GetChannel calls, got %d", api.getChannelCalls.Load())
+	}
+	api.mu.Lock()
+	msgs101 := api.sentMessages[101]
+	api.mu.Unlock()
+	lastMsg := msgs101[len(msgs101)-1]
+	if lastMsg.Embeds[0].Image == nil || lastMsg.Embeds[0].Image.URL == "" {
+		t.Fatal("expected thumbnail shown in NSFW channel updated via GuildChannelUpdate")
 	}
 }

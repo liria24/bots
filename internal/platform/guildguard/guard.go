@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -110,7 +111,7 @@ func (g *Guard) EnforceGuildMembership(ctx context.Context, leaver GuildLeaver, 
 		slog.String("guild_id", guildID.String()),
 	)
 	if leaver != nil {
-		if err := leaver.LeaveGuild(guildID, rest.WithCtx(ctx)); err != nil {
+		if err := leaver.LeaveGuild(guildID, rest.WithCtx(ctx)); err != nil && !isGuildAlreadyLeftErr(err) {
 			g.logger.Error("failed to leave unauthorized guild",
 				slog.String("guild_id", guildID.String()),
 				slog.Any("err", err),
@@ -118,4 +119,33 @@ func (g *Guard) EnforceGuildMembership(ctx context.Context, leaver GuildLeaver, 
 		}
 	}
 	return false
+}
+
+// EnforceUnavailableGuilds leaves any guild in a READY UnavailableGuild slice that is not allowlisted.
+func (g *Guard) EnforceUnavailableGuilds(ctx context.Context, leaver GuildLeaver, guilds []discord.UnavailableGuild) {
+	seen := make(map[snowflake.ID]struct{}, len(guilds))
+	for _, ug := range guilds {
+		if ctx.Err() != nil {
+			return
+		}
+		if ug.ID == 0 {
+			continue
+		}
+		if _, dup := seen[ug.ID]; dup {
+			continue
+		}
+		seen[ug.ID] = struct{}{}
+		g.EnforceGuildMembership(ctx, leaver, ug.ID)
+	}
+}
+
+func isGuildAlreadyLeftErr(err error) bool {
+	var rErr *rest.Error
+	if !errors.As(err, &rErr) {
+		return false
+	}
+	if rErr.Response != nil && rErr.Response.StatusCode == http.StatusNotFound {
+		return true
+	}
+	return rErr.Code == rest.JSONErrorCodeUnknownGuild
 }

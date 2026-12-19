@@ -22,6 +22,7 @@ import (
 
 const (
 	defaultJWKSRefreshCooldown = 60 * time.Second
+	defaultColdStartBackoff    = 5 * time.Second
 	defaultJWKSFetchTimeout    = 5 * time.Second
 	maxJWKSResponseBytes       = 1 << 20 // 1 MiB
 )
@@ -121,8 +122,9 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 	st.mu.RUnlock()
 
 	now := c.nowFn()
-	// Cooldown prevents an attacker from triggering JWKS HTTP floods via random unknown kids.
-	if hasKeys && !lastForced.IsZero() && now.Sub(lastForced) < c.refreshCooldown {
+	// Cooldown prevents an attacker from triggering JWKS HTTP floods via random unknown kids,
+	// and cold-start backoff limits retries while an upstream JWKS endpoint is returning 503.
+	if cooldown := c.effectiveCooldown(hasKeys); cooldown > 0 && !lastForced.IsZero() && now.Sub(lastForced) < cooldown {
 		return nil, fmt.Errorf("oidc: unknown kid %q (jwks refresh cooldown active)", kid)
 	}
 
@@ -134,7 +136,8 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 			return nil, nil
 		}
 		nowInner := c.nowFn()
-		if len(st.keys) > 0 && !st.lastForcedFetch.IsZero() && nowInner.Sub(st.lastForcedFetch) < c.refreshCooldown {
+		innerHasKeys := len(st.keys) > 0
+		if cooldown := c.effectiveCooldown(innerHasKeys); cooldown > 0 && !st.lastForcedFetch.IsZero() && nowInner.Sub(st.lastForcedFetch) < cooldown {
 			st.mu.Unlock()
 			return nil, fmt.Errorf("oidc: unknown kid %q (jwks refresh cooldown active)", kid)
 		}
@@ -172,6 +175,16 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 	return nil, fmt.Errorf("oidc: key %q not found in jwks for %s", kid, issuer)
 }
 
+func (c *JWKSCache) effectiveCooldown(hasKeys bool) time.Duration {
+	if hasKeys {
+		return c.refreshCooldown
+	}
+	if c.refreshCooldown < defaultColdStartBackoff {
+		return c.refreshCooldown
+	}
+	return defaultColdStartBackoff
+}
+
 func (c *JWKSCache) fetchJWKS(ctx context.Context, jwksURL string) (map[string]crypto.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
@@ -183,7 +196,10 @@ func (c *JWKSCache) fetchJWKS(ctx context.Context, jwksURL string) (map[string]c
 	if err != nil {
 		return nil, fmt.Errorf("oidc: fetch jwks: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("oidc: jwks endpoint returned HTTP %d", resp.StatusCode)

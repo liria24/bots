@@ -74,17 +74,21 @@ func parseConsolidatedKVJSON(raw []byte) (store.BoothKVImportData, error) {
 	}
 
 	var out store.BoothKVImportData
+	matched := 0
 	if v, ok := firstKey(m, "booth:known_items", "booth/known_items", "known_items", "knownIds", "known_ids"); ok {
+		matched++
 		if err := json.Unmarshal(v, &out.KnownIDs); err != nil {
 			return out, fmt.Errorf("parse known_items: %w", err)
 		}
 	}
 	if v, ok := firstKey(m, "booth:notification_channels", "booth/notification_channels", "notification_channels", "channels"); ok {
+		matched++
 		if err := json.Unmarshal(v, &out.Channels); err != nil {
 			return out, fmt.Errorf("parse notification_channels: %w", err)
 		}
 	}
 	if v, ok := firstKey(m, "booth:last_check", "booth/last_check", "last_check", "lastCheck"); ok {
+		matched++
 		ts, err := parseFlexibleTime(v)
 		if err != nil {
 			return out, fmt.Errorf("parse last_check: %w", err)
@@ -92,21 +96,27 @@ func parseConsolidatedKVJSON(raw []byte) (store.BoothKVImportData, error) {
 		out.LastCheck = ts
 	}
 	if v, ok := firstKey(m, "booth:total_items", "booth/total_items", "total_items", "totalCount"); ok {
+		matched++
 		var count int64
 		if err := json.Unmarshal(v, &count); err != nil {
 			return out, fmt.Errorf("parse total_items: %w", err)
 		}
 		out.TotalCount = &count
 	}
+	if matched == 0 {
+		return out, errors.New("no recognized BOOTH KV keys found in JSON input")
+	}
 	return out, nil
 }
 
 func loadBoothKVDirectory(dir string) (store.BoothKVImportData, error) {
 	var out store.BoothKVImportData
+	matched := 0
 
 	if raw, ok, err := readOptionalKVFile(dir, "known_items"); err != nil {
 		return out, err
 	} else if ok {
+		matched++
 		if err := json.Unmarshal(raw, &out.KnownIDs); err != nil {
 			return out, fmt.Errorf("parse known_items file: %w", err)
 		}
@@ -115,6 +125,7 @@ func loadBoothKVDirectory(dir string) (store.BoothKVImportData, error) {
 	if raw, ok, err := readOptionalKVFile(dir, "notification_channels"); err != nil {
 		return out, err
 	} else if ok {
+		matched++
 		if err := json.Unmarshal(raw, &out.Channels); err != nil {
 			return out, fmt.Errorf("parse notification_channels file: %w", err)
 		}
@@ -123,6 +134,7 @@ func loadBoothKVDirectory(dir string) (store.BoothKVImportData, error) {
 	if raw, ok, err := readOptionalKVFile(dir, "last_check"); err != nil {
 		return out, err
 	} else if ok {
+		matched++
 		ts, err := parseFlexibleTime(raw)
 		if err != nil {
 			return out, fmt.Errorf("parse last_check file: %w", err)
@@ -133,6 +145,7 @@ func loadBoothKVDirectory(dir string) (store.BoothKVImportData, error) {
 	if raw, ok, err := readOptionalKVFile(dir, "total_items"); err != nil {
 		return out, err
 	} else if ok {
+		matched++
 		var count int64
 		if err := json.Unmarshal(raw, &count); err != nil {
 			return out, fmt.Errorf("parse total_items file: %w", err)
@@ -140,6 +153,9 @@ func loadBoothKVDirectory(dir string) (store.BoothKVImportData, error) {
 		out.TotalCount = &count
 	}
 
+	if matched == 0 {
+		return out, fmt.Errorf("no recognized BOOTH KV files found in directory %s", dir)
+	}
 	return out, nil
 }
 

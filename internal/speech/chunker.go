@@ -2,6 +2,7 @@ package speech
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -11,26 +12,54 @@ const (
 	DefaultMaxChunkRunes = 90
 	// HardMaxChunkRunes enforces the strict <= 100 character cap per /synthesis call.
 	HardMaxChunkRunes = 100
-	minChunkRunes     = 40
+	// DefaultMaxMessageChunks caps chunks queued per Discord message (appending "以下省略" when exceeded).
+	DefaultMaxMessageChunks = 5
+	minChunkRunes           = 40
 )
 
 var (
-	codeBlockPattern   = regexp.MustCompile("(?s)```.*?```")
-	inlineCodePattern  = regexp.MustCompile("`[^`]+`")
-	urlPattern         = regexp.MustCompile(`https?://\S+`)
-	customEmojiPattern = regexp.MustCompile(`<a?:([a-zA-Z0-9_]+):\d+>`)
-	mentionPattern     = regexp.MustCompile(`<(@!?|@&|#)\d+>`)
-	whitespacePattern  = regexp.MustCompile(`\s+`)
+	codeBlockPattern     = regexp.MustCompile("(?s)```.*?```")
+	inlineCodePattern    = regexp.MustCompile("`[^`]+`")
+	spoilerPattern       = regexp.MustCompile(`(?s)\|\|.+?\|\|`)
+	markdownLinkPattern  = regexp.MustCompile(`\[([^\]]+)\]\(https?://[^)\s]+\)`)
+	angleURLPattern      = regexp.MustCompile(`<https?://[^>\s]+>`)
+	urlPattern           = regexp.MustCompile(`https?://\S+`)
+	customEmojiPattern   = regexp.MustCompile(`<a?:([a-zA-Z0-9_]+):\d+>`)
+	mentionPattern       = regexp.MustCompile(`<(@!?|@&|#)\d+>`)
+	blockquotePattern    = regexp.MustCompile(`(?m)^>+\s?`)
+	headingPattern       = regexp.MustCompile(`(?m)^#{1,3}\s+`)
+	boldItalicPattern    = regexp.MustCompile(`(?s)\*\*\*(.+?)\*\*\*`)
+	boldPattern          = regexp.MustCompile(`(?s)\*\*(.+?)\*\*`)
+	underlinePattern     = regexp.MustCompile(`(?s)__(.+?)__`)
+	strikethroughPattern = regexp.MustCompile(`(?s)~~(.+?)~~`)
+	italicAsteriskPat    = regexp.MustCompile(`\*([^*\n]+)\*`)
+	whitespacePattern    = regexp.MustCompile(`\s+`)
 )
 
-// SanitizeDiscordText cleans Discord-specific formatting (code blocks, URLs, custom emoji, mentions,
-// Unicode emoji, variation selectors) into natural spoken Japanese text before prosody chunking.
+// SanitizeDiscordText cleans Discord-specific formatting (code blocks, spoilers, markdown links,
+// URLs, custom emoji, mentions, markdown emphasis, Unicode emoji) into natural spoken Japanese text.
 func SanitizeDiscordText(raw string) string {
 	s := codeBlockPattern.ReplaceAllString(raw, " コード省略 ")
 	s = inlineCodePattern.ReplaceAllString(s, " コード省略 ")
+	s = spoilerPattern.ReplaceAllString(s, " 伏せ字 ")
+	s = markdownLinkPattern.ReplaceAllString(s, " $1 ")
+	s = angleURLPattern.ReplaceAllString(s, " URL省略 ")
 	s = urlPattern.ReplaceAllString(s, " URL省略 ")
-	s = customEmojiPattern.ReplaceAllString(s, " $1 ")
+	s = customEmojiPattern.ReplaceAllStringFunc(s, func(match string) string {
+		sub := customEmojiPattern.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return " "
+		}
+		return " " + strings.ReplaceAll(sub[1], "_", " ") + " "
+	})
 	s = mentionPattern.ReplaceAllString(s, " ")
+	s = blockquotePattern.ReplaceAllString(s, "")
+	s = headingPattern.ReplaceAllString(s, "")
+	s = boldItalicPattern.ReplaceAllString(s, "$1")
+	s = boldPattern.ReplaceAllString(s, "$1")
+	s = underlinePattern.ReplaceAllString(s, "$1")
+	s = strikethroughPattern.ReplaceAllString(s, "$1")
+	s = italicAsteriskPat.ReplaceAllString(s, "$1")
 	s = stripEmojiAndSymbols(s)
 	s = whitespacePattern.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
@@ -85,9 +114,22 @@ func isStrippedEmojiOrModifier(r rune) bool {
 // ChunkText sanitizes Discord syntax and splits text into prosody-preserving chunks
 // strictly <= HardMaxChunkRunes (100 runes).
 func ChunkText(raw string, maxRunes int) []string {
+	return ChunkTextWithDictionary(raw, maxRunes, nil)
+}
+
+// ChunkTextWithDictionary sanitizes Discord syntax, applies guild pronunciation rules,
+// and splits text into prosody-preserving chunks strictly <= HardMaxChunkRunes (100 runes).
+func ChunkTextWithDictionary(raw string, maxRunes int, rules []DictRule) []string {
 	cleaned := SanitizeDiscordText(raw)
 	if cleaned == "" {
 		return nil
+	}
+	if len(rules) > 0 {
+		cleaned = ApplyDictionary(cleaned, rules)
+		cleaned = strings.TrimSpace(whitespacePattern.ReplaceAllString(cleaned, " "))
+		if cleaned == "" {
+			return nil
+		}
 	}
 
 	if maxRunes <= 0 {
@@ -171,6 +213,34 @@ func ChunkText(raw string, maxRunes int) []string {
 	}
 	flushCurrent()
 	return chunks
+}
+
+// CapMessageChunks truncates long chunk lists to maxChunks, appending "以下省略" within HardMaxChunkRunes.
+func CapMessageChunks(chunks []string, maxChunks int) []string {
+	if maxChunks <= 0 || len(chunks) <= maxChunks {
+		return chunks
+	}
+	const omitSuffix = " 以下省略"
+	suffixRunes := utf8.RuneCountInString(omitSuffix)
+
+	out := slices.Clone(chunks[:maxChunks])
+	last := out[len(out)-1]
+	if utf8.RuneCountInString(last)+suffixRunes <= HardMaxChunkRunes {
+		out[len(out)-1] = last + omitSuffix
+		return out
+	}
+	maxKeep := HardMaxChunkRunes - suffixRunes
+	var b strings.Builder
+	count := 0
+	for _, r := range last {
+		if count >= maxKeep {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	out[len(out)-1] = strings.TrimSpace(b.String()) + omitSuffix
+	return out
 }
 
 func splitOnDelimiters(s string, isBreak func(rune) bool) []string {

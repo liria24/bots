@@ -4,23 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
-	// MaxGuildQueueSize bounds per-guild pending utterances during Serverless cold start.
+	// MaxGuildQueueSize bounds per-guild pending messages during Serverless cold start.
 	MaxGuildQueueSize = 32
 
 	defaultWakeupInitialDelay = 250 * time.Millisecond
 	defaultWakeupMaxDelay     = 2 * time.Second
-	defaultWakeupTimeout      = 20 * time.Second
+	defaultWakeupTimeout      = 35 * time.Second
 	defaultIdleConnTimeout    = 15 * time.Second
 	defaultWakeupAwakeTTL     = 5 * time.Minute
 )
@@ -49,6 +48,14 @@ func NewVoicevoxHTTPClient() *http.Client {
 	}
 }
 
+type wakeupFlight struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int
+	done    chan struct{}
+	err     error
+}
+
 // WakeupGate handles Railway Serverless VOICEVOX cold-start waking via GET /version
 // with exponential backoff absorbing initial WireGuard TCP `connection refused` responses.
 // Periodic background health checks are deliberately NEVER executed so VOICEVOX can sleep.
@@ -63,7 +70,9 @@ type WakeupGate struct {
 	awakeMu      sync.Mutex
 	lastSuccess  time.Time
 	logger       *slog.Logger
-	sf           singleflight.Group
+
+	flightMu sync.Mutex
+	flight   *wakeupFlight
 }
 
 // WakeupOption configures WakeupGate.
@@ -171,7 +180,9 @@ func (w *WakeupGate) now() time.Time {
 }
 
 // EnsureAwake probes GET /version with exponential backoff until VOICEVOX responds HTTP 200
-// or maxWait / ctx expires. Multiple concurrent callers share one singleflight probe.
+// or maxWait / all waiting callers cancel. Concurrent callers share a single reference-counted
+// probe flight: cancelling one caller never aborts others, and once the last waiter leaves,
+// the shared probe context is cancelled immediately so VOICEVOX can begin idling.
 func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
@@ -179,49 +190,102 @@ func (w *WakeupGate) EnsureAwake(ctx context.Context) error {
 	if w.IsRecentlyAwake() {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	_, err, _ := w.sf.Do("wakeup", func() (any, error) {
-		if w.IsRecentlyAwake() {
-			return nil, nil
+	w.flightMu.Lock()
+	if w.IsRecentlyAwake() {
+		w.flightMu.Unlock()
+		return nil
+	}
+	f := w.flight
+	if f == nil {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), w.maxWait)
+		f = &wakeupFlight{
+			ctx:     probeCtx,
+			cancel:  probeCancel,
+			waiters: 1,
+			done:    make(chan struct{}),
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, w.maxWait)
-		defer cancel()
+		w.flight = f
+		go w.runWakeupFlight(f)
+	} else {
+		f.waiters++
+	}
+	w.flightMu.Unlock()
 
-		delay := w.initialDelay
-		attempts := 0
-		var lastErr error
+	select {
+	case <-f.done:
+		w.releaseWaiter(f)
+		return f.err
+	case <-ctx.Done():
+		w.releaseWaiter(f)
+		return ctx.Err()
+	}
+}
 
-		for {
-			attempts++
-			if err := w.probeVersion(probeCtx); err == nil {
-				w.MarkAwake()
-				if attempts > 1 {
-					w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
-				}
-				return nil, nil
-			} else {
-				lastErr = err
+func (w *WakeupGate) releaseWaiter(f *wakeupFlight) {
+	var cancel context.CancelFunc
+	w.flightMu.Lock()
+	f.waiters--
+	if f.waiters == 0 && w.flight == f {
+		w.flight = nil
+		cancel = f.cancel
+	}
+	w.flightMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (w *WakeupGate) runWakeupFlight(f *wakeupFlight) {
+	defer f.cancel()
+	f.err = w.probeLoop(f.ctx)
+
+	w.flightMu.Lock()
+	if w.flight == f {
+		w.flight = nil
+	}
+	w.flightMu.Unlock()
+
+	close(f.done)
+}
+
+func (w *WakeupGate) probeLoop(probeCtx context.Context) error {
+	delay := w.initialDelay
+	attempts := 0
+	var lastErr error
+
+	for {
+		attempts++
+		if err := w.probeVersion(probeCtx); err == nil {
+			w.MarkAwake()
+			if attempts > 1 {
+				w.logger.Info("voicevox container awake", slog.Int("attempts", attempts))
 			}
-
-			if probeCtx.Err() != nil {
-				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
-			}
-
-			timer := time.NewTimer(delay)
-			select {
-			case <-probeCtx.Done():
-				timer.Stop()
-				return nil, fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
-			case <-timer.C:
-			}
-
-			delay *= 2
-			if delay > w.maxDelay {
-				delay = w.maxDelay
-			}
+			return nil
+		} else {
+			lastErr = err
 		}
-	})
-	return err
+
+		if probeCtx.Err() != nil {
+			return fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-probeCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("voicevox wakeup timed out after %d attempt(s): %w (last: %v)", attempts, probeCtx.Err(), lastErr)
+		case <-timer.C:
+		}
+
+		delay *= 2
+		if delay > w.maxDelay {
+			delay = w.maxDelay
+		}
+	}
 }
 
 func (w *WakeupGate) probeVersion(ctx context.Context) error {
@@ -236,16 +300,20 @@ func (w *WakeupGate) probeVersion(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	return nil
 }
 
-// UtteranceTask represents a queued TTS synthesis/playback item.
+// UtteranceTask represents a queued TTS message (one or more prosody chunks) for synthesis/playback.
 type UtteranceTask struct {
 	Text          string
+	Chunks        []string
 	StyleID       int
 	SpeedScale    float64
 	VolumePercent int

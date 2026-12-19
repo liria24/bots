@@ -2,6 +2,7 @@ package liria
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
@@ -301,9 +303,9 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 	case "add":
 		svc := strings.TrimSpace(data.String("service"))
 		topic := strings.TrimSpace(data.String("topic"))
-		ch := data.Channel("channel")
-		if ch.Type != discord.ChannelTypeGuildText && ch.Type != discord.ChannelTypeGuildNews {
-			b.editDeferred(e, "⚠️ テキストチャンネルまたはアナウンスチャンネルを指定してください。")
+		ch, ok := data.OptChannel("channel")
+		if !ok || ch.ID == 0 {
+			b.editDeferred(e, "⚠️ 送信先チャンネルが指定されていません。")
 			return
 		}
 		_, allowed, err := b.authz.CanManageService(ctx, e.User().ID, svc)
@@ -322,18 +324,15 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 				return
 			}
 		}
-		var webhookID, webhookToken string
-		if rawWH, ok := data.OptString("webhook_url"); ok && strings.TrimSpace(rawWH) != "" {
-			wid, wtok, wErr := parseDiscordWebhookURL(rawWH)
-			if wErr != nil {
-				b.editDeferred(e, fmt.Sprintf("⚠️ webhook_url が不正です: %v", wErr))
-				return
-			}
-			webhookID = wid
-			webhookToken = wtok
-		}
 
 		guildID := *e.GuildID()
+		rawWH, _ := data.OptString("webhook_url")
+		webhookID, webhookToken, vErr := validateRouteTarget(ctx, e.Client().Rest, guildID, ch.ID, rawWH)
+		if vErr != nil {
+			b.editDeferred(e, fmt.Sprintf("⚠️ %v", vErr))
+			return
+		}
+
 		saved, err := b.store.UpsertNotificationRoute(ctx, store.NotificationRoute{
 			ServiceID:    svc,
 			Topic:        topic,
@@ -367,7 +366,7 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			return
 		}
 		chID := ""
-		if ch, ok := data.OptChannel("channel"); ok {
+		if ch, ok := data.OptChannel("channel"); ok && ch.ID != 0 {
 			chID = ch.ID.String()
 		}
 		n, err := b.store.DeleteNotificationRoute(ctx, svc, topic, e.GuildID().String(), chID)
@@ -380,7 +379,6 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 	case "list":
 		svcFilter, _ := data.OptString("service")
 		svcFilter = strings.TrimSpace(svcFilter)
-		isOwner := b.authz.IsOwner(e.User().ID)
 		if svcFilter != "" {
 			_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, svcFilter)
 			if !allowed {
@@ -393,14 +391,9 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, fmt.Sprintf("ルート取得に失敗しました: %v", err))
 			return
 		}
+		visible := filterVisibleRoutes(ctx, b.authz, e.User().ID, *e.GuildID(), routes)
 		var lines []string
-		for _, r := range routes {
-			if !isOwner {
-				_, allowed, _ := b.authz.CanManageService(ctx, e.User().ID, r.ServiceID)
-				if !allowed {
-					continue
-				}
-			}
+		for _, r := range visible {
 			wh := ""
 			if r.WebhookID != "" {
 				wh = " [webhook]"
@@ -413,6 +406,98 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 		}
 		b.editDeferred(e, "**通知ルート一覧**:\n"+strings.Join(lines, "\n"))
 	}
+}
+
+type routeValidationRest interface {
+	GetChannel(channelID snowflake.ID, opts ...rest.RequestOpt) (discord.Channel, error)
+	GetWebhookWithToken(webhookID snowflake.ID, webhookToken string, opts ...rest.RequestOpt) (discord.Webhook, error)
+}
+
+func validateRouteTarget(
+	ctx context.Context,
+	rc routeValidationRest,
+	guildID snowflake.ID,
+	channelID snowflake.ID,
+	rawWebhookURL string,
+) (string, string, error) {
+	if guildID == 0 || channelID == 0 {
+		return "", "", errors.New("送信先チャンネルが不正です。")
+	}
+	if rc == nil {
+		return "", "", errors.New("Discord REST クライアントが初期化されていません。")
+	}
+	ch, err := rc.GetChannel(channelID, rest.WithCtx(ctx))
+	if err != nil {
+		return "", "", fmt.Errorf("チャンネル情報の取得に失敗しました: %w", err)
+	}
+	guildCh, ok := ch.(discord.GuildChannel)
+	if !ok || guildCh.GuildID() != guildID {
+		return "", "", errors.New("このサーバーに属するチャンネルのみ指定できます。")
+	}
+	if ch.Type() != discord.ChannelTypeGuildText && ch.Type() != discord.ChannelTypeGuildNews {
+		return "", "", errors.New("テキストチャンネルまたはアナウンスチャンネルを指定してください。")
+	}
+
+	if strings.TrimSpace(rawWebhookURL) == "" {
+		return "", "", nil
+	}
+	widStr, wtok, wErr := parseDiscordWebhookURL(rawWebhookURL)
+	if wErr != nil {
+		return "", "", fmt.Errorf("webhook_url が不正です: %w", wErr)
+	}
+	wid, err := snowflake.Parse(widStr)
+	if err != nil {
+		return "", "", errors.New("webhook_url の ID が不正です。")
+	}
+	wh, err := rc.GetWebhookWithToken(wid, wtok, rest.WithCtx(ctx))
+	if err != nil {
+		return "", "", fmt.Errorf("webhook_url の検証に失敗しました: %w", err)
+	}
+	var whGuildID, whChannelID snowflake.ID
+	switch w := wh.(type) {
+	case discord.IncomingWebhook:
+		whGuildID = w.GuildID
+		whChannelID = w.ChannelID
+	case *discord.IncomingWebhook:
+		if w != nil {
+			whGuildID = w.GuildID
+			whChannelID = w.ChannelID
+		}
+	default:
+		return "", "", errors.New("webhook_url は Incoming Webhook のみ指定できます。")
+	}
+	if whGuildID != guildID || whChannelID != channelID {
+		return "", "", errors.New("webhook_url はこのサーバー内の指定チャンネルに属している必要があります。")
+	}
+	return widStr, wtok, nil
+}
+
+func filterVisibleRoutes(
+	ctx context.Context,
+	az *authz.Authorizer,
+	userID snowflake.ID,
+	guildID snowflake.ID,
+	routes []store.NotificationRoute,
+) []store.NotificationRoute {
+	if az != nil && az.IsOwner(userID) {
+		return routes
+	}
+	guildStr := guildID.String()
+	visible := make([]store.NotificationRoute, 0, len(routes))
+	for _, r := range routes {
+		if r.GuildID != guildStr {
+			continue
+		}
+		if az == nil {
+			continue
+		}
+		_, allowed, err := az.CanManageService(ctx, userID, r.ServiceID)
+		if err != nil || !allowed {
+			continue
+		}
+		visible = append(visible, r)
+	}
+	return visible
 }
 
 func (b *Bot) handleTestCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {

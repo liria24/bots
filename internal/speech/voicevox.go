@@ -171,7 +171,17 @@ func (c *VoicevoxClient) Synthesize(ctx context.Context, text string, styleID in
 	}
 	wavBytes, err := c.synthesis(ctx, styleID, queryJSON)
 	if err != nil {
-		return nil, false, err
+		var rErr *retryableWakeupError
+		if errors.As(err, &rErr) && c.wakeup != nil {
+			c.wakeup.MarkPossiblySleeping()
+			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
+				return nil, false, wakeErr
+			}
+			wavBytes, err = c.synthesis(ctx, styleID, queryJSON)
+		}
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if c.wakeup != nil {
 		c.wakeup.MarkAwake()
@@ -225,7 +235,10 @@ func (c *VoicevoxClient) audioQuery(ctx context.Context, text string, styleID in
 		}
 		return nil, wrapped
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -284,13 +297,26 @@ func (c *VoicevoxClient) synthesis(ctx context.Context, styleID int, queryJSON [
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("voicevox /synthesis: %w", err)
+		wrapped := fmt.Errorf("voicevox /synthesis: %w", err)
+		if ctx.Err() == nil {
+			return nil, &retryableWakeupError{err: wrapped}
+		}
+		return nil, wrapped
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("voicevox /synthesis HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("voicevox /synthesis HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, &retryableWakeupError{err: statusErr}
+		default:
+			return nil, statusErr
+		}
 	}
 
 	wavBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSynthesisWAVBytes+1))

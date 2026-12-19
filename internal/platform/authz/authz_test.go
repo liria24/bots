@@ -26,20 +26,43 @@ func TestAuthorizerTwoTierRBACAndTeamSync(t *testing.T) {
 		Team: &discord.Team{
 			OwnerID: 102,
 			Members: []discord.TeamMember{
-				{MembershipState: discord.MembershipStateAccepted, User: discord.User{ID: 103}},
-				{MembershipState: discord.MembershipStateInvited, User: discord.User{ID: 104}},
+				{MembershipState: discord.MembershipStateAccepted, Role: discord.TeamRoleAdmin, User: discord.User{ID: 103}},
+				{MembershipState: discord.MembershipStateAccepted, Role: discord.TeamRole("owner"), User: discord.User{ID: 105}},
+				{MembershipState: discord.MembershipStateAccepted, Role: discord.TeamRoleDeveloper, User: discord.User{ID: 106}},
+				{MembershipState: discord.MembershipStateAccepted, Role: discord.TeamRoleReadOnly, User: discord.User{ID: 107}},
+				{MembershipState: discord.MembershipStateAccepted, User: discord.User{ID: 108}},
+				{MembershipState: discord.MembershipStateInvited, Role: discord.TeamRoleAdmin, User: discord.User{ID: 104}},
 			},
 		},
 	})
 
-	for _, id := range []snowflake.ID{100, 101, 102, 103} {
+	for _, id := range []snowflake.ID{100, 101, 102, 103, 105} {
 		tier, ok, err := az.CanManageService(ctx, id, "*")
 		if err != nil || !ok || tier != TierOwner {
 			t.Fatalf("expected owner %s to manage wildcard, got tier=%s ok=%v err=%v", id, tier, ok, err)
 		}
 	}
-	if az.IsOwner(104) {
-		t.Fatal("invited team member must not be owner before accepting")
+	for _, nonOwner := range []snowflake.ID{104, 106, 107, 108} {
+		if az.IsOwner(nonOwner) {
+			t.Fatalf("team member %s must not be TierOwner", nonOwner)
+		}
+	}
+
+	// Re-syncing without removed team admin 103 must revoke 103 while keeping static owner 100.
+	az.SyncApplication(&discord.Application{
+		Owner: &discord.User{ID: 101},
+		Team: &discord.Team{
+			OwnerID: 102,
+			Members: []discord.TeamMember{
+				{MembershipState: discord.MembershipStateAccepted, Role: discord.TeamRole("owner"), User: discord.User{ID: 105}},
+			},
+		},
+	})
+	if az.IsOwner(103) {
+		t.Fatal("removed team admin 103 must be revoked after SyncApplication")
+	}
+	if !az.IsOwner(100) {
+		t.Fatal("static fallback owner 100 must be retained across SyncApplication")
 	}
 
 	// Sync service admins for avatio.

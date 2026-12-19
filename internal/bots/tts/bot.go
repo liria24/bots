@@ -17,6 +17,8 @@ import (
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
@@ -34,6 +36,9 @@ type Bot struct {
 	voicevox    *speech.VoicevoxClient
 	pipeline    *speech.Pipeline
 	logger      *slog.Logger
+
+	dictMu    sync.RWMutex
+	dictCache map[string][]speech.DictRule
 
 	mu      sync.Mutex
 	client  *bot.Client
@@ -59,11 +64,15 @@ func NewBot(token, voicevoxURL string, st *store.Store, guard *guildguard.Guard,
 		voicevox:    vv,
 		pipeline:    pipeline,
 		logger:      l,
+		dictCache:   make(map[string][]speech.DictRule),
 	}
 }
 
 // Name returns the supervisor module name.
 func (b *Bot) Name() string { return "tts" }
+
+// ShutdownPriority places tts voice session teardown in the workers phase.
+func (b *Bot) ShutdownPriority() int { return platform.ShutdownPriorityWorkers }
 
 // Healthy reports whether the tts module is active.
 func (b *Bot) Healthy() bool { return b.healthy.Load() }
@@ -103,7 +112,12 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(newDaveSessionCreateFunc(b.logger)),
 		),
+		bot.WithEventManagerConfigOpts(
+			bot.WithAsyncEventsEnabled(),
+		),
 		bot.WithEventListenerFunc(b.onReady),
+		bot.WithEventListenerFunc(b.onGuildReady),
+		bot.WithEventListenerFunc(b.onGuildAvailable),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
 		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
@@ -116,12 +130,26 @@ func (b *Bot) Start(ctx context.Context) error {
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		shouldClose := b.client == client
+		if shouldClose {
+			b.client = nil
+		}
+		b.mu.Unlock()
+		if shouldClose {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			client.Close(cCtx)
+			cCancel()
+		}
+	}()
 
 	app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
 	if err != nil {
 		return fmt.Errorf("tts GetCurrentApplication: %w", err)
 	}
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
+	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
 
 	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("tts SetGlobalCommands: %w", err)
@@ -145,6 +173,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.mu.Lock()
 	client := b.client
+	b.client = nil
 	b.mu.Unlock()
 	if client != nil {
 		client.Close(ctx)
@@ -156,17 +185,49 @@ func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("tts logged in", slog.String("user", e.User.Tag()))
 	b.pipeline.SetVoiceManager(e.Client().VoiceManager, e.User.ID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	for g := range e.Client().Caches.Guilds() {
-		b.guard.EnforceGuildMembership(ctx, e.Client().Rest, g.ID)
-	}
+	b.enforceReadyGuilds(e.Client(), e.Guilds)
+}
+
+func (b *Bot) onGuildReady(e *events.GuildReady) {
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+}
+
+func (b *Bot) onGuildAvailable(e *events.GuildAvailable) {
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
 }
 
 func (b *Bot) onGuildJoin(e *events.GuildJoin) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	b.guard.EnforceGuildMembership(ctx, e.Client().Rest, e.Guild.ID)
+	b.enforceGuildAsync(e.Client(), e.Guild.ID)
+}
+
+func (b *Bot) enforceReadyGuilds(client *bot.Client, readyGuilds []discord.UnavailableGuild) {
+	if client == nil || b.guard == nil {
+		return
+	}
+	guilds := make([]discord.UnavailableGuild, 0, len(readyGuilds))
+	guilds = append(guilds, readyGuilds...)
+	for g := range client.Caches.Guilds() {
+		guilds = append(guilds, discord.UnavailableGuild{ID: g.ID})
+	}
+	if len(guilds) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		b.guard.EnforceUnavailableGuilds(ctx, client.Rest, guilds)
+	}()
+}
+
+func (b *Bot) enforceGuildAsync(client *bot.Client, guildID snowflake.ID) {
+	if client == nil || b.guard == nil || b.guard.IsAllowed(guildID) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		b.guard.EnforceGuildMembership(ctx, client.Rest, guildID)
+	}()
 }
 
 func (b *Bot) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
@@ -192,13 +253,13 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 		return
 	}
 
-	_, monitoredTC, connected := b.pipeline.MonitoredChannels(e.GuildID)
-	if !connected || monitoredTC != e.ChannelID {
+	if !b.pipeline.ShouldReadChannel(e.GuildID, e.ChannelID) {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	cfg, err := b.store.GetTTSGuildSettings(ctx, e.GuildID.String())
+	rules := b.getGuildDictRules(ctx, e.GuildID.String())
 	cancel()
 	if err != nil {
 		cfg.StyleID = speech.DefaultStyleID
@@ -207,10 +268,74 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 		cfg.MaxChars = speech.DefaultMaxChunkRunes
 	}
 
-	if _, err := b.pipeline.EnqueueText(e.GuildID, e.ChannelID, content, cfg.StyleID, cfg.SpeedScale, cfg.VolumePercent, cfg.MaxChars); err != nil {
+	if _, err := b.pipeline.EnqueueTextWithDictionary(e.GuildID, e.ChannelID, content, cfg.StyleID, cfg.SpeedScale, cfg.VolumePercent, cfg.MaxChars, rules); err != nil {
 		b.logger.Warn("failed to enqueue tts text",
 			slog.String("guild_id", e.GuildID.String()),
 			slog.Any("err", err),
 		)
 	}
+}
+
+func (b *Bot) getGuildDictRules(ctx context.Context, guildID string) []speech.DictRule {
+	if b.store == nil {
+		return nil
+	}
+	b.dictMu.RLock()
+	rules, ok := b.dictCache[guildID]
+	b.dictMu.RUnlock()
+	if ok {
+		return rules
+	}
+
+	entries, err := b.store.ListTTSDictionary(ctx, guildID)
+	if err != nil {
+		return nil
+	}
+	rules = make([]speech.DictRule, 0, len(entries))
+	for _, ent := range entries {
+		rules = append(rules, speech.DictRule{
+			Pattern: ent.Pattern,
+			Reading: ent.Reading,
+			IsRegex: ent.IsRegex,
+		})
+	}
+	b.dictMu.Lock()
+	b.dictCache[guildID] = rules
+	b.dictMu.Unlock()
+	return rules
+}
+
+func (b *Bot) invalidateGuildDict(guildID string) {
+	b.dictMu.Lock()
+	delete(b.dictCache, guildID)
+	b.dictMu.Unlock()
+}
+
+type disgoVoiceInspector struct {
+	client *bot.Client
+}
+
+func (d disgoVoiceInspector) IsStageChannel(channelID snowflake.ID) bool {
+	if d.client == nil || channelID == 0 {
+		return false
+	}
+	ch, ok := d.client.Caches.Channel(channelID)
+	return ok && ch.Type() == discord.ChannelTypeGuildStageVoice
+}
+
+func (d disgoVoiceInspector) NonBotMemberCount(guildID, channelID snowflake.ID) (int, bool) {
+	if d.client == nil || guildID == 0 || channelID == 0 {
+		return 0, false
+	}
+	count := 0
+	for vs := range d.client.Caches.VoiceStates(guildID) {
+		if vs.ChannelID == nil || *vs.ChannelID != channelID || vs.UserID == d.client.ID() {
+			continue
+		}
+		if m, ok := d.client.Caches.Member(guildID, vs.UserID); ok && m.User.Bot {
+			continue
+		}
+		count++
+	}
+	return count, true
 }

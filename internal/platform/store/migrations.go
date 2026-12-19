@@ -108,6 +108,21 @@ var botsMigrations = []migration{
 			`ALTER TABLE tts_guild_settings ADD COLUMN volume_percent INTEGER NOT NULL DEFAULT 100;`,
 		},
 	},
+	{
+		version: 3,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tts_dictionary (
+				guild_id TEXT NOT NULL,
+				pattern TEXT NOT NULL,
+				reading TEXT NOT NULL,
+				is_regex INTEGER NOT NULL DEFAULT 0,
+				created_by TEXT NOT NULL DEFAULT '',
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (guild_id, pattern)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_dictionary_guild ON tts_dictionary (guild_id, is_regex ASC, LENGTH(pattern) DESC);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{
@@ -125,6 +140,19 @@ var ttsCacheMigrations = []migration{
 				created_at INTEGER NOT NULL
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_tts_audio_cache_lru ON tts_audio_cache (last_accessed_at ASC);`,
+		},
+	},
+	{
+		version: 2,
+		stmts: []string{
+			`ALTER TABLE tts_audio_cache ADD COLUMN hit_score REAL NOT NULL DEFAULT 1.0;`,
+			`ALTER TABLE tts_audio_cache ADD COLUMN score_updated_at INTEGER NOT NULL DEFAULT 0;`,
+			`CREATE TABLE IF NOT EXISTS tts_cache_meta (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				total_bytes INTEGER NOT NULL DEFAULT 0
+			);`,
+			`INSERT OR IGNORE INTO tts_cache_meta (id, total_bytes)
+			 SELECT 1, COALESCE(SUM(byte_size), 0) FROM tts_audio_cache;`,
 		},
 	},
 }

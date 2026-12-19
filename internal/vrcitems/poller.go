@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,12 +19,15 @@ const (
 	ModeDryRun   = "dry-run"
 	ModeDisabled = "disabled"
 
-	defaultRingCapacity       = 10000
-	defaultMaxPages           = 3
-	defaultTailWindow         = 10
-	defaultConsecutiveKnown   = 10
+	defaultRingCapacity        = 10000
+	defaultMaxPages            = 3
+	defaultTailWindow          = 10
+	defaultConsecutiveKnown    = 10
 	defaultSilentZeroThreshold = 3
-	defaultManualCacheTTL     = 3 * time.Minute
+	defaultManualCacheTTL      = 3 * time.Minute
+	defaultFetchTimeout        = 45 * time.Second
+	defaultBroadcastTimeout    = 2 * time.Minute
+	defaultCommitTimeout       = 15 * time.Second
 )
 
 // KnownRing is an O(1) bounded in-memory ring set of 64-bit FNV-1a hashes of external IDs
@@ -126,20 +130,24 @@ type PresenceUpdateFunc func(ctx context.Context, totalCount int64)
 // Poller runs velocity-adaptive polling with jitter, safe page traversal,
 // singleflight + 3m cached manual checks, and silent selector-breakage detection.
 type Poller struct {
-	source   ItemSource
-	store    *store.Store
-	safety   *SafetyFilter
-	mode     string
-	ring     *KnownRing
-	logger   *slog.Logger
-	nowFn    func() time.Time
-	jitterFn func() time.Duration
+	source           ItemSource
+	store            *store.Store
+	safety           *SafetyFilter
+	mode             string
+	ring             *KnownRing
+	logger           *slog.Logger
+	nowFn            func() time.Time
+	jitterFn         func() time.Duration
+	broadcastTimeout time.Duration
 
 	broadcastFn BroadcasterFunc
 	alertFn     AlertFunc
 	presenceFn  PresenceUpdateFunc
 
-	sf singleflight.Group
+	sf         singleflight.Group
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	inFlightWG sync.WaitGroup
 
 	mu                sync.Mutex
 	zeroNewStreak     int
@@ -188,6 +196,15 @@ func WithPresenceUpdateFunc(fn PresenceUpdateFunc) PollerOption {
 	return func(p *Poller) { p.presenceFn = fn }
 }
 
+// WithBroadcastTimeout overrides the independent timeout used for Broadcast + DB commit.
+func WithBroadcastTimeout(d time.Duration) PollerOption {
+	return func(p *Poller) {
+		if d > 0 {
+			p.broadcastTimeout = d
+		}
+	}
+}
+
 // NewPoller initializes a Poller for a single ItemSource and hydrates its 64-bit hash ring from SQLite.
 func NewPoller(
 	ctx context.Context,
@@ -200,14 +217,18 @@ func NewPoller(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	p := &Poller{
-		source: source,
-		store:  st,
-		safety: safety,
-		mode:   ModeActive,
-		ring:   NewKnownRing(defaultRingCapacity),
-		logger: logger.With(slog.String("source", source.ID())),
-		nowFn:  time.Now,
+		source:           source,
+		store:            st,
+		safety:           safety,
+		mode:             ModeActive,
+		ring:             NewKnownRing(defaultRingCapacity),
+		logger:           logger.With(slog.String("source", source.ID())),
+		nowFn:            time.Now,
+		broadcastTimeout: defaultBroadcastTimeout,
+		stopCtx:          stopCtx,
+		stopCancel:       stopCancel,
 		jitterFn: func() time.Duration {
 			return time.Duration(rand.Int64N(46)) * time.Second
 		},
@@ -233,17 +254,26 @@ func NewPoller(
 	return p, nil
 }
 
-// Run executes the adaptive polling loop until ctx is cancelled.
+// Run executes the adaptive polling loop until ctx is cancelled or Shutdown is called.
 func (p *Poller) Run(ctx context.Context) {
 	if p.mode == ModeDisabled {
 		p.logger.Info("vrc-items poller disabled via VRCITEMS_MODE=disabled")
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-p.stopCtx.Done():
+		}
 		return
 	}
 
 	for {
+		if ctx.Err() != nil || p.stopCtx.Err() != nil {
+			return
+		}
 		summary, nextWait, err := p.PollOnce(ctx)
 		if err != nil {
+			if p.stopCtx.Err() != nil || ctx.Err() != nil {
+				return
+			}
 			p.logger.Error("poll cycle failed", slog.Any("err", err), slog.Duration("next_wait", nextWait))
 		} else {
 			p.logger.Info("poll cycle finished",
@@ -260,12 +290,35 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-p.stopCtx.Done():
+			timer.Stop()
+			return
 		case <-timer.C:
 		}
 	}
 }
 
-// CheckNow executes a manual check protected by singleflight and a 3-minute result cache.
+// Shutdown signals the poller to stop starting new fetches and waits for any active
+// broadcast/commit cycle to complete within ctx.
+func (p *Poller) Shutdown(ctx context.Context) {
+	p.stopCancel()
+	done := make(chan struct{})
+	go func() {
+		p.inFlightWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+type pollFlightResult struct {
+	summary  CheckSummary
+	nextWait time.Duration
+}
+
+// CheckNow executes a manual check protected by shared singleflight and a 3-minute result cache.
 func (p *Poller) CheckNow(ctx context.Context) (CheckSummary, error) {
 	if p.mode == ModeDisabled {
 		return CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()}, fmt.Errorf("vrc-items is disabled")
@@ -280,25 +333,45 @@ func (p *Poller) CheckNow(ctx context.Context) (CheckSummary, error) {
 	}
 	p.mu.Unlock()
 
-	v, err, _ := p.sf.Do("manual-check:"+p.source.ID(), func() (any, error) {
-		summary, _, err := p.PollOnce(ctx)
-		if err != nil {
-			return CheckSummary{}, err
-		}
-		p.mu.Lock()
-		cp := summary
-		p.lastManualSummary = &cp
-		p.mu.Unlock()
-		return summary, nil
-	})
-	if err != nil {
-		return CheckSummary{}, err
-	}
-	return v.(CheckSummary), nil
+	summary, _, err := p.PollOnce(ctx)
+	return summary, err
 }
 
-// PollOnce runs one poll cycle and returns the summary and computed adaptive next delay (including jitter).
+// PollOnce runs one serialized poll cycle (shared across Run and CheckNow via singleflight)
+// and returns the summary and computed adaptive next delay (including jitter).
 func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()}, p.computeInterval(0, 0, true), err
+	}
+	if err := p.stopCtx.Err(); err != nil {
+		return CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()}, p.computeInterval(0, 0, true), err
+	}
+
+	ch := p.sf.DoChan("poll:"+p.source.ID(), func() (any, error) {
+		p.inFlightWG.Add(1)
+		defer p.inFlightWG.Done()
+
+		workCtx := context.WithoutCancel(ctx)
+		summary, nextWait, err := p.pollOnceLocked(workCtx)
+		return pollFlightResult{summary: summary, nextWait: nextWait}, err
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			if pr, ok := res.Val.(pollFlightResult); ok {
+				return pr.summary, pr.nextWait, res.Err
+			}
+			return CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()}, p.computeInterval(0, 0, true), res.Err
+		}
+		pr := res.Val.(pollFlightResult)
+		return pr.summary, pr.nextWait, nil
+	case <-ctx.Done():
+		return CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()}, p.computeInterval(0, 0, true), ctx.Err()
+	}
+}
+
+func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duration, error) {
 	now := p.nowFn().UTC()
 	summary := CheckSummary{
 		SourceID:  p.source.ID(),
@@ -306,8 +379,12 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 		CheckedAt: now,
 	}
 
-	page1, err := p.source.FetchPage(ctx, 1)
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, defaultFetchTimeout)
+	stopCancel := context.AfterFunc(p.stopCtx, fetchCancel)
+	page1, err := p.source.FetchPage(fetchCtx, 1)
 	if err != nil {
+		stopCancel()
+		fetchCancel()
 		return summary, p.computeInterval(0, 0, true), err
 	}
 
@@ -315,6 +392,8 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 
 	// Silent selector breakage / challenge detection on HTTP 200 with 0 items.
 	if len(page1.Items) == 0 {
+		stopCancel()
+		fetchCancel()
 		p.mu.Lock()
 		p.zeroItemStreak++
 		streak := p.zeroItemStreak
@@ -326,13 +405,15 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 
 		summary.ConsecutiveZeroCount = streak
 		if p.store != nil && p.mode != ModeDryRun {
-			_ = p.store.UpdateSourceState(ctx, store.SourceState{
+			cCtx, cCancel := context.WithTimeout(ctx, defaultCommitTimeout)
+			_ = p.store.UpdateSourceState(cCtx, store.SourceState{
 				SourceID:             p.source.ID(),
 				LastCheckAt:          &now,
 				TotalCount:           page1.TotalCount,
 				ConsecutiveZeroCount: streak,
 				UpdatedAt:            now,
 			})
+			cCancel()
 		}
 		if shouldAlert && p.alertFn != nil {
 			p.alertFn(ctx, p.source.ID(), streak)
@@ -347,20 +428,30 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 	p.mu.Unlock()
 
 	bootstrapping := p.ring.Len() == 0
-	allNew, totalFetched := p.collectNewItems(ctx, page1.Items, bootstrapping)
+	allNew, totalFetched := p.collectNewItems(fetchCtx, page1.Items, bootstrapping)
+	stopCancel()
+	fetchCancel()
 	summary.FetchedCount = totalFetched
 
-	// First-run bootstrap seeds known IDs without blasting subscribers with 60 old items.
+	// First-run bootstrap seeds known IDs (oldest-to-newest) without blasting subscribers with 60 old items.
 	if bootstrapping {
 		summary.Bootstrapped = true
 		if p.mode == ModeActive {
-			if err := p.commitKnownItems(ctx, page1.Items, page1.TotalCount, now); err != nil {
+			chronological := slices.Clone(page1.Items)
+			slices.Reverse(chronological)
+			cCtx, cCancel := context.WithTimeout(ctx, defaultCommitTimeout)
+			err := p.commitKnownItems(cCtx, chronological, page1.TotalCount, now)
+			cCancel()
+			if err != nil {
 				return summary, p.computeInterval(0, 0, false), err
 			}
 		}
 		if p.presenceFn != nil && page1.TotalCount != nil && p.mode == ModeActive {
-			p.presenceFn(ctx, *page1.TotalCount)
+			pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+			p.presenceFn(pCtx, *page1.TotalCount)
+			pCancel()
 		}
+		p.recordCachedSummary(summary)
 		return summary, p.computeInterval(0, 0, false), nil
 	}
 
@@ -378,25 +469,44 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 			slog.Int("new_raw", len(allNew)),
 			slog.Int("new_after_filter", len(filtered)),
 		)
+		p.recordCachedSummary(summary)
 		return summary, p.computeInterval(len(allNew), 0, false), nil
 	}
 
+	// Broadcast and DB commit use detached independent timeouts so a caller's 20s timeout
+	// or shutdown transition never aborts mid-broadcast and leaves items uncommitted.
 	if len(filtered) > 0 && p.broadcastFn != nil {
-		if err := p.broadcastFn(ctx, p.source, filtered); err != nil {
-			p.logger.Error("broadcast failed; items remain unmarked so next poll can retry", slog.Any("err", err))
-			return summary, p.computeInterval(len(allNew), 0, true), err
+		bCtx, bCancel := context.WithTimeout(context.WithoutCancel(ctx), p.broadcastTimeout)
+		bErr := p.broadcastFn(bCtx, p.source, filtered)
+		bCancel()
+		if bErr != nil {
+			p.logger.Error("broadcast failed; items remain unmarked so next poll can retry", slog.Any("err", bErr))
+			return summary, p.computeInterval(len(allNew), 0, true), bErr
 		}
 	}
 
-	// Mark ALL unseen items (including blocked items) as known so blocked items are not re-evaluated endlessly.
-	if err := p.commitKnownItems(ctx, allNew, page1.TotalCount, now); err != nil {
+	// Mark ALL unseen items (including blocked items) as known oldest-to-newest so blocked items are not re-evaluated.
+	cCtx, cCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCommitTimeout)
+	err = p.commitKnownItems(cCtx, allNew, page1.TotalCount, now)
+	cCancel()
+	if err != nil {
 		return summary, p.computeInterval(len(allNew), 0, false), err
 	}
 	if p.presenceFn != nil && page1.TotalCount != nil {
-		p.presenceFn(ctx, *page1.TotalCount)
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		p.presenceFn(pCtx, *page1.TotalCount)
+		pCancel()
 	}
 
+	p.recordCachedSummary(summary)
 	return summary, p.computeInterval(len(allNew), 0, false), nil
+}
+
+func (p *Poller) recordCachedSummary(summary CheckSummary) {
+	p.mu.Lock()
+	cp := summary
+	p.lastManualSummary = &cp
+	p.mu.Unlock()
 }
 
 // collectNewItems scans EVERY item on page 1 without early exit, and on burst pages
@@ -473,6 +583,8 @@ func (p *Poller) collectNewItems(ctx context.Context, page1Items []CatalogItem, 
 		}
 	}
 
+	// Reverse from newest-first feed to chronological oldest-to-newest for Discord display & DB rowid order.
+	slices.Reverse(newItems)
 	return newItems, totalFetched
 }
 
@@ -497,9 +609,9 @@ func (p *Poller) commitKnownItems(ctx context.Context, items []CatalogItem, tota
 			return fmt.Errorf("update source state: %w", err)
 		}
 	}
-	// Insert into ring oldest-to-newest (reversed from newest-first feed) after DB write.
-	for i := len(ids) - 1; i >= 0; i-- {
-		p.ring.Add(ids[i])
+	// items/ids are already ordered oldest-to-newest; insert sequentially into the ring.
+	for _, id := range ids {
+		p.ring.Add(id)
 	}
 	return nil
 }

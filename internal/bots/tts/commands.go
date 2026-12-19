@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -12,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
 
@@ -89,6 +91,59 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 			},
 		},
 		discord.SlashCommandCreate{
+			Name:        "dict",
+			Description: "サーバー専用の読み上げ辞書（単語／正規表現）を管理します",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "add",
+					Description: "読み替えルールを登録します",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "pattern",
+							Description: "対象の単語または正規表現パターン",
+							Required:    true,
+						},
+						discord.ApplicationCommandOptionString{
+							Name:        "reading",
+							Description: "読み上げテキスト",
+							Required:    true,
+						},
+						discord.ApplicationCommandOptionBool{
+							Name:        "regex",
+							Description: "正規表現として扱うか（既定: false）",
+							Required:    false,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "remove",
+					Description: "読み替えルールを削除します",
+					Options: []discord.ApplicationCommandOption{
+						discord.ApplicationCommandOptionString{
+							Name:        "pattern",
+							Description: "削除する単語または正規表現パターン",
+							Required:    true,
+						},
+					},
+				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "登録されている辞書一覧を表示します",
+				},
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "vcchat",
+			Description: "接続中 VC 内蔵チャットの自動読み上げを切り替えます",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionBool{
+					Name:        "enabled",
+					Description: "VC 内蔵チャットの自動読み上げを有効にするか",
+					Required:    true,
+				},
+			},
+		},
+		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "TTS Bot のコマンド一覧を表示します",
 		},
@@ -107,7 +162,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 
 	switch data.CommandName() {
-	case "join", "leave", "skip", "voice", "speed", "volume":
+	case "join", "leave", "skip", "voice", "speed", "volume", "dict", "vcchat":
 		b.handleTTSCommand(e, data, data.CommandName())
 	case "help":
 		embed := discord.NewEmbed().
@@ -116,7 +171,9 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 			WithColor(0x22C55E).
 			AddField("`/join`", "参加中の VC へ接続し、指定チャンネル（または VC 内蔵チャット）を読み上げます。", false).
 			AddField("`/leave` / `/skip`", "切断または読み上げスキップを行います。", false).
-			AddField("`/voice` / `/speed` / `/volume`", "話者スタイル（3/1/7/5）、速度（0.5〜2.0）、音量（10〜200%、標準100%）を設定します。", false)
+			AddField("`/voice` / `/speed` / `/volume`", "話者スタイル（3/1/7/5）、速度（0.5〜2.0）、音量（10〜200%、標準100%）を設定します。", false).
+			AddField("`/dict add|remove|list`", "サーバー専用の読み替え辞書（単語・正規表現）を管理します。", false).
+			AddField("`/vcchat`", "接続中 VC 内蔵チャットの自動読み上げを切り替えます。", false)
 		_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 	}
 }
@@ -171,6 +228,9 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 		}); err != nil {
 			b.editDeferred(e, fmt.Sprintf("❌ ボイス接続の開始に失敗しました: %v", err))
 			return
+		}
+		if cfg, cfgErr := b.store.GetTTSGuildSettings(ctx, guildID.String()); cfgErr == nil {
+			b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 		}
 		b.editDeferred(e, fmt.Sprintf("🔊 <#%s> へ接続します（読み上げ対象: <#%s>）。", vcID.String(), textChID.String()))
 
@@ -242,6 +302,125 @@ func (b *Bot) handleTTSCommand(e *events.ApplicationCommandInteractionCreate, da
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("🔊 このサーバーの読み上げ音量を `%d%%` に設定しました（標準: 100%%）。", percent))
+
+	case "dict":
+		b.handleDictSubcommand(ctx, e, data, guildID)
+
+	case "vcchat":
+		enabled := data.Bool("enabled")
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			return
+		}
+		cfg.AutoReadTextInVoice = enabled
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.editDeferred(e, fmt.Sprintf("設定の保存に失敗しました: %v", err))
+			return
+		}
+		b.pipeline.SetAutoReadVCChat(guildID, enabled)
+		if enabled {
+			b.editDeferred(e, "✅ VC 内蔵チャットの自動読み上げを **有効** にしました。")
+		} else {
+			b.editDeferred(e, "✅ VC 内蔵チャットの自動読み上げを **無効** にしました。")
+		}
+	}
+}
+
+func (b *Bot) handleDictSubcommand(
+	ctx context.Context,
+	e *events.ApplicationCommandInteractionCreate,
+	data discord.SlashCommandInteractionData,
+	guildID snowflake.ID,
+) {
+	sub := ""
+	if data.SubCommandName != nil {
+		sub = *data.SubCommandName
+	}
+
+	switch sub {
+	case "add":
+		pattern := strings.TrimSpace(data.String("pattern"))
+		reading := strings.TrimSpace(data.String("reading"))
+		isRegex, _ := data.OptBool("regex")
+		if reading == "" {
+			b.editDeferred(e, "⚠️ 読み方は空にできません。")
+			return
+		}
+		if err := speech.ValidateDictPattern(pattern, isRegex); err != nil {
+			b.editDeferred(e, fmt.Sprintf("⚠️ %v", err))
+			return
+		}
+		entries, err := b.store.ListTTSDictionary(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("辞書の確認に失敗しました: %v", err))
+			return
+		}
+		exists := false
+		for _, ent := range entries {
+			if ent.Pattern == pattern {
+				exists = true
+				break
+			}
+		}
+		if !exists && len(entries) >= speech.MaxGuildDictEntries {
+			b.editDeferred(e, fmt.Sprintf("⚠️ このサーバーの辞書登録数は上限（%d件）に達しています。", speech.MaxGuildDictEntries))
+			return
+		}
+		if err := b.store.UpsertTTSDictionaryEntry(ctx, store.TTSDictionaryEntry{
+			GuildID:   guildID.String(),
+			Pattern:   pattern,
+			Reading:   reading,
+			IsRegex:   isRegex,
+			CreatedBy: e.User().ID.String(),
+		}); err != nil {
+			b.editDeferred(e, fmt.Sprintf("辞書の登録に失敗しました: %v", err))
+			return
+		}
+		b.invalidateGuildDict(guildID.String())
+		kindLabel := "単語"
+		if isRegex {
+			kindLabel = "正規表現"
+		}
+		b.editDeferred(e, fmt.Sprintf("✅ 辞書に登録しました（%s）: `%s` → `%s`", kindLabel, pattern, reading))
+
+	case "remove":
+		pattern := strings.TrimSpace(data.String("pattern"))
+		removed, err := b.store.DeleteTTSDictionaryEntry(ctx, guildID.String(), pattern)
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("辞書の削除に失敗しました: %v", err))
+			return
+		}
+		if !removed {
+			b.editDeferred(e, "該当する辞書エントリが見つかりませんでした。")
+			return
+		}
+		b.invalidateGuildDict(guildID.String())
+		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書から削除しました: `%s`", pattern))
+
+	case "list":
+		entries, err := b.store.ListTTSDictionary(ctx, guildID.String())
+		if err != nil {
+			b.editDeferred(e, fmt.Sprintf("辞書の取得に失敗しました: %v", err))
+			return
+		}
+		if len(entries) == 0 {
+			b.editDeferred(e, "このサーバーには辞書ルールが登録されていません。")
+			return
+		}
+		limit := min(25, len(entries))
+		lines := make([]string, 0, limit+1)
+		for _, ent := range entries[:limit] {
+			tag := "単語"
+			if ent.IsRegex {
+				tag = "正規表現"
+			}
+			lines = append(lines, fmt.Sprintf("- [%s] `%s` → `%s`", tag, ent.Pattern, ent.Reading))
+		}
+		if len(entries) > limit {
+			lines = append(lines, fmt.Sprintf("...他 %d 件（全 %d 件）", len(entries)-limit, len(entries)))
+		}
+		b.editDeferred(e, "**読み上げ辞書一覧**:\n"+strings.Join(lines, "\n"))
 	}
 }
 
