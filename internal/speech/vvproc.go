@@ -26,7 +26,7 @@ const (
 	DefaultVoicevoxBin            = "/usr/local/bin/voicevox-go"
 	DefaultVoicevoxModelsDir      = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier        = "commercial"
-	DefaultVoicevoxIdleTTL        = 180 * time.Second
+	DefaultVoicevoxIdleTTL        = 60 * time.Second
 	DefaultVoicevoxStopGrace      = 15 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB = 512
 	DefaultVoicevoxMaxRSSMB       = 1536
@@ -292,9 +292,18 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_LAZY_CACHE_DIR="+cacheDir,
 			"VV_LAZY_CACHE_MAX_MB="+strconv.Itoa(s.cfg.LazyCacheMaxMB),
 			"VV_CPU_NUM_THREADS=2",
-			"VV_BASE_SLOTS=2",
-			"VV_MAX_SLOTS=4",
+			"VV_BASE_SLOTS=1",
+			"VV_MAX_SLOTS=2",
+			"VV_BASE_IDLE_TTL=90s",
+			"VV_BURST_IDLE_TTL=45s",
+			"VV_UNCLAIMED_PREWARM_TTL=30s",
 			"VV_MAX_RSS_MB="+strconv.Itoa(DefaultVoicevoxMaxRSSMB),
+			"VV_CORE_ORT_ARENA=disabled",
+			"VV_CORE_ARENA_SHRINK=true",
+			"VV_CORE_GLOBAL_THREADS=2",
+			"VV_CORE_TALK_ONLY=true",
+			"VV_CORE_LAZY_JTALK=true",
+			"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
 			env = append(env, "VV_VVM_BASE_URL="+baseURL)
