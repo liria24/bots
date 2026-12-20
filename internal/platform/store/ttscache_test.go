@@ -162,8 +162,8 @@ func TestBotsDBMigrationV4ToV5AndSessionCatalogTables(t *testing.T) {
 	defer s.Close(ctx)
 
 	var ver int
-	if err := s.BotsReader().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&ver); err != nil || ver != 5 {
-		t.Fatalf("expected schema version 5 after v4->v5 migration, got %d err=%v", ver, err)
+	if err := s.BotsReader().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&ver); err != nil || ver != 6 {
+		t.Fatalf("expected schema version 6 after v4->v6 migration, got %d err=%v", ver, err)
 	}
 
 	// Active sessions CRUD + atomic 1-time Pop.

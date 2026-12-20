@@ -512,7 +512,9 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	}
 	mu.Unlock()
 
-	// M-2: Closing DB causes settings lookup error -> resolveUserSynthesisRequest returns err and TYPING_START skips prewarm.
+	// M-2: Closing DB causes settings lookup error for uncached entries -> resolveUserSynthesisRequest returns err and TYPING_START skips prewarm.
+	b.invalidateGuildSettings(guildID.String())
+	b.invalidateUserPref("", userVV.String())
 	_ = st.Close(ctx)
 	if _, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userVV.String()); err == nil {
 		t.Fatal("M-2: expected error from resolveUserSynthesisRequest when store is closed")
@@ -523,6 +525,96 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	if verHits.Load() != callsBefore {
 		t.Fatal("M-2: expected TYPING_START skipped on DB lookup error")
 	}
+}
+
+func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guildID := snowflake.ID(600)
+	vcID := snowflake.ID(601)
+	tcID := snowflake.ID(602)
+	userID := snowflake.ID(603)
+
+	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: "mei_normal",
+		SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true,
+	})
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+		GuildID: guildID.String(), UserID: userID.String(), Provider: speech.ProviderVoicevox, StyleID: 21, SpeedScale: 1.1,
+	})
+
+	var prewarmHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			prewarmHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Unix(1750000000, 0).UTC()
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b.nowFn = func() time.Time { return now }
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	// Warm settings cache (including a negative lookup user).
+	req, _, src, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
+	if err != nil || src != "guild_override" || req.StyleID != 21 {
+		t.Fatalf("warm lookup: req=%+v src=%s err=%v", req, src, err)
+	}
+	if _, _, src2, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), "9999"); err != nil || src2 != "guild_default" {
+		t.Fatalf("warm negative lookup: src=%s err=%v", src2, err)
+	}
+
+	// Close DB reader: warm cache must still serve with 0 DB queries!
+	_ = st.BotsReader().Close()
+	reqWarm, _, srcWarm, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
+	if err != nil || srcWarm != "guild_override" || reqWarm.StyleID != 21 {
+		t.Fatalf("expected warm cache hit with closed reader, got req=%+v src=%s err=%v", reqWarm, srcWarm, err)
+	}
+	if _, _, srcNeg, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), "9999"); err != nil || srcNeg != "guild_default" {
+		t.Fatalf("expected negative cache hit with closed reader, got src=%s err=%v", srcNeg, err)
+	}
+
+	// Global user invalidation clears cached entries for userID.
+	b.invalidateUserPref("", userID.String())
+	if _, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String()); err == nil {
+		t.Fatal("expected DB error after global user invalidation with closed reader")
+	}
+
+	// Typing pre-gate: suppresses duplicate checks within 30s and resets after invalidation or rollback.
+	if !b.claimTypingGate(guildID, userID) {
+		t.Fatal("expected initial claimTypingGate allowed")
+	}
+	if b.claimTypingGate(guildID, userID) {
+		t.Fatal("expected duplicate claimTypingGate blocked within 30s")
+	}
+	b.rollbackTypingGate(guildID, userID)
+	if !b.claimTypingGate(guildID, userID) {
+		t.Fatal("expected claimTypingGate allowed after rollback")
+	}
+	b.invalidateUserPref(guildID.String(), userID.String())
+	if !b.claimTypingGate(guildID, userID) {
+		t.Fatal("expected claimTypingGate allowed after user invalidation")
+	}
+	now = now.Add(31 * time.Second)
+	if !b.claimTypingGate(guildID, userID) {
+		t.Fatal("expected claimTypingGate allowed after 30s cooldown")
+	}
+	_ = vcID
+	_ = tcID
+	_ = st.Close(ctx)
 }
 
 type fakeInspector struct {

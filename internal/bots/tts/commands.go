@@ -426,6 +426,7 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 			b.editDeferred(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateGuildSettings(guildID.String())
 		b.editDeferred(e, fmt.Sprintf("✅ サーバー既定の読み上げ速度を `%.2fx` に設定しました（個人ボイス設定があるユーザーはそちらが優先されます）。", rate))
 
 	case "volume":
@@ -450,6 +451,7 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 			b.editDeferred(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateGuildSettings(guildID.String())
 		b.editDeferred(e, fmt.Sprintf("🔊 このサーバーの読み上げ音量を `%d%%` に設定しました（標準: 100%%）。", percent))
 	}
 }
@@ -564,6 +566,7 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateUserPref(prefGuildID, userID)
 
 		req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 		if err != nil {
@@ -619,6 +622,7 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		if err != nil {
 			return "", err
 		}
+		b.invalidateUserPref(guildID, userID)
 		if !deleted {
 			return "このサーバー限定の個別設定はありません。", nil
 		}
@@ -628,6 +632,7 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		if err != nil {
 			return "", err
 		}
+		b.invalidateUserPref("", userID)
 		if !deleted {
 			return "全サーバー共通の個別設定はありません。", nil
 		}
@@ -637,6 +642,7 @@ func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope str
 		if err != nil {
 			return "", err
 		}
+		b.invalidateUserPref("", userID)
 		if n == 0 {
 			return "個別設定は登録されていません（既にサーバー既定を使用しています）。", nil
 		}
@@ -724,6 +730,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		b.editDeferred(e, errMsgGenericSave)
 		return
 	}
+	b.invalidateGuildSettings(guildID)
 	if hasAutoRead && e.GuildID() != nil {
 		b.pipeline.SetAutoReadVCChat(*e.GuildID(), cfg.AutoReadTextInVoice)
 	}

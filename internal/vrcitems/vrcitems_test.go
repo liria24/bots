@@ -731,3 +731,47 @@ func TestNSFWNormalizationObfuscationAndCorruptSubscriptionFailClosed(t *testing
 		t.Fatalf("expected valid empty-sources subscription g-valid to receive 1 message, got %d", len(api.sentMessages[102]))
 	}
 }
+
+func TestSafetyFilterCachesBlocklistAndInvalidates(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	sf := NewSafetyFilter(st, nil, nil)
+	items := []CatalogItem{{SourceID: "booth", ExternalID: "123", ShopID: "shopA", Title: "Test"}}
+
+	// Warm cache (empty blocklist).
+	out, err := sf.FilterItems(ctx, items)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("initial filter: len=%d err=%v", len(out), err)
+	}
+
+	// Add blocklist rule in DB WITHOUT invalidating -> cached filter still returns item.
+	if err := st.AddBlocklistEntry(ctx, store.BlocklistEntry{Kind: "item", SourceID: "booth", TargetID: "123"}); err != nil {
+		t.Fatal(err)
+	}
+	outCached, err := sf.FilterItems(ctx, items)
+	if err != nil || len(outCached) != 1 {
+		t.Fatalf("expected cached filter to stay warm before Invalidate, got len=%d err=%v", len(outCached), err)
+	}
+
+	// After Invalidate -> reloads and blocks item.
+	sf.Invalidate()
+	outBlocked, err := sf.FilterItems(ctx, items)
+	if err != nil || len(outBlocked) != 0 {
+		t.Fatalf("expected item blocked after Invalidate, got len=%d err=%v", len(outBlocked), err)
+	}
+
+	// Remove rule + Invalidate -> item allowed again.
+	if _, err := st.RemoveBlocklistEntry(ctx, "item", "booth", "123"); err != nil {
+		t.Fatal(err)
+	}
+	sf.Invalidate()
+	outUnblocked, err := sf.FilterItems(ctx, items)
+	if err != nil || len(outUnblocked) != 1 {
+		t.Fatalf("expected item unblocked after removal + Invalidate, got len=%d err=%v", len(outUnblocked), err)
+	}
+}

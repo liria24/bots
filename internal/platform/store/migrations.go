@@ -184,6 +184,12 @@ var botsMigrations = []migration{
 			);`,
 		},
 	},
+	{
+		version: 6,
+		stmts: []string{
+			`CREATE INDEX IF NOT EXISTS idx_tts_user_prefs_user_guild ON tts_user_prefs (user_id, guild_id);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{

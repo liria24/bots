@@ -288,8 +288,8 @@ func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Tim
 	}
 	entry.ScoreUpdatedAt = time.Unix(scoreUpdatedAt, 0).UTC()
 
-	// Buffer hit in memory and flush to SQLite writer at most once per 5-minute throttle window per key.
-	var flushBatch map[string]pendingCacheTouch
+	// Buffer hit in memory and trigger a non-blocking async flush at most once per 5-minute throttle window.
+	keyPrefix := cacheKeyPrefix(cacheKey)
 	s.touchMu.Lock()
 	pt := s.pendingTouch[cacheKey]
 	pt.hits++
@@ -297,24 +297,15 @@ func (s *Store) GetAudioCache(ctx context.Context, cacheKey string, now time.Tim
 		pt.lastAccessed = now
 	}
 	s.pendingTouch[cacheKey] = pt
-	lastSync := s.lastTouchSync[cacheKey]
+	lastSync := s.lastTouchSync[keyPrefix]
 	shouldFlush := (!lastSync.IsZero() && now.Sub(lastSync) >= audioCacheTouchThrottle) ||
 		(lastSync.IsZero() && now.Sub(entry.LastAccessedAt) >= audioCacheTouchThrottle)
-	if shouldFlush {
-		flushBatch = map[string]pendingCacheTouch{cacheKey: pt}
-		delete(s.pendingTouch, cacheKey)
-	}
 	s.touchMu.Unlock()
 
-	if len(flushBatch) > 0 {
-		if fErr := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
-			return s.flushCacheTouchesTx(ctx, tx, flushBatch)
-		}); fErr != nil {
-			s.restorePendingTouches(flushBatch)
-		} else {
-			s.touchMu.Lock()
-			s.lastTouchSync[cacheKey] = flushBatch[cacheKey].lastAccessed
-			s.touchMu.Unlock()
+	if shouldFlush && s.touchFlushCh != nil {
+		select {
+		case s.touchFlushCh <- struct{}{}:
+		default:
 		}
 	}
 
@@ -350,6 +341,8 @@ func (s *Store) restorePendingTouches(touches map[string]pendingCacheTouch) {
 }
 
 func (s *Store) flushPendingCacheTouches(ctx context.Context) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	touches := s.takePendingTouches()
 	if len(touches) == 0 {
 		return nil
@@ -361,27 +354,46 @@ func (s *Store) flushPendingCacheTouches(ctx context.Context) error {
 		return err
 	}
 	s.touchMu.Lock()
+	var pruneRef time.Time
 	for k, pt := range touches {
-		s.lastTouchSync[k] = pt.lastAccessed
+		s.lastTouchSync[cacheKeyPrefix(k)] = pt.lastAccessed
+		if pt.lastAccessed.After(pruneRef) {
+			pruneRef = pt.lastAccessed
+		}
 	}
+	s.pruneTouchSyncLocked(pruneRef)
 	s.touchMu.Unlock()
 	return nil
+}
+
+func (s *Store) pruneTouchSyncLocked(ref time.Time) {
+	if ref.IsZero() || len(s.lastTouchSync) == 0 {
+		return
+	}
+	cutoff := ref.Add(-2 * audioCacheTouchThrottle)
+	for p, ts := range s.lastTouchSync {
+		if ts.Before(cutoff) {
+			delete(s.lastTouchSync, p)
+		}
+	}
 }
 
 func (s *Store) flushCacheTouchesTx(ctx context.Context, tx *sql.Tx, touches map[string]pendingCacheTouch) error {
 	if len(touches) == 0 {
 		return nil
 	}
-	selStmt, err := tx.PrepareContext(ctx,
-		`SELECT hit_score, score_updated_at, last_accessed_at FROM tts_audio_cache WHERE cache_key = ?;`,
-	)
-	if err != nil {
-		return err
-	}
-	defer selStmt.Close()
-
+	halfLife := AudioCacheDecayHalfLife.Seconds()
 	updStmt, err := tx.PrepareContext(ctx,
-		`UPDATE tts_audio_cache SET last_accessed_at = ?, hit_score = ?, score_updated_at = ? WHERE cache_key = ?;`,
+		`UPDATE tts_audio_cache
+		 SET
+		   hit_score = CASE
+		     WHEN COALESCE(NULLIF(score_updated_at, 0), last_accessed_at) >= MAX(last_accessed_at, ?)
+		       THEN hit_score + ?
+		     ELSE hit_score * POWER(0.5, CAST((MAX(last_accessed_at, ?) - COALESCE(NULLIF(score_updated_at, 0), last_accessed_at)) AS REAL) / ?) + ?
+		   END,
+		   score_updated_at = MAX(last_accessed_at, ?),
+		   last_accessed_at = MAX(last_accessed_at, ?)
+		 WHERE cache_key = ?;`,
 	)
 	if err != nil {
 		return err
@@ -392,24 +404,9 @@ func (s *Store) flushCacheTouchesTx(ctx context.Context, tx *sql.Tx, touches map
 		if pt.hits <= 0 {
 			continue
 		}
-		var curScore float64
-		var curUpdated, curLastAccessed int64
-		err := selStmt.QueryRowContext(ctx, k).Scan(&curScore, &curUpdated, &curLastAccessed)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if curUpdated == 0 {
-			curUpdated = curLastAccessed
-		}
 		touchUnix := pt.lastAccessed.Unix()
-		if touchUnix < curLastAccessed {
-			touchUnix = curLastAccessed
-		}
-		newScore := decayedLFUScore(curScore, curUpdated, touchUnix) + float64(pt.hits)
-		if _, err := updStmt.ExecContext(ctx, touchUnix, newScore, touchUnix, k); err != nil {
+		hits := float64(pt.hits)
+		if _, err := updStmt.ExecContext(ctx, touchUnix, hits, touchUnix, halfLife, hits, touchUnix, touchUnix, k); err != nil {
 			return err
 		}
 	}
@@ -571,6 +568,9 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	var touches map[string]pendingCacheTouch
 	var evictedKeys []string
 	var insertedNew bool
+
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 
 	err := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
 		var (
@@ -953,15 +953,20 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	s.cacheKeysMu.Unlock()
 
 	s.touchMu.Lock()
+	pruneRef := lastAccessed
 	for k, pt := range touches {
-		s.lastTouchSync[k] = pt.lastAccessed
+		s.lastTouchSync[cacheKeyPrefix(k)] = pt.lastAccessed
+		if pt.lastAccessed.After(pruneRef) {
+			pruneRef = pt.lastAccessed
+		}
 	}
-	s.lastTouchSync[entry.CacheKey] = lastAccessed
+	s.lastTouchSync[cacheKeyPrefix(entry.CacheKey)] = lastAccessed
 	delete(s.pendingTouch, entry.CacheKey)
 	for _, k := range evictedKeys {
 		delete(s.pendingTouch, k)
-		delete(s.lastTouchSync, k)
+		delete(s.lastTouchSync, cacheKeyPrefix(k))
 	}
+	s.pruneTouchSyncLocked(pruneRef)
 	s.touchMu.Unlock()
 	return nil
 }
@@ -1093,18 +1098,38 @@ func (s *Store) GetTTSUserPref(ctx context.Context, guildID, userID string) (*TT
 	return &pref, nil
 }
 
-// ResolveTTSUserPref resolves a user's voice preference preferring (guildID, userID) over global ("", userID).
+// ResolveTTSUserPref resolves a user's voice preference preferring (guildID, userID) over global ("", userID)
+// in a single query.
 func (s *Store) ResolveTTSUserPref(ctx context.Context, guildID, userID string) (*TTSUserPref, error) {
-	if guildID != "" {
-		pref, err := s.GetTTSUserPref(ctx, guildID, userID)
-		if err != nil {
-			return nil, err
-		}
-		if pref != nil {
-			return pref, nil
-		}
+	if guildID == "" {
+		return s.GetTTSUserPref(ctx, "", userID)
 	}
-	return s.GetTTSUserPref(ctx, "", userID)
+	var pref TTSUserPref
+	var alpha sql.NullFloat64
+	var updatedAt int64
+	err := s.bots.reader.QueryRowContext(ctx,
+		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, updated_at
+		 FROM tts_user_prefs
+		 WHERE user_id = ? AND guild_id IN (?, '')
+		 ORDER BY (guild_id = ?) DESC
+		 LIMIT 1;`,
+		userID, guildID, guildID,
+	).Scan(
+		&pref.GuildID, &pref.UserID, &pref.Provider, &pref.VoiceID, &pref.StyleID,
+		&pref.SpeedScale, &pref.PitchScale, &alpha, &updatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve tts user pref: %w", err)
+	}
+	if alpha.Valid {
+		v := alpha.Float64
+		pref.AlphaScale = &v
+	}
+	pref.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	return &pref, nil
 }
 
 // UpsertTTSUserPref creates or updates a user voice preference.

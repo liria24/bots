@@ -55,27 +55,141 @@ type Config struct {
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk
 // and embedded on-demand (or remote) voicevox-go with smart prewarming and immediate unload.
 type Bot struct {
-	cfg          Config
-	store        *store.Store
-	guard        *guildguard.Guard
-	catalog      *speech.SpeakerCatalog
-	prewarm      *speech.PrewarmTracker
-	vvSupervisor *speech.VoicevoxSupervisor
-	wakeup       *speech.WakeupGate
-	voicevox     *speech.VoicevoxClient
-	openjtalk    *speech.OpenJTalkProvider
-	router       *speech.Router
-	dictCache    *speech.DictCache
-	pipeline     *speech.Pipeline
-	logger       *slog.Logger
-	nowFn        func() time.Time
+	cfg           Config
+	store         *store.Store
+	guard         *guildguard.Guard
+	catalog       *speech.SpeakerCatalog
+	prewarm       *speech.PrewarmTracker
+	vvSupervisor  *speech.VoicevoxSupervisor
+	wakeup        *speech.WakeupGate
+	voicevox      *speech.VoicevoxClient
+	openjtalk     *speech.OpenJTalkProvider
+	router        *speech.Router
+	dictCache     *speech.DictCache
+	settingsCache *ttsSettingsCache
+	pipeline      *speech.Pipeline
+	logger        *slog.Logger
+	nowFn         func() time.Time
 
-	mu            sync.Mutex
-	client        *bot.Client
-	healthy       atomic.Bool
-	prewarmMu     sync.Mutex
-	prewarmSeq    uint64
-	guildPrewarms map[snowflake.ID]map[uint64]context.CancelFunc
+	mu                sync.Mutex
+	client            *bot.Client
+	healthy           atomic.Bool
+	prewarmMu         sync.Mutex
+	prewarmSeq        uint64
+	guildPrewarms     map[snowflake.ID]map[uint64]context.CancelFunc
+	typingGateMu      sync.Mutex
+	typingPrewarmGate map[typingGateKey]time.Time
+}
+
+type typingGateKey struct {
+	guildID snowflake.ID
+	userID  snowflake.ID
+}
+
+type userPrefCacheKey struct {
+	guildID string
+	userID  string
+}
+
+type ttsSettingsCache struct {
+	mu            sync.RWMutex
+	version       atomic.Uint64
+	guildSettings map[string]store.TTSGuildSettings
+	userPrefs     map[userPrefCacheKey]*store.TTSUserPref
+}
+
+func newTTSSettingsCache() *ttsSettingsCache {
+	return &ttsSettingsCache{
+		guildSettings: make(map[string]store.TTSGuildSettings),
+		userPrefs:     make(map[userPrefCacheKey]*store.TTSUserPref),
+	}
+}
+
+func cloneTTSUserPref(p *store.TTSUserPref) *store.TTSUserPref {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.AlphaScale != nil {
+		a := *p.AlphaScale
+		cp.AlphaScale = &a
+	}
+	return &cp
+}
+
+func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st *store.Store, guildID string) (store.TTSGuildSettings, error) {
+	if c == nil || st == nil {
+		return st.GetTTSGuildSettings(ctx, guildID)
+	}
+	c.mu.RLock()
+	cfg, ok := c.guildSettings[guildID]
+	c.mu.RUnlock()
+	if ok {
+		return cfg, nil
+	}
+	loadVer := c.version.Load()
+	loaded, err := st.GetTTSGuildSettings(ctx, guildID)
+	if err != nil {
+		return loaded, err
+	}
+	c.mu.Lock()
+	if c.version.Load() == loadVer {
+		c.guildSettings[guildID] = loaded
+	}
+	c.mu.Unlock()
+	return loaded, nil
+}
+
+func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st *store.Store, guildID, userID string) (*store.TTSUserPref, error) {
+	if c == nil || st == nil {
+		return st.ResolveTTSUserPref(ctx, guildID, userID)
+	}
+	key := userPrefCacheKey{guildID: guildID, userID: userID}
+	c.mu.RLock()
+	cached, ok := c.userPrefs[key]
+	c.mu.RUnlock()
+	if ok {
+		return cloneTTSUserPref(cached), nil
+	}
+	loadVer := c.version.Load()
+	loaded, err := st.ResolveTTSUserPref(ctx, guildID, userID)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.version.Load() == loadVer {
+		c.userPrefs[key] = cloneTTSUserPref(loaded)
+	}
+	c.mu.Unlock()
+	return loaded, nil
+}
+
+func (c *ttsSettingsCache) InvalidateGuild(guildID string) {
+	if c == nil {
+		return
+	}
+	c.version.Add(1)
+	c.mu.Lock()
+	delete(c.guildSettings, guildID)
+	c.mu.Unlock()
+}
+
+func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
+	if c == nil {
+		return
+	}
+	c.version.Add(1)
+	c.mu.Lock()
+	if guildID == "" {
+		for k := range c.userPrefs {
+			if k.userID == userID {
+				delete(c.userPrefs, k)
+			}
+		}
+	} else {
+		delete(c.userPrefs, userPrefCacheKey{guildID: guildID, userID: userID})
+	}
+	c.mu.Unlock()
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -151,21 +265,23 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{
-		cfg:           cfg,
-		store:         st,
-		guard:         guard,
-		catalog:       catalog,
-		prewarm:       prewarm,
-		vvSupervisor:  vvSup,
-		wakeup:        wakeup,
-		voicevox:      vv,
-		openjtalk:     ojt,
-		router:        router,
-		dictCache:     dictCache,
-		pipeline:      pipeline,
-		logger:        l,
-		nowFn:         time.Now,
-		guildPrewarms: make(map[snowflake.ID]map[uint64]context.CancelFunc),
+		cfg:               cfg,
+		store:             st,
+		guard:             guard,
+		catalog:           catalog,
+		prewarm:           prewarm,
+		vvSupervisor:      vvSup,
+		wakeup:            wakeup,
+		voicevox:          vv,
+		openjtalk:         ojt,
+		router:            router,
+		dictCache:         dictCache,
+		settingsCache:     newTTSSettingsCache(),
+		pipeline:          pipeline,
+		logger:            l,
+		nowFn:             time.Now,
+		guildPrewarms:     make(map[snowflake.ID]map[uint64]context.CancelFunc),
+		typingPrewarmGate: make(map[typingGateKey]time.Time),
 	}
 
 	if vvSup != nil {
@@ -661,11 +777,15 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 	if !b.pipeline.IsMemberInVC(guildID, userID) {
 		return
 	}
+	if !b.claimTypingGate(guildID, userID) {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
 	cancel()
 	if err != nil {
+		b.rollbackTypingGate(guildID, userID)
 		b.logger.Debug("skipping TYPING_START prewarm due to settings lookup error",
 			slog.String("guild_id", guildID.String()),
 			slog.Any("err", err),
@@ -687,7 +807,70 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 	}
 
 	styleID := req.StyleID
-	go b.runTypingPrewarm(guildID, styleID, lease)
+	go func() {
+		if !b.runTypingPrewarmResult(guildID, styleID, lease) {
+			b.rollbackTypingGate(guildID, userID)
+		}
+	}()
+}
+
+func (b *Bot) claimTypingGate(guildID, userID snowflake.ID) bool {
+	now := b.nowFn()
+	key := typingGateKey{guildID: guildID, userID: userID}
+	b.typingGateMu.Lock()
+	defer b.typingGateMu.Unlock()
+	if b.typingPrewarmGate == nil {
+		b.typingPrewarmGate = make(map[typingGateKey]time.Time)
+	}
+	if last, ok := b.typingPrewarmGate[key]; ok && now.Sub(last) < speech.DefaultPrewarmCooldown {
+		return false
+	}
+	if len(b.typingPrewarmGate) > 1024 {
+		cutoff := now.Add(-speech.DefaultPrewarmCooldown)
+		for k, ts := range b.typingPrewarmGate {
+			if ts.Before(cutoff) {
+				delete(b.typingPrewarmGate, k)
+			}
+		}
+	}
+	b.typingPrewarmGate[key] = now
+	return true
+}
+
+func (b *Bot) rollbackTypingGate(guildID, userID snowflake.ID) {
+	b.typingGateMu.Lock()
+	delete(b.typingPrewarmGate, typingGateKey{guildID: guildID, userID: userID})
+	b.typingGateMu.Unlock()
+}
+
+func (b *Bot) invalidateGuildSettings(guildID string) {
+	b.settingsCache.InvalidateGuild(guildID)
+	if gid, err := snowflake.Parse(guildID); err == nil {
+		b.typingGateMu.Lock()
+		for k := range b.typingPrewarmGate {
+			if k.guildID == gid {
+				delete(b.typingPrewarmGate, k)
+			}
+		}
+		b.typingGateMu.Unlock()
+	}
+}
+
+func (b *Bot) invalidateUserPref(guildID, userID string) {
+	b.settingsCache.InvalidateUser(guildID, userID)
+	if uid, err := snowflake.Parse(userID); err == nil {
+		b.typingGateMu.Lock()
+		if guildID == "" {
+			for k := range b.typingPrewarmGate {
+				if k.userID == uid {
+					delete(b.typingPrewarmGate, k)
+				}
+			}
+		} else if gid, err := snowflake.Parse(guildID); err == nil {
+			delete(b.typingPrewarmGate, typingGateKey{guildID: gid, userID: uid})
+		}
+		b.typingGateMu.Unlock()
+	}
 }
 
 func (b *Bot) beginPrewarmContext(guildID snowflake.ID) (context.Context, func(), bool) {
@@ -753,10 +936,14 @@ func (b *Bot) cancelAllPrewarms() {
 }
 
 func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
+	_ = b.runTypingPrewarmResult(guildID, styleID, lease)
+}
+
+func (b *Bot) runTypingPrewarmResult(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) bool {
 	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
 	if !ok {
 		b.prewarm.Rollback(lease)
-		return
+		return false
 	}
 	defer cleanup()
 	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
@@ -766,7 +953,9 @@ func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.P
 			slog.Int("style_id", styleID),
 			slog.Any("err", err),
 		)
+		return false
 	}
+	return true
 }
 
 // handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using voicevox.
@@ -830,7 +1019,7 @@ func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
 func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
 	guildCfg := b.defaultGuildSettings(guildID)
 	if b.store != nil {
-		loaded, err := b.store.GetTTSGuildSettings(ctx, guildID)
+		loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
 		if err != nil {
 			return speech.NormalizeRequest(speech.SynthesisRequest{
 				Provider:      guildCfg.DefaultProvider,
@@ -841,7 +1030,7 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 		}
 		guildCfg = loaded
 
-		pref, err := b.store.ResolveTTSUserPref(ctx, guildID, userID)
+		pref, err := b.settingsCache.ResolveUserPref(ctx, b.store, guildID, userID)
 		if err != nil {
 			return b.resolveGuildDefaultRequest(guildCfg, userID), guildCfg, "guild_default", err
 		}

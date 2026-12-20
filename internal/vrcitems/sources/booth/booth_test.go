@@ -186,3 +186,13 @@ func TestCheckBoothRedirect(t *testing.T) {
 		t.Fatal("expected redirect blocked after 5 hops")
 	}
 }
+
+func BenchmarkParseStream(b *testing.B) {
+	data := []byte(sampleBoothHTML)
+	now := time.Unix(1750000000, 0).UTC()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseStream(bytes.NewReader(data), DefaultBaseURL, now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -235,8 +235,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("expected bots.db schema_migrations version 5, got %d", version)
+	if version != 6 {
+		t.Fatalf("expected bots.db schema_migrations version 6, got %d", version)
 	}
 
 	var cacheVersion int
@@ -721,5 +721,89 @@ func TestSubscriptionCorruptSourcesFailClosed(t *testing.T) {
 		if sub.GuildID == "g-all" && sub.SourcesCorrupt {
 			t.Fatalf("ListSubscriptions valid mismatch: %+v", sub)
 		}
+	}
+}
+
+func TestLayer5SQLiteIndexPragmasResolveAndAsyncTouchPower(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. Migration v6 index exists.
+	var idxName string
+	if err := s.BotsReader().QueryRowContext(ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tts_user_prefs_user_guild';`,
+	).Scan(&idxName); err != nil || idxName != "idx_tts_user_prefs_user_guild" {
+		t.Fatalf("expected idx_tts_user_prefs_user_guild index, got %q err=%v", idxName, err)
+	}
+
+	// 2. buildSQLiteDSNWithCache includes temp_store(MEMORY) and cache_size.
+	dsn := buildSQLiteDSNWithCache("/tmp/tts_cache.db", false, -8000)
+	if !strings.Contains(dsn, "temp_store%28MEMORY%29") && !strings.Contains(dsn, "temp_store(MEMORY)") {
+		t.Fatalf("expected temp_store(MEMORY) pragma in dsn=%s", dsn)
+	}
+	if !strings.Contains(dsn, "cache_size%28-8000%29") && !strings.Contains(dsn, "cache_size(-8000)") {
+		t.Fatalf("expected cache_size(-8000) pragma in dsn=%s", dsn)
+	}
+
+	// 3. Single-query ResolveTTSUserPref prefers guild override over global.
+	if err := s.UpsertTTSUserPref(ctx, TTSUserPref{GuildID: "", UserID: "u1", Provider: "openjtalk", VoiceID: "global", SpeedScale: 1.0}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ResolveTTSUserPref(ctx, "g1", "u1")
+	if err != nil || got == nil || got.GuildID != "" || got.VoiceID != "global" {
+		t.Fatalf("expected global pref, got %+v err=%v", got, err)
+	}
+	if err := s.UpsertTTSUserPref(ctx, TTSUserPref{GuildID: "g1", UserID: "u1", Provider: "voicevox", StyleID: 7, SpeedScale: 1.2}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.ResolveTTSUserPref(ctx, "g1", "u1")
+	if err != nil || got == nil || got.GuildID != "g1" || got.StyleID != 7 {
+		t.Fatalf("expected guild override pref, got %+v err=%v", got, err)
+	}
+
+	// 4. SQLite POWER() decay accuracy in flushCacheTouchesTx & lastTouchSync pruning.
+	t0 := time.Unix(1750000000, 0).UTC()
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey:       "decay-key",
+		StyleID:        1,
+		SpeedScale:     1.0,
+		TextHash:       "h",
+		OpusBlob:       []byte{1, 2, 3, 4},
+		LastAccessedAt: t0,
+		CreatedAt:      t0,
+		ScoreUpdatedAt: t0,
+	}, 1024); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an ancient lastTouchSync entry to verify pruning.
+	oldPrefix := cacheKeyPrefix("stale-sync-key")
+	s.touchMu.Lock()
+	s.lastTouchSync[oldPrefix] = t0.Add(-time.Hour)
+	s.touchMu.Unlock()
+
+	t24h := t0.Add(24 * time.Hour)
+	if hit, err := s.GetAudioCache(ctx, "decay-key", t24h); err != nil || hit == nil {
+		t.Fatalf("GetAudioCache decay-key: %+v err=%v", hit, err)
+	}
+	if err := s.flushPendingCacheTouches(ctx); err != nil {
+		t.Fatalf("flushPendingCacheTouches: %v", err)
+	}
+
+	var score float64
+	if err := s.TTSCacheReader().QueryRowContext(ctx,
+		`SELECT hit_score FROM tts_audio_cache WHERE cache_key = 'decay-key';`,
+	).Scan(&score); err != nil {
+		t.Fatal(err)
+	}
+	// Initial hit_score = 1.0; after 24h (1 half-life) decay = 0.5; + 1 hit = 1.5.
+	if score < 1.49 || score > 1.51 {
+		t.Fatalf("expected decayed hit_score ~1.5 from SQLite POWER(), got %f", score)
+	}
+
+	s.touchMu.Lock()
+	_, staleStillPresent := s.lastTouchSync[oldPrefix]
+	s.touchMu.Unlock()
+	if staleStillPresent {
+		t.Fatal("expected stale lastTouchSync entry pruned after flush")
 	}
 }
