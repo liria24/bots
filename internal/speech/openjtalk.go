@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -29,6 +30,9 @@ type OpenJTalkConfig struct {
 	MaxConcurrency int
 	Timeout        time.Duration
 	OpusEncoder    OpusEncoder
+
+	// Unexported test hook (never set in production).
+	testEnv []string
 }
 
 // OpenJTalkProvider synthesizes speech locally using the `open_jtalk` CLI binary
@@ -41,6 +45,7 @@ type OpenJTalkProvider struct {
 	encoder    OpusEncoder
 	logger     *slog.Logger
 	sem        chan struct{}
+	testEnv    []string
 }
 
 // NewOpenJTalkProvider creates a bounded-concurrency Open JTalk SpeechProvider.
@@ -83,6 +88,7 @@ func NewOpenJTalkProvider(cfg OpenJTalkConfig, logger *slog.Logger) *OpenJTalkPr
 		encoder:    enc,
 		logger:     logger.With(slog.String("component", "speech-openjtalk")),
 		sem:        make(chan struct{}, conc),
+		testEnv:    append([]string(nil), cfg.testEnv...),
 	}
 }
 
@@ -103,6 +109,9 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	normalizedText := normalizeOpenJTalkInput(norm.Text)
 	if normalizedText == "" {
 		return nil, errors.New("openjtalk: empty synthesis text")
+	}
+	if utf8.RuneCountInString(normalizedText) > HardMaxChunkRunes {
+		return nil, fmt.Errorf("openjtalk: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
 	}
 
 	// Acquire concurrency semaphore respecting caller context.
@@ -130,14 +139,31 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, p.binaryPath, args...)
+	// Restrict child environment to a minimal allowlist so parent secrets never leak to open_jtalk.
+	cmdEnv := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"LC_ALL=C.UTF-8",
+		"LANG=C.UTF-8",
+	}
+	if len(p.testEnv) > 0 {
+		cmdEnv = append(cmdEnv, p.testEnv...)
+	}
+	cmd.Env = cmdEnv
 	cmd.Stdin = strings.NewReader(normalizedText)
 
-	stdout := &limitedBuffer{limit: maxSynthesisWAVBytes}
+	stdout := &limitedBuffer{
+		limit:         maxSynthesisWAVBytes,
+		errOnOverflow: true,
+		onOverflow:    cancel,
+	}
 	stderr := &limitedBuffer{limit: maxOpenJTalkStderrBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
+		if stdout.overflow {
+			return nil, errors.New("openjtalk wav output exceeded 16 MiB limit")
+		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if errMsg != "" {
 			return nil, fmt.Errorf("openjtalk exec failed: %w (%s)", err, errMsg)
@@ -168,10 +194,14 @@ func normalizeOpenJTalkInput(s string) string {
 	return strings.TrimSpace(s)
 }
 
+var errLimitedBufferOverflow = errors.New("output buffer limit exceeded")
+
 type limitedBuffer struct {
-	buf      bytes.Buffer
-	limit    int64
-	overflow bool
+	buf           bytes.Buffer
+	limit         int64
+	overflow      bool
+	errOnOverflow bool
+	onOverflow    func()
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
@@ -181,11 +211,23 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	rem := b.limit - int64(b.buf.Len())
 	if rem <= 0 {
 		b.overflow = true
+		if b.onOverflow != nil {
+			b.onOverflow()
+		}
+		if b.errOnOverflow {
+			return 0, errLimitedBufferOverflow
+		}
 		return len(p), nil
 	}
 	if int64(len(p)) > rem {
 		b.overflow = true
 		_, _ = b.buf.Write(p[:int(rem)])
+		if b.onOverflow != nil {
+			b.onOverflow()
+		}
+		if b.errOnOverflow {
+			return int(rem), errLimitedBufferOverflow
+		}
 		return len(p), nil
 	}
 	_, _ = b.buf.Write(p)

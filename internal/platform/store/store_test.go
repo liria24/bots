@@ -3,6 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -636,5 +639,41 @@ func TestTTSDictionaryCRUD(t *testing.T) {
 	deleted, err := s.DeleteTTSDictionaryEntry(ctx, "g1", "w")
 	if err != nil || !deleted {
 		t.Fatalf("expected deleted=true, got %v err=%v", deleted, err)
+	}
+}
+
+func TestStoreRestrictivePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are verified on Linux/Unix")
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	s, err := Open(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	di, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dataDir: %v", err)
+	}
+	if perm := di.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected dataDir mode 0700, got %#o", perm)
+	}
+	for _, name := range []string{"bots.db", "tts_cache.db"} {
+		fi, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected %s mode 0600, got %#o", name, perm)
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if sfi, err := os.Stat(filepath.Join(dir, name+suffix)); err == nil {
+				if perm := sfi.Mode().Perm(); perm != 0o600 {
+					t.Fatalf("expected %s%s mode 0600, got %#o", name, suffix, perm)
+				}
+			}
+		}
 	}
 }
