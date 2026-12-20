@@ -206,17 +206,17 @@ func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate,
 		if t, ok := data.OptInt("type"); ok {
 			actType = t
 		}
-		if err := b.applyPresence(ctx, b.client, msg, actType); err != nil {
-			b.editDeferred(e, fmt.Sprintf("プレゼンス更新に失敗しました: %v", err))
-			return
-		}
-		if _, err := b.store.SaveBotStatus(ctx, store.BotStatusEntry{
+		if err := b.saveAndApplyBotStatus(ctx, store.BotStatusEntry{
 			BotName:      "liria",
 			Message:      msg,
 			ActivityType: actType,
 			SetBy:        e.User().ID.String(),
 		}); err != nil {
-			b.editDeferred(e, fmt.Sprintf("履歴の保存に失敗しました: %v", err))
+			if errors.Is(err, errStatusSaveFailed) {
+				b.editDeferred(e, "❌ ステータスの保存に失敗しました。時間をおいて再度お試しください。")
+			} else {
+				b.editDeferred(e, "⚠️ ステータスは保存されましたが、反映に失敗しました。時間をおいて再度お試しください。")
+			}
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("✅ ステータスを更新しました: **%s** (`%s`)", msg, activityLabel(actType)))
@@ -228,7 +228,8 @@ func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate,
 		}
 		entries, err := b.store.ListBotStatuses(ctx, "liria", limit)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("履歴取得に失敗しました: %v", err))
+			b.logger.Error("failed to list bot status history", slog.Any("err", err))
+			b.editDeferred(e, "❌ 履歴の取得に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if len(entries) == 0 {
@@ -265,7 +266,8 @@ func (b *Bot) handleWhoamiCommand(e *events.ApplicationCommandInteractionCreate)
 
 	isOwner, grants, err := b.authz.ListAuthorizedServices(ctx, e.User().ID)
 	if err != nil {
-		b.editDeferred(e, fmt.Sprintf("権限情報の取得に失敗しました: %v", err))
+		b.logger.Error("failed to load authorized services for /whoami", slog.Any("err", err))
+		b.editDeferred(e, "❌ 権限情報の取得に失敗しました。時間をおいて再度お試しください。")
 		return
 	}
 	tierLabel := "権限なし (Guest)"
@@ -303,6 +305,10 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 	case "add":
 		svc := strings.TrimSpace(data.String("service"))
 		topic := strings.TrimSpace(data.String("topic"))
+		if !isValidRouteTopic(topic) {
+			b.editDeferred(e, "⚠️ トピック名は英小文字・数字で始まり、英小文字・数字・`.`・`_`・`-` の 64 文字以内、または `*` を指定してください。")
+			return
+		}
 		ch, ok := data.OptChannel("channel")
 		if !ok || ch.ID == 0 {
 			b.editDeferred(e, "⚠️ 送信先チャンネルが指定されていません。")
@@ -329,7 +335,8 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 		rawWH, _ := data.OptString("webhook_url")
 		webhookID, webhookToken, vErr := validateRouteTarget(ctx, e.Client().Rest, guildID, ch.ID, rawWH)
 		if vErr != nil {
-			b.editDeferred(e, fmt.Sprintf("⚠️ %v", vErr))
+			b.logger.Warn("route target validation failed", slog.String("service_id", svc), slog.Any("err", vErr))
+			b.editDeferred(e, "⚠️ 指定されたチャンネルまたは Webhook URL が無効です。設定を確認して再度お試しください。")
 			return
 		}
 
@@ -343,7 +350,8 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			CreatedBy:    e.User().ID.String(),
 		})
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("ルート登録に失敗しました: %v", err))
+			b.logger.Error("failed to upsert notification route", slog.String("service_id", svc), slog.Any("err", err))
+			b.editDeferred(e, "❌ ルート登録に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		whNote := ""
@@ -371,7 +379,8 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 		}
 		n, err := b.store.DeleteNotificationRoute(ctx, svc, topic, e.GuildID().String(), chID)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("ルート削除に失敗しました: %v", err))
+			b.logger.Error("failed to delete notification route", slog.String("service_id", svc), slog.Any("err", err))
+			b.editDeferred(e, "❌ ルート削除に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		b.editDeferred(e, fmt.Sprintf("🗑️ %d 件の通知ルートを削除しました (`%s` / `%s`)。", n, svc, topic))
@@ -388,7 +397,8 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 		}
 		routes, err := b.store.ListNotificationRoutes(ctx, svcFilter)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("ルート取得に失敗しました: %v", err))
+			b.logger.Error("failed to list notification routes", slog.String("service_id", svcFilter), slog.Any("err", err))
+			b.editDeferred(e, "❌ ルート取得に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		visible := filterVisibleRoutes(ctx, b.authz, e.User().ID, *e.GuildID(), routes)
@@ -526,7 +536,8 @@ func (b *Bot) handleTestCommand(e *events.ApplicationCommandInteractionCreate, d
 		Body:     fmt.Sprintf("<@%s> から `/test` によりキュー投入されました。", e.User().ID.String()),
 	})
 	if err != nil {
-		b.editDeferred(e, fmt.Sprintf("❌ テスト通知のキュー投入に失敗しました: %v", err))
+		b.logger.Error("failed to enqueue test notification", slog.String("service_id", svc), slog.Any("err", err))
+		b.editDeferred(e, "❌ テスト通知のキュー投入に失敗しました。時間をおいて再度お試しください。")
 		return
 	}
 	b.editDeferred(e, fmt.Sprintf("✅ テスト通知をキューへ積みました (`%s`)。", jobID))
@@ -542,6 +553,27 @@ func (b *Bot) handleHelpCommand(e *events.ApplicationCommandInteractionCreate) {
 		AddField("`/test`", "指定サービス・トピックのテスト通知を非同期キューへ送信します。", false).
 		AddField("`/status set|history`", "（オーナー限定）Bot ステータスの変更と履歴表示を行います。", false)
 	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
+}
+
+var (
+	errStatusSaveFailed     = errors.New("status save failed")
+	errStatusPresenceFailed = errors.New("status presence failed")
+)
+
+func isValidRouteTopic(topic string) bool {
+	return topic == "*" || topicPattern.MatchString(topic)
+}
+
+func (b *Bot) saveAndApplyBotStatus(ctx context.Context, entry store.BotStatusEntry) error {
+	if _, err := b.store.SaveBotStatus(ctx, entry); err != nil {
+		b.logger.Error("failed to save bot status", slog.Any("err", err))
+		return fmt.Errorf("%w: %w", errStatusSaveFailed, err)
+	}
+	if err := b.applyPresence(ctx, b.client, entry.Message, entry.ActivityType); err != nil {
+		b.logger.Error("failed to apply bot presence after save", slog.Any("err", err))
+		return fmt.Errorf("%w: %w", errStatusPresenceFailed, err)
+	}
+	return nil
 }
 
 func (b *Bot) applyPresence(ctx context.Context, client *bot.Client, message string, actType int) error {
@@ -597,25 +629,60 @@ func parseDiscordWebhookURL(raw string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if u.Scheme != "https" || (u.Host != "discord.com" && u.Host != "ptb.discord.com" && u.Host != "canary.discord.com") {
-		return "", "", fmt.Errorf("discord.com の https URL を指定してください")
+	if u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("無効な webhook URL 形式です")
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	// Expected: api/webhooks/{id}/{token} or api/v10/webhooks/{id}/{token}
-	idx := -1
-	for i, p := range parts {
-		if p == "webhooks" {
-			idx = i
-			break
+	host := strings.ToLower(u.Host)
+	if u.Scheme != "https" || (host != "discord.com" && host != "ptb.discord.com" && host != "canary.discord.com") {
+		return "", "", errors.New("discord.com の https URL を指定してください")
+	}
+	if !strings.HasPrefix(u.Path, "/") || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
+		return "", "", errors.New("無効な webhook パスです")
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	var wid, wtok string
+	switch len(parts) {
+	case 4:
+		if parts[0] != "api" || parts[1] != "webhooks" {
+			return "", "", errors.New("無効な webhook パスです")
 		}
+		wid, wtok = parts[2], parts[3]
+	case 5:
+		if parts[0] != "api" || !isAPIVersionSegment(parts[1]) || parts[2] != "webhooks" {
+			return "", "", errors.New("無効な webhook パスです")
+		}
+		wid, wtok = parts[3], parts[4]
+	default:
+		return "", "", errors.New("無効な webhook パスです")
 	}
-	if idx < 0 || len(parts) < idx+3 {
-		return "", "", fmt.Errorf("webhook ID とトークンが含まれていません")
-	}
-	wid := parts[idx+1]
-	wtok := parts[idx+2]
-	if _, err := snowflake.Parse(wid); err != nil || wtok == "" {
-		return "", "", fmt.Errorf("無効な webhook ID またはトークンです")
+	if _, err := snowflake.Parse(wid); err != nil || !isValidWebhookToken(wtok) {
+		return "", "", errors.New("無効な webhook ID またはトークンです")
 	}
 	return wid, wtok, nil
+}
+
+func isAPIVersionSegment(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' {
+		return false
+	}
+	for i := 1; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidWebhookToken(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
 }

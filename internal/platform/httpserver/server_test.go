@@ -257,3 +257,106 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 		t.Fatalf("expected 503 after dispatcher shutdown, got %d (%s)", recAfterShutdown.Code, recAfterShutdown.Body.String())
 	}
 }
+
+func TestHTTPServerHardeningLimitsSecureCookieAndReplay(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	jwksSrv, key := newTestOIDCServer(t)
+	reg, err := services.NewRegistry([]services.ServiceProfile{
+		{
+			ServiceID:   "avatio",
+			DisplayName: "Avatio",
+			Issuer:      jwksSrv.URL,
+			Subject:     "worker:avatio-1",
+		},
+	}, services.WithAllowLocalhostHTTP(true))
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	verifier := oidc.NewVerifier(reg, oidc.DefaultAudience)
+	az := authz.NewAuthorizer(st, []snowflake.ID{1}, nil)
+	disp := liria.NewDispatcher(st, az, nil, 16)
+	defer disp.Shutdown(ctx)
+
+	onboard := vrcitems.NewOnboardingManager(st, 999, "sec", "https://bots.example/oauth/vrc-items/callback", "state-sec", nil)
+	defer onboard.Shutdown()
+	fakeRest := &fakeOnboardingRest{channelType: discord.ChannelTypeGuildText}
+	var tok discord.AccessTokenResponse
+	_ = json.Unmarshal([]byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600,"refresh_token":"rt","scope":"bot applications.commands webhook.incoming","webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}}`), &tok)
+	fakeRest.tokenResp = &tok
+	onboard.SetRestClient(fakeRest)
+
+	srv := NewServer(
+		Config{PublicBaseURL: "https://bots.example"},
+		verifier,
+		az,
+		disp,
+		onboard,
+		nil,
+		nil,
+	)
+	handler := srv.Handler()
+
+	// 1. >256 admins rejected.
+	many := make([]map[string]string, 257)
+	for i := range many {
+		many[i] = map[string]string{"discord_user_id": fmt.Sprintf("%d", 100000+i), "display_name": "u"}
+	}
+	bodyMany, _ := json.Marshal(map[string]any{"revision": 1, "admins": many})
+	reqMany := httptest.NewRequest(http.MethodPut, "/v1/service/admins", bytes.NewReader(bodyMany))
+	reqMany.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-many"))
+	recMany := httptest.NewRecorder()
+	handler.ServeHTTP(recMany, reqMany)
+	if recMany.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >256 admins, got %d (%s)", recMany.Code, recMany.Body.String())
+	}
+
+	// 2. DisplayName > 128 runes rejected.
+	longName := strings.Repeat("あ", 129)
+	bodyName, _ := json.Marshal(map[string]any{
+		"revision": 1,
+		"admins":   []map[string]string{{"discord_user_id": "123456", "display_name": longName}},
+	})
+	reqName := httptest.NewRequest(http.MethodPut, "/v1/service/admins", bytes.NewReader(bodyName))
+	reqName.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-longname"))
+	recName := httptest.NewRecorder()
+	handler.ServeHTTP(recName, reqName)
+	if recName.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >128-rune display_name, got %d (%s)", recName.Code, recName.Body.String())
+	}
+
+	// 3. OAuth callback clears state cookie with Secure: true under HTTPS and rejects state replay.
+	reqInst := httptest.NewRequest(http.MethodGet, "/install/vrc-items", nil)
+	recInst := httptest.NewRecorder()
+	handler.ServeHTTP(recInst, reqInst)
+	cookies := recInst.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].Secure {
+		t.Fatalf("expected Secure state cookie on HTTPS base URL, got %+v", cookies)
+	}
+
+	reqCB1 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB1.AddCookie(cookies[0])
+	recCB1 := httptest.NewRecorder()
+	handler.ServeHTTP(recCB1, reqCB1)
+	if recCB1.Code != http.StatusOK {
+		t.Fatalf("expected first callback 200, got %d", recCB1.Code)
+	}
+	cleared := recCB1.Result().Cookies()
+	if len(cleared) == 0 || cleared[0].MaxAge != -1 || !cleared[0].Secure {
+		t.Fatalf("expected deleted state cookie with Secure:true, got %+v", cleared)
+	}
+
+	reqCB2 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB2.AddCookie(cookies[0])
+	recCB2 := httptest.NewRecorder()
+	handler.ServeHTTP(recCB2, reqCB2)
+	if recCB2.Code != http.StatusBadRequest {
+		t.Fatalf("expected replayed state rejected with 400, got %d", recCB2.Code)
+	}
+}

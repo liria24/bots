@@ -101,7 +101,7 @@ func (r DictRule) effectiveReplacement() string {
 }
 
 // ApplyDictRules applies rules sequentially in slice order (priority DESC, entry_id ASC),
-// enforces MaxDictResultRunes, and normalizes whitespace.
+// enforces MaxDictResultRunes during expansion, and normalizes whitespace.
 func ApplyDictRules(text string, rules []DictRule) string {
 	if text == "" || len(rules) == 0 {
 		return text
@@ -112,6 +112,7 @@ func ApplyDictRules(text string, rules []DictRule) string {
 			continue
 		}
 		rep := r.effectiveReplacement()
+		var truncated bool
 		if r.IsRegex {
 			re := r.compiled
 			if re == nil {
@@ -121,9 +122,12 @@ func ApplyDictRules(text string, rules []DictRule) string {
 				}
 				re = compiled
 			}
-			out = re.ReplaceAllString(out, rep)
+			out, truncated = replaceAllRegexBounded(out, re, rep, MaxDictResultRunes)
 		} else {
-			out = strings.ReplaceAll(out, r.Pattern, rep)
+			out, truncated = replaceAllLiteralBounded(out, r.Pattern, rep, MaxDictResultRunes)
+		}
+		if truncated {
+			break
 		}
 		if utf8.RuneCountInString(out) > MaxDictResultRunes {
 			out = truncateRunes(out, MaxDictResultRunes)
@@ -132,6 +136,104 @@ func ApplyDictRules(text string, rules []DictRule) string {
 	}
 	out = whitespacePattern.ReplaceAllString(out, " ")
 	return strings.TrimSpace(out)
+}
+
+func writeRunesBounded(b *strings.Builder, s string, written, maxRunes int) (int, bool) {
+	if s == "" {
+		return written, written >= maxRunes
+	}
+	remaining := maxRunes - written
+	if remaining <= 0 {
+		return written, true
+	}
+	if len(s) <= remaining {
+		b.WriteString(s)
+		return written + utf8.RuneCountInString(s), false
+	}
+	count := 0
+	for i, r := range s {
+		if count >= remaining {
+			b.WriteString(s[:i])
+			return maxRunes, true
+		}
+		_ = r
+		count++
+	}
+	b.WriteString(s)
+	return written + count, false
+}
+
+func replaceAllLiteralBounded(s, old, repl string, maxRunes int) (string, bool) {
+	if old == "" || s == "" {
+		return s, false
+	}
+	first := strings.Index(s, old)
+	if first < 0 {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxRunes*4))
+	written := 0
+	pos := 0
+	for {
+		idx := first
+		if pos > 0 {
+			idx = strings.Index(s[pos:], old)
+		}
+		if idx < 0 {
+			var truncated bool
+			written, truncated = writeRunesBounded(&b, s[pos:], written, maxRunes)
+			return b.String(), truncated
+		}
+		var truncated bool
+		written, truncated = writeRunesBounded(&b, s[pos:pos+idx], written, maxRunes)
+		if truncated {
+			return b.String(), true
+		}
+		written, truncated = writeRunesBounded(&b, repl, written, maxRunes)
+		if truncated {
+			return b.String(), true
+		}
+		pos += idx + len(old)
+	}
+}
+
+func replaceAllRegexBounded(s string, re *regexp.Regexp, repl string, maxRunes int) (string, bool) {
+	if s == "" {
+		return s, false
+	}
+	if repl == "" {
+		return re.ReplaceAllString(s, ""), false
+	}
+	matches := re.FindAllStringSubmatchIndex(s, maxRunes+1)
+	if len(matches) == 0 {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxRunes*4))
+	var expandBuf []byte
+	written := 0
+	pos := 0
+	for _, loc := range matches {
+		var truncated bool
+		written, truncated = writeRunesBounded(&b, s[pos:loc[0]], written, maxRunes)
+		if truncated {
+			return b.String(), true
+		}
+		expandBuf = re.ExpandString(expandBuf[:0], repl, s, loc)
+		written, truncated = writeRunesBounded(&b, string(expandBuf), written, maxRunes)
+		if truncated {
+			return b.String(), true
+		}
+		pos = loc[1]
+	}
+	if len(matches) == maxRunes+1 {
+		// Remaining input after maxRunes+1 matches: keep bounded prefix only.
+		_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
+		return b.String(), truncated
+	}
+	_, truncated := writeRunesBounded(&b, s[pos:], written, maxRunes)
+	return b.String(), truncated
 }
 
 // ApplyDictionary applies literal rules (longest-first) and regex rules to text (PR #6 compatibility).

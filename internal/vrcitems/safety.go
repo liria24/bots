@@ -5,8 +5,10 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/liria24/bots/internal/platform/store"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -56,26 +58,44 @@ func IsValidImageMode(mode string) bool {
 	}
 }
 
+var nsfwCautionKeywordsCompact = func() []string {
+	out := make([]string, 0, len(nsfwCautionKeywords))
+	for _, kw := range nsfwCautionKeywords {
+		if c := compactCautionText(normalizeCautionText(kw)); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}()
+
 func normalizeCautionText(s string) string {
+	nfkc := norm.NFKC.String(s)
 	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
+	b.Grow(len(nfkc))
+	for _, r := range nfkc {
+		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
 		switch {
 		case r == 0x3000:
 			b.WriteByte(' ')
-		case r >= 0xFF01 && r <= 0xFF5E:
-			r -= 0xFEE0
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			b.WriteRune(r)
 		case r == '‐' || r == '‑' || r == '‒' || r == '–' || r == '—' || r == '―' || r == '−':
 			b.WriteByte('-')
-		case r >= 'A' && r <= 'Z':
-			b.WriteRune(r + ('a' - 'A'))
 		default:
-			b.WriteRune(r)
+			b.WriteRune(unicode.ToLower(r))
 		}
+	}
+	return b.String()
+}
+
+func compactCautionText(normalized string) string {
+	var b strings.Builder
+	b.Grow(len(normalized))
+	for _, r := range normalized {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
 	}
 	return b.String()
 }
@@ -96,6 +116,12 @@ func IsNSFWWarning(item CatalogItem) bool {
 	s := haystack.String()
 	for _, kw := range nsfwCautionKeywords {
 		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	compact := compactCautionText(s)
+	for _, kw := range nsfwCautionKeywordsCompact {
+		if strings.Contains(compact, kw) {
 			return true
 		}
 	}

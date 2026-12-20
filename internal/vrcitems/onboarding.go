@@ -30,6 +30,7 @@ const (
 
 	defaultDebounceDelay = 18 * time.Second
 	defaultStateTTL      = 15 * time.Minute
+	maxConsumedStates    = 4096
 )
 
 var (
@@ -77,6 +78,9 @@ type OnboardingManager struct {
 
 	pendingMu sync.Mutex
 	pending   map[snowflake.ID]*time.Timer
+
+	consumedMu     sync.Mutex
+	consumedStates map[string]time.Time
 }
 
 // OnboardingOption configures OnboardingManager.
@@ -145,6 +149,7 @@ func NewOnboardingManager(
 		logger:         logger.With(slog.String("component", "vrcitems-onboarding")),
 		nowFn:          time.Now,
 		pending:        make(map[snowflake.ID]*time.Timer),
+		consumedStates: make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -209,6 +214,38 @@ func (m *OnboardingManager) VerifyState(state string) error {
 	if err != nil || !hmac.Equal(got, expected) {
 		return ErrInvalidOAuthState
 	}
+	nonce := parts[1]
+	if nonce == "" {
+		return ErrInvalidOAuthState
+	}
+	m.consumedMu.Lock()
+	defer m.consumedMu.Unlock()
+	if m.consumedStates == nil {
+		m.consumedStates = make(map[string]time.Time)
+	}
+	for k, exp := range m.consumedStates {
+		if !now.Before(exp) {
+			delete(m.consumedStates, k)
+		}
+	}
+	if _, used := m.consumedStates[nonce]; used {
+		return ErrInvalidOAuthState
+	}
+	if len(m.consumedStates) >= maxConsumedStates {
+		// Evict the entry expiring soonest so the map stays strictly bounded.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range m.consumedStates {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(m.consumedStates, oldestKey)
+		}
+	}
+	m.consumedStates[nonce] = issuedAt.Add(defaultStateTTL)
 	return nil
 }
 

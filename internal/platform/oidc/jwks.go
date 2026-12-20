@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"sync"
@@ -69,6 +70,12 @@ type JWKSCache struct {
 func NewJWKSCache(client *http.Client, cooldown time.Duration, nowFn func() time.Time, logger *slog.Logger) *JWKSCache {
 	if client == nil {
 		client = &http.Client{Timeout: defaultJWKSFetchTimeout}
+	} else {
+		copied := *client
+		client = &copied
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errors.New("oidc: jwks redirects are not allowed")
 	}
 	if cooldown <= 0 {
 		cooldown = defaultJWKSRefreshCooldown
@@ -255,11 +262,18 @@ func parseJWKPublicKey(k jwkKey) (crypto.PublicKey, error) {
 			return nil, errors.New("invalid RSA exponent e")
 		}
 		n := new(big.Int).SetBytes(nBytes)
-		e := int(new(big.Int).SetBytes(eBytes).Int64())
-		if e <= 1 {
+		if n.BitLen() < 2048 {
+			return nil, errors.New("RSA modulus must be at least 2048 bits")
+		}
+		eBig := new(big.Int).SetBytes(eBytes)
+		if !eBig.IsInt64() {
 			return nil, errors.New("invalid RSA exponent value")
 		}
-		return &rsa.PublicKey{N: n, E: e}, nil
+		e64 := eBig.Int64()
+		if e64 < 3 || e64%2 == 0 || e64 > math.MaxInt {
+			return nil, errors.New("invalid RSA exponent value")
+		}
+		return &rsa.PublicKey{N: n, E: int(e64)}, nil
 
 	case "EC":
 		var curve elliptic.Curve

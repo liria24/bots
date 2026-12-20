@@ -184,6 +184,13 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 	sourceID := source.ID()
 	targets := make([]store.Subscription, 0, len(subs))
 	for _, sub := range subs {
+		if sub.SourcesCorrupt {
+			b.logger.Warn("skipping subscription with corrupt sources_json",
+				slog.String("guild_id", sub.GuildID),
+				slog.String("channel_id", sub.ChannelID),
+			)
+			continue
+		}
 		if len(sub.Sources) > 0 && !slices.Contains(sub.Sources, sourceID) {
 			continue
 		}

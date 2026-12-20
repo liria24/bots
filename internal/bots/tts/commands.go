@@ -19,15 +19,20 @@ import (
 )
 
 const (
-	errMsgGuildOnly      = "このボットは許可されたサーバー内でのみ利用できます。"
-	errMsgManageRequired = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
-	errMsgDictPerm       = "⛔ 辞書の編集には「サーバー管理」権限が必要です。"
-	errMsgGenericLoad    = "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericSave    = "❌ 設定の保存に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericDelete  = "❌ 削除に失敗しました。時間をおいて再度お試しください。"
-	errMsgGenericList    = "❌ 一覧の取得に失敗しました。時間をおいて再度お試しください。"
-	errMsgNotConnected   = "現在ボイスチャンネルに接続していません。"
+	errMsgGuildOnly         = "このボットは許可されたサーバー内でのみ利用できます。"
+	errMsgManageRequired    = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
+	errMsgDictPerm          = "⛔ 辞書の編集には「サーバー管理」権限が必要です。"
+	errMsgGenericLoad       = "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。"
+	errMsgGenericSave       = "❌ 設定の保存に失敗しました。時間をおいて再度お試しください。"
+	errMsgGenericDelete     = "❌ 削除に失敗しました。時間をおいて再度お試しください。"
+	errMsgGenericList       = "❌ 一覧の取得に失敗しました。時間をおいて再度お試しください。"
+	errMsgNotConnected      = "現在ボイスチャンネルに接続していません。"
+	errMsgVCControlRequired = "⛔ この操作は同じボイスチャンネルに参加しているメンバー、またはサーバー管理権限を持つメンバーのみ実行できます。"
 )
+
+func (b *Bot) canControlActiveVC(guildID, userID snowflake.ID, member *discord.ResolvedMember) bool {
+	return hasManageGuild(member) || b.pipeline.IsMemberInVC(guildID, userID)
+}
 
 func buildSlashCommands() []discord.ApplicationCommandCreate {
 	minSpeed := speech.MinSpeedScale
@@ -372,6 +377,10 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 
 	switch action {
 	case "leave":
+		if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.editDeferred(e, errMsgVCControlRequired)
+			return
+		}
 		if !b.pipeline.Leave(ctx, guildID) {
 			if b.store != nil {
 				_ = b.store.DeleteTTSActiveSession(ctx, guildID.String())
@@ -385,6 +394,10 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 		b.editDeferred(e, "👋 ボイスチャンネルから切断しました。")
 
 	case "skip":
+		if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.editDeferred(e, errMsgVCControlRequired)
+			return
+		}
 		if !b.pipeline.Skip(guildID) {
 			b.editDeferred(e, errMsgNotConnected)
 			return

@@ -379,3 +379,64 @@ func TestJTICacheBoundedCapacityAndExpiry(t *testing.T) {
 		t.Fatal("expected expired b to be accepted again")
 	}
 }
+
+func TestJWKSCacheRejectsRedirectsAndWeakRSAKeys(t *testing.T) {
+	// Redirect must be rejected and caller's http.Client must not be mutated.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	callerClient := &http.Client{Timeout: 5 * time.Second}
+	cache := NewJWKSCache(callerClient, time.Minute, time.Now, nil)
+	if callerClient.CheckRedirect != nil {
+		t.Fatal("NewJWKSCache must not mutate caller http.Client")
+	}
+	if _, err := cache.GetKey(context.Background(), redirector.URL, redirector.URL, "k1"); err == nil {
+		t.Fatal("expected redirect from JWKS endpoint to be rejected")
+	}
+
+	// Weak RSA (<2048-bit) modulus and invalid exponents must be rejected.
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseJWKPublicKey(jwkKey{
+		Kty: "RSA",
+		Kid: "weak",
+		N:   base64.RawURLEncoding.EncodeToString(weakKey.N.Bytes()),
+		E:   base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1}),
+	}); err == nil {
+		t.Fatal("expected 1024-bit RSA JWK rejected")
+	}
+
+	strongKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strongN := base64.RawURLEncoding.EncodeToString(strongKey.N.Bytes())
+	for _, badE := range [][]byte{{1}, {2}, {4}, {0x01, 0, 0, 0, 0, 0, 0, 0, 1}} {
+		if _, err := parseJWKPublicKey(jwkKey{
+			Kty: "RSA",
+			Kid: "bad-e",
+			N:   strongN,
+			E:   base64.RawURLEncoding.EncodeToString(badE),
+		}); err == nil {
+			t.Fatalf("expected invalid RSA exponent %x rejected", badE)
+		}
+	}
+	if _, err := parseJWKPublicKey(jwkKey{
+		Kty: "RSA",
+		Kid: "good",
+		N:   strongN,
+		E:   base64.RawURLEncoding.EncodeToString([]byte{1, 0, 1}),
+	}); err != nil {
+		t.Fatalf("expected valid 2048-bit RSA key accepted, got %v", err)
+	}
+}

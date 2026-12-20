@@ -675,3 +675,59 @@ func TestPollerShutdownAbortsUnsentBatchesAndCommitsSentPrefix(t *testing.T) {
 		t.Fatalf("st.Close after poller.Shutdown: %v", err)
 	}
 }
+
+func TestNSFWNormalizationObfuscationAndCorruptSubscriptionFailClosed(t *testing.T) {
+	obfuscated := []string{
+		"R\u200b18 差分",
+		"R・1・8 モデル",
+		"1 8 禁パック",
+		"Ｒ．１８",
+		"n.s.f.w",
+		"¹⁸禁衣装",
+	}
+	for _, title := range obfuscated {
+		if !IsNSFWWarning(CatalogItem{Title: title}) {
+			t.Fatalf("expected obfuscated NSFW title to trigger caution: %q", title)
+		}
+	}
+	if IsNSFWWarning(CatalogItem{Title: "裸足サンダル & 裸眼モデル"}) {
+		t.Fatal("did not expect 裸足 / 裸眼 to trigger caution")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	if _, err := st.BotsWriter().ExecContext(ctx,
+		`INSERT INTO vrcitems_subscriptions (guild_id, channel_id, sources_json, image_mode, created_at, updated_at)
+		 VALUES ('g-corrupt', '101', '{not-json', 'safe', 1, 1);`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSubscription(ctx, store.Subscription{
+		GuildID: "g-valid", ChannelID: "102", Sources: []string{}, ImageMode: ImageModeSafe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	api := newFakeDiscordAPI()
+	bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+	bc.SetClient(api)
+	err = bc.Broadcast(ctx, &fakeSource{id: "booth"}, []CatalogItem{{
+		SourceID: "booth", ExternalID: "1", Title: "Item", Price: "¥ 100", URL: "https://booth.pm/ja/items/1",
+	}})
+	if err != nil {
+		t.Fatalf("Broadcast: %v", err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.sentMessages[101]) != 0 {
+		t.Fatalf("expected corrupt subscription g-corrupt to fail closed (0 messages), got %d", len(api.sentMessages[101]))
+	}
+	if len(api.sentMessages[102]) != 1 {
+		t.Fatalf("expected valid empty-sources subscription g-valid to receive 1 message, got %d", len(api.sentMessages[102]))
+	}
+}
