@@ -595,3 +595,83 @@ func TestSafetyNormalizationBroadcasterEfficiencyAnd403Strikes(t *testing.T) {
 		t.Fatal("expected thumbnail shown in NSFW channel updated via GuildChannelUpdate")
 	}
 }
+
+func TestPollerShutdownAbortsUnsentBatchesAndCommitsSentPrefix(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.MarkKnownItems(ctx, "booth", []string{"seed"}, time.Now().UTC()); err != nil {
+		t.Fatalf("seed known: %v", err)
+	}
+
+	// 15 new items -> 2 batches (10 + 5). Trigger Shutdown after batch 1 completes.
+	items := make([]CatalogItem, 0, 16)
+	for i := 15; i >= 1; i-- {
+		items = append(items, CatalogItem{
+			SourceID:   "booth",
+			ExternalID: fmt.Sprintf("item-%02d", i),
+			Title:      fmt.Sprintf("Item %02d", i),
+			Price:      "¥ 100",
+			URL:        fmt.Sprintf("https://booth.pm/ja/items/%d", i),
+		})
+	}
+	items = append(items, CatalogItem{
+		SourceID: "booth", ExternalID: "seed", Title: "Seed", Price: "¥ 0", URL: "https://booth.pm/ja/items/0",
+	})
+
+	batch1Done := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	var batchCalls atomic.Int32
+	poller, err := NewPoller(ctx, &fakeSource{id: "booth", pages: map[int]FetchPageResult{1: {Items: items}}}, st, nil, nil,
+		WithJitterFunc(func() time.Duration { return 0 }),
+		WithBroadcastTimeout(5*time.Second),
+		WithBroadcaster(func(_ context.Context, _ ItemSource, batch []CatalogItem) error {
+			n := batchCalls.Add(1)
+			if n == 1 {
+				close(batch1Done)
+				<-releaseBatch1
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewPoller: %v", err)
+	}
+
+	pollErrCh := make(chan error, 1)
+	go func() {
+		_, _, pErr := poller.PollOnce(context.Background())
+		pollErrCh <- pErr
+	}()
+
+	<-batch1Done
+	shutdownDone := make(chan struct{})
+	go func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		poller.Shutdown(sCtx)
+		close(shutdownDone)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseBatch1)
+
+	<-shutdownDone
+	<-pollErrCh
+	if got := batchCalls.Load(); got != 1 {
+		t.Fatalf("expected unsent batch 2 skipped on Shutdown, got %d batch calls", got)
+	}
+
+	// Only seed + first 10 delivered items (oldest-to-newest: item-01..item-10) should be committed before Close.
+	knownIDs, err := st.LoadRecentKnownIDs(ctx, "booth", 50)
+	if err != nil {
+		t.Fatalf("LoadRecentKnownIDs: %v", err)
+	}
+	if len(knownIDs) != 11 {
+		t.Fatalf("expected 11 known IDs (seed + 10 delivered), got %d: %v", len(knownIDs), knownIDs)
+	}
+	if err := st.Close(ctx); err != nil {
+		t.Fatalf("st.Close after poller.Shutdown: %v", err)
+	}
+}

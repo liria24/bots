@@ -761,3 +761,89 @@ func TestVoicevoxSupervisorDelayedPrewarmCanceledOnZeroVCStopsAfterGrace(t *test
 		t.Fatalf("expected child PID %d reaped after StopGrace", pid)
 	}
 }
+
+func TestSupervisorWaiterRefcountCancelsStartupWithoutBackoff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("helper UNIX socket startup test runs on Linux/Unix")
+	}
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:          os.Args[0],
+		SocketPath:          filepath.Join(t.TempDir(), "vv.sock"),
+		LazyCacheDir:        filepath.Join(t.TempDir(), "cache"),
+		StartupTimeout:      5 * time.Second,
+		HealthPollInterval:  10 * time.Millisecond,
+		InitialCrashBackoff: 10 * time.Second,
+		MaxCrashBackoff:     30 * time.Second,
+		KillGrace:           500 * time.Millisecond,
+		euidFn:              func() int { return 1000 },
+		skipJemallocPreload: true,
+		testEnv:             append(platformBaseTestEnv(), "TEST_VV_HELPER=1"),
+	}, nil)
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = sup.Shutdown(sCtx)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- sup.EnsureRunning(ctx)
+	}()
+	cancel()
+
+	if err := <-errCh; err == nil {
+		t.Fatal("expected EnsureRunning canceled")
+	}
+	waitForSupervisorStopped(t, sup, 3*time.Second)
+
+	sup.mu.Lock()
+	crashCount := sup.crashCount
+	backoff := sup.nextStartAllowed
+	sup.mu.Unlock()
+	if crashCount != 0 || !backoff.IsZero() {
+		t.Fatalf("waiter-only cancel must not record crash backoff: crashCount=%d nextStartAllowed=%v", crashCount, backoff)
+	}
+}
+
+func TestSupervisorShutdownExpiredContextKillsProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("helper UNIX socket shutdown test runs on Linux/Unix")
+	}
+	pidLog := filepath.Join(t.TempDir(), "pids.log")
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:          os.Args[0],
+		SocketPath:          filepath.Join(t.TempDir(), "vv.sock"),
+		LazyCacheDir:        filepath.Join(t.TempDir(), "cache"),
+		StartupTimeout:      5 * time.Second,
+		HealthPollInterval:  10 * time.Millisecond,
+		KillGrace:           5 * time.Second,
+		euidFn:              func() int { return 1000 },
+		skipJemallocPreload: true,
+		testEnv:             append(platformBaseTestEnv(), "TEST_VV_HELPER=1", "TEST_VV_PID_LOG="+pidLog),
+	}, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sup.EnsureRunning(ctx); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	pids := readLines(pidLog)
+	if len(pids) != 1 {
+		t.Fatalf("expected 1 pid, got %v", pids)
+	}
+	pid, _ := strconv.Atoi(pids[0])
+
+	// Already-expired Shutdown ctx must still best-effort kill the child process.
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	_ = sup.Shutdown(expiredCtx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && isProcessAlive(pid) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if isProcessAlive(pid) {
+		t.Fatalf("expected child PID %d killed even when Shutdown ctx is expired", pid)
+	}
+}

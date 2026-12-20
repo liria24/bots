@@ -3,9 +3,11 @@ package liria
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -382,4 +384,76 @@ func TestEnvelopeStamperEnforces6000RuneEmbedCap(t *testing.T) {
 	if total > maxEmbedTotalRunes {
 		t.Fatalf("expected total embed runes <= %d, got %d", maxEmbedTotalRunes, total)
 	}
+}
+
+func TestDispatcherConcurrentEnqueueAndShutdownNoLostJobs(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close(ctx) }()
+
+	if _, err := st.UpsertNotificationRoute(ctx, store.NotificationRoute{
+		ServiceID: "avatio",
+		Topic:     "feedback",
+		GuildID:   "1",
+		ChannelID: "123",
+	}); err != nil {
+		t.Fatalf("upsert route: %v", err)
+	}
+
+	var delivered atomic.Int32
+	fake := &countingDeliveryClient{delivered: &delivered}
+	d := NewDispatcher(st, authz.NewAuthorizer(st, []snowflake.ID{1}, nil), nil, 256)
+	d.SetClient(fake)
+	d.Start(ctx)
+
+	prof := services.ServiceProfile{ServiceID: "avatio", DisplayName: "Avatio", BrandColor: 0x3B82F6}
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if _, err := d.Enqueue(prof, NotificationPayload{
+					Topic: "feedback",
+					Title: fmt.Sprintf("msg-%d-%d", id, j),
+				}); err == nil {
+					accepted.Add(1)
+				}
+			}
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	shCtx, shCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer shCancel()
+	d.Shutdown(shCtx)
+	wg.Wait()
+
+	if _, err := d.Enqueue(prof, NotificationPayload{Topic: "feedback", Title: "after-shutdown"}); !errors.Is(err, ErrDispatcherClosed) {
+		t.Fatalf("expected ErrDispatcherClosed after Shutdown, got %v", err)
+	}
+	if got, want := delivered.Load(), accepted.Load(); got != want {
+		t.Fatalf("delivered=%d != accepted=%d (jobs lost during shutdown)", got, want)
+	}
+}
+
+type countingDeliveryClient struct {
+	delivered *atomic.Int32
+}
+
+func (c *countingDeliveryClient) CreateMessage(_ snowflake.ID, _ discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+	c.delivered.Add(1)
+	return &discord.Message{}, nil
+}
+
+func (c *countingDeliveryClient) CreateDMChannel(_ snowflake.ID, _ ...rest.RequestOpt) (*discord.DMChannel, error) {
+	return &discord.DMChannel{}, nil
+}
+
+func (c *countingDeliveryClient) CreateWebhookMessage(_ snowflake.ID, _ string, _ discord.WebhookMessageCreate, _ rest.CreateWebhookMessageParams, _ ...rest.RequestOpt) (*discord.Message, error) {
+	c.delivered.Add(1)
+	return &discord.Message{}, nil
 }

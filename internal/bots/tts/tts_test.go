@@ -885,3 +885,49 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 		t.Fatal("expected runJoinPrewarm(g2) to return after cancel")
 	}
 }
+
+func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			hits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close(context.Background()) }()
+
+	b := NewBot(Config{VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	ready := make(chan error, 1)
+	if err := b.pipeline.Join(context.Background(), 100, 200, 300, map[snowflake.ID]struct{}{1: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatal(err)
+	}
+	<-ready
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b.runJoinPrewarm(100, 77)
+		}()
+	}
+	wg.Wait()
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected concurrent runJoinPrewarm deduplicated to 1 HTTP call, got %d", got)
+	}
+}

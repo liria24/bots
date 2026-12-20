@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -53,8 +52,8 @@ type Dispatcher struct {
 	client   DeliveryClient
 
 	queue       chan DeliveryJob
-	closed      atomic.Bool
-	stopMu      sync.Mutex
+	stateMu     sync.RWMutex
+	closed      bool
 	stopCh      chan struct{}
 	stopOnce    sync.Once
 	shutdownCtx context.Context
@@ -96,13 +95,13 @@ func (d *Dispatcher) getClient() DeliveryClient {
 // Start runs the background delivery loop until ctx is cancelled or Shutdown is called,
 // then drains remaining queued jobs.
 func (d *Dispatcher) Start(ctx context.Context) {
-	d.closed.Store(false)
-	d.stopMu.Lock()
+	d.stateMu.Lock()
+	d.closed = false
 	d.stopCh = make(chan struct{})
 	d.stopOnce = sync.Once{}
 	d.shutdownCtx = nil
 	stopCh := d.stopCh
-	d.stopMu.Unlock()
+	d.stateMu.Unlock()
 
 	d.wg.Add(1)
 	go func() {
@@ -125,15 +124,15 @@ func (d *Dispatcher) Start(ctx context.Context) {
 // Shutdown marks the queue closed for new items, signals the worker loop to drain,
 // and waits for in-flight/queued deliveries up to ctx.
 func (d *Dispatcher) Shutdown(ctx context.Context) {
-	d.closed.Store(true)
-	d.stopMu.Lock()
+	d.stateMu.Lock()
+	d.closed = true
 	d.shutdownCtx = ctx
 	if d.stopCh != nil {
 		d.stopOnce.Do(func() {
 			close(d.stopCh)
 		})
 	}
-	d.stopMu.Unlock()
+	d.stateMu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
@@ -147,9 +146,9 @@ func (d *Dispatcher) Shutdown(ctx context.Context) {
 }
 
 func (d *Dispatcher) getShutdownCtx() context.Context {
-	d.stopMu.Lock()
+	d.stateMu.RLock()
 	ctx := d.shutdownCtx
-	d.stopMu.Unlock()
+	d.stateMu.RUnlock()
 	if ctx == nil {
 		return context.Background()
 	}
@@ -178,9 +177,6 @@ func (d *Dispatcher) drainRemaining(parentCtx context.Context) {
 // Enqueue validates nothing further (expects normalized payload or validates here) and immediately
 // queues the job for asynchronous delivery so HTTP /v1/notify can return 202 Accepted right away.
 func (d *Dispatcher) Enqueue(profile services.ServiceProfile, payload NotificationPayload) (string, error) {
-	if d.closed.Load() {
-		return "", ErrDispatcherClosed
-	}
 	norm, err := NormalizeAndValidatePayload(payload, profile)
 	if err != nil {
 		return "", err
@@ -190,10 +186,18 @@ func (d *Dispatcher) Enqueue(profile services.ServiceProfile, payload Notificati
 		Profile: profile,
 		Payload: norm,
 	}
+	// Hold RLock across closed check and channel send so Shutdown never closes stopCh while a send wins after drain.
+	d.stateMu.RLock()
+	if d.closed {
+		d.stateMu.RUnlock()
+		return "", ErrDispatcherClosed
+	}
 	select {
 	case d.queue <- job:
+		d.stateMu.RUnlock()
 		return job.ID, nil
 	default:
+		d.stateMu.RUnlock()
 		return "", ErrQueueFull
 	}
 }

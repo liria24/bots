@@ -1132,3 +1132,164 @@ func TestPipelineDisconnectClosesWorkerUDPAndGatewayBeforeConnClose(t *testing.T
 		t.Fatalf("expected conn.Close context deadline within (0, %s], hadDL=%v rem=%s", voiceCloseTimeout, hadDL, closeRem)
 	}
 }
+
+func TestPipelineRapidForcedMoveKeepsLatestConnAndHandlesNilMgr(t *testing.T) {
+	ctx := context.Background()
+	guildID := snowflake.ID(700)
+	botID := snowflake.ID(999)
+	vc1 := snowflake.ID(101)
+	vc2 := snowflake.ID(102)
+	vc3 := snowflake.ID(103)
+
+	var mu sync.Mutex
+	var conns []*fakeVoiceConn
+	var closeCounts []int
+	mgr := &fakeVoiceMgr{
+		factory: func(_ snowflake.ID) voice.Conn {
+			mu.Lock()
+			idx := len(conns)
+			closeCounts = append(closeCounts, 0)
+			c := &fakeVoiceConn{
+				openCh:  make(chan snowflake.ID, 4),
+				closeCh: make(chan struct{}, 4),
+				onClose: func(_ context.Context) {
+					mu.Lock()
+					closeCounts[idx]++
+					mu.Unlock()
+				},
+			}
+			conns = append(conns, c)
+			mu.Unlock()
+			return c
+		},
+	}
+
+	p := NewPipeline(&blockingSynth{}, nil)
+	p.SetVoiceManager(mgr, botID)
+	defer p.Shutdown(ctx)
+
+	ready := make(chan error, 1)
+	if err := p.Join(ctx, guildID, vc1, snowflake.ID(500), map[snowflake.ID]struct{}{snowflake.ID(1): {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if err := <-ready; err != nil {
+		t.Fatalf("Join open: %v", err)
+	}
+	<-conns[0].openCh
+
+	// Trigger rapid back-to-back forced moves VC1 -> VC2 -> VC3.
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vc2}, true)
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vc3}, true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(conns)
+		var last *fakeVoiceConn
+		if n > 0 {
+			last = conns[n-1]
+		}
+		mu.Unlock()
+		if last != nil && last.providerSeq.Load() > 0 {
+			p.mu.Lock()
+			sess := p.sessions[guildID]
+			moving := sess != nil && sess.moving
+			curVC := snowflake.ID(0)
+			if sess != nil {
+				curVC = sess.voiceChannelID
+			}
+			p.mu.Unlock()
+			if !moving && curVC == vc3 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	total := len(conns)
+	if total < 2 {
+		mu.Unlock()
+		t.Fatalf("expected >= 2 conns created during move sequence, got %d", total)
+	}
+	// Every earlier conn must be closed exactly once; the latest conn must stay open.
+	for i := 0; i < total-1; i++ {
+		if closeCounts[i] != 1 {
+			mu.Unlock()
+			t.Fatalf("expected conn[%d] closed exactly once, got %d", i, closeCounts[i])
+		}
+	}
+	if closeCounts[total-1] != 0 {
+		mu.Unlock()
+		t.Fatalf("expected latest conn[%d] open, got closeCount=%d", total-1, closeCounts[total-1])
+	}
+	mu.Unlock()
+
+	// Nil voice manager during forced move must NOT stick sess.moving = true.
+	p.SetVoiceManager(nil, botID)
+	vc4 := snowflake.ID(104)
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: guildID, UserID: botID, ChannelID: &vc4}, true)
+	p.mu.Lock()
+	if sess := p.sessions[guildID]; sess != nil && sess.moving {
+		p.mu.Unlock()
+		t.Fatal("expected sess.moving to remain false when VoiceManager is nil")
+	}
+	p.mu.Unlock()
+}
+
+func TestPipelineJoinLeaveRaceClosesConnOnce(t *testing.T) {
+	ctx := context.Background()
+	guildID := snowflake.ID(701)
+	vcID := snowflake.ID(201)
+
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var closeCount atomic.Int32
+	conn := &fakeVoiceConn{
+		openCh:   make(chan snowflake.ID, 1),
+		closeCh:  make(chan struct{}, 2),
+		openGate: releaseOpen,
+		onClose: func(_ context.Context) {
+			closeCount.Add(1)
+		},
+	}
+	mgr := &fakeVoiceMgr{
+		factory: func(_ snowflake.ID) voice.Conn {
+			return conn
+		},
+	}
+
+	p := NewPipeline(&blockingSynth{}, nil)
+	p.SetVoiceManager(mgr, snowflake.ID(999))
+	defer p.Shutdown(ctx)
+
+	ready := make(chan error, 1)
+	go func() {
+		<-conn.openCh
+		close(openStarted)
+	}()
+	if err := p.Join(ctx, guildID, vcID, snowflake.ID(301), map[snowflake.ID]struct{}{snowflake.ID(1): {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-openStarted
+
+	// Leave while conn.Open is still blocked.
+	if !p.Leave(ctx, guildID) {
+		t.Fatal("expected Leave to return true")
+	}
+	close(releaseOpen)
+
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for join ready callback")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && closeCount.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := closeCount.Load(); got != 1 {
+		t.Fatalf("expected raced voice.Conn closed exactly once, got %d", got)
+	}
+}

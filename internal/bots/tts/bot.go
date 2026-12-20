@@ -791,12 +791,18 @@ func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 }
 
 func (b *Bot) runJoinPrewarm(guildID snowflake.ID, styleID int) {
+	lease, ok := b.prewarm.TryAcquirePrewarm(styleID)
+	if !ok {
+		return
+	}
 	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
 	if !ok {
+		b.prewarm.Rollback(lease)
 		return
 	}
 	defer cleanup()
 	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
+		b.prewarm.Rollback(lease)
 		b.logger.Debug("caller /join prewarm failed",
 			slog.String("guild_id", guildID.String()),
 			slog.Int("style_id", styleID),
