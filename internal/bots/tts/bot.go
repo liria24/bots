@@ -49,11 +49,15 @@ type Config struct {
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
 	OpenJTalkConcurrency int
+	ChibiModelsDir       string
+	ChibiIdleTTL         time.Duration
+	ChibiStopGrace       time.Duration
+	ChibiMaxConcurrency  int
 	LogLevel             slog.Level
 }
 
-// Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk
-// and embedded on-demand (or remote) voicevox-go with smart prewarming and immediate unload.
+// Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
+// lazy-loaded Chibi-TTS, and embedded on-demand (or remote) voicevox-go with smart prewarming and unload.
 type Bot struct {
 	cfg           Config
 	store         *store.Store
@@ -63,6 +67,7 @@ type Bot struct {
 	vvSupervisor  *speech.VoicevoxSupervisor
 	wakeup        *speech.WakeupGate
 	voicevox      *speech.VoicevoxClient
+	chibi         *speech.ChibiProvider
 	openjtalk     *speech.OpenJTalkProvider
 	router        *speech.Router
 	dictCache     *speech.DictCache
@@ -254,13 +259,22 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		)
 	}
 
+	sharedEnc := speech.NewOpusEncoder()
 	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
 		BinaryPath:     cfg.OpenJTalkBin,
 		DicDir:         cfg.OpenJTalkDicDir,
 		VoiceDir:       cfg.OpenJTalkVoiceDir,
 		MaxConcurrency: cfg.OpenJTalkConcurrency,
+		OpusEncoder:    sharedEnc,
 	}, l)
-	router := speech.NewRouter(st, l, nil, ojt, vv)
+	chibi := speech.NewChibiProvider(speech.ChibiConfig{
+		ModelsDir:      cfg.ChibiModelsDir,
+		IdleTTL:        cfg.ChibiIdleTTL,
+		StopGrace:      cfg.ChibiStopGrace,
+		MaxConcurrency: cfg.ChibiMaxConcurrency,
+		OpusEncoder:    sharedEnc,
+	}, l)
+	router := speech.NewRouter(st, l, nil, ojt, chibi, vv)
 	dictCache := speech.NewDictCache(st, l)
 	pipeline := speech.NewPipeline(router, l)
 
@@ -273,6 +287,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		vvSupervisor:      vvSup,
 		wakeup:            wakeup,
 		voicevox:          vv,
+		chibi:             chibi,
 		openjtalk:         ojt,
 		router:            router,
 		dictCache:         dictCache,
@@ -287,14 +302,20 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	if vvSup != nil {
 		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
 			vvSup.CancelScheduledStop()
+			chibi.CancelScheduledUnload()
 		})
 		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
 			b.cancelAllPrewarms()
 			vvSup.ScheduleStop()
+			chibi.ScheduleUnload()
 		})
 	} else {
+		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+			chibi.CancelScheduledUnload()
+		})
 		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 			b.cancelAllPrewarms()
+			chibi.ScheduleUnload()
 			if err := b.voicevox.UnloadAll(ctx); err != nil {
 				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
 			}
@@ -326,6 +347,9 @@ func (b *Bot) Pipeline() *speech.Pipeline { return b.pipeline }
 
 // VoicevoxSupervisor returns the embedded voicevox-go supervisor (nil in remote mode).
 func (b *Bot) VoicevoxSupervisor() *speech.VoicevoxSupervisor { return b.vvSupervisor }
+
+// Chibi returns the lazy-loaded Chibi-TTS provider managed by this Bot.
+func (b *Bot) Chibi() *speech.ChibiProvider { return b.chibi }
 
 // SyncEmbeddedCatalogOnStartup runs `voicevox-go --dump-speakers` (zero ONNX RAM) only when
 // the catalog is empty or the (vvm_tier, binary fingerprint) changed since the last sync.
@@ -512,6 +536,8 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	b.pipeline.Shutdown(ctx)
 	b.cancelAllPrewarms()
 	b.router.Shutdown(ctx)
+	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.
+	_ = b.chibi.Close()
 	_ = b.openjtalk.Close()
 
 	if b.vvSupervisor != nil {
@@ -797,7 +823,15 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, guildCfg.AutoReadTextInVoice) {
 		return
 	}
-	// Condition 4: effective provider is voicevox and outside 30s cooldown window.
+	// Condition 4: effective provider is chibi or voicevox and outside 30s cooldown window.
+	if req.Provider == speech.ProviderChibi {
+		go func() {
+			if !b.runChibiPrewarm(guildID) {
+				b.rollbackTypingGate(guildID, userID)
+			}
+		}()
+		return
+	}
 	if req.Provider != speech.ProviderVoicevox {
 		return
 	}
@@ -958,9 +992,28 @@ func (b *Bot) runTypingPrewarmResult(guildID snowflake.ID, styleID int, lease sp
 	return true
 }
 
-// handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using voicevox.
+func (b *Bot) runChibiPrewarm(guildID snowflake.ID) bool {
+	if b.chibi == nil {
+		return false
+	}
+	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
+	if !ok {
+		return false
+	}
+	defer cleanup()
+	if err := b.chibi.Prewarm(pCtx); err != nil {
+		b.logger.Debug("chibi prewarm failed",
+			slog.String("guild_id", guildID.String()),
+			slog.Any("err", err),
+		)
+		return false
+	}
+	return true
+}
+
+// handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using chibi or voicevox.
 // Cooldown is stamped ONLY after /v1/prewarm succeeds (inside VoicevoxClient.Prewarm).
-// When the caller uses openjtalk, zero requests are sent so voicevox-go stays asleep at $0.
+// When the caller uses openjtalk or chibi, zero requests are sent so voicevox-go stays asleep.
 func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	req, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), callerID.String())
@@ -973,6 +1026,10 @@ func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 		return
 	}
 
+	if req.Provider == speech.ProviderChibi {
+		go b.runChibiPrewarm(guildID)
+		return
+	}
 	if req.Provider != speech.ProviderVoicevox {
 		return
 	}
@@ -1054,37 +1111,50 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 
 	req := b.resolveGuildDefaultRequest(guildCfg, userID)
 	source := "guild_default"
-	if guildCfg.DefaultProvider != speech.ProviderVoicevox && guildCfg.AutoAssignOpenJTalk {
+	if guildCfg.DefaultProvider == speech.ProviderOpenJTalk && guildCfg.AutoAssignOpenJTalk {
 		source = "guild_default_auto"
 	}
 	return req, guildCfg, source, nil
 }
 
 func (b *Bot) resolveGuildDefaultRequest(guildCfg store.TTSGuildSettings, userID string) speech.SynthesisRequest {
-	if guildCfg.DefaultProvider == speech.ProviderVoicevox {
+	switch guildCfg.DefaultProvider {
+	case speech.ProviderVoicevox:
 		return speech.NormalizeRequest(speech.SynthesisRequest{
 			Provider:      speech.ProviderVoicevox,
 			StyleID:       guildCfg.StyleID,
 			SpeedScale:    guildCfg.SpeedScale,
 			VolumePercent: guildCfg.VolumePercent,
 		})
-	}
-	if guildCfg.AutoAssignOpenJTalk {
-		voiceID, pitch := speech.AssignOpenJTalkVoiceForUser(userID)
+	case speech.ProviderChibi:
+		voiceID := guildCfg.DefaultVoiceID
+		if _, ok := speech.LookupChibiVoice(voiceID); !ok {
+			voiceID = speech.DefaultChibiVoiceID
+		}
 		return speech.NormalizeRequest(speech.SynthesisRequest{
-			Provider:      speech.ProviderOpenJTalk,
+			Provider:      speech.ProviderChibi,
 			VoiceID:       voiceID,
 			SpeedScale:    guildCfg.SpeedScale,
-			PitchScale:    pitch,
+			VolumePercent: guildCfg.VolumePercent,
+		})
+	default:
+		if guildCfg.AutoAssignOpenJTalk {
+			voiceID, pitch := speech.AssignOpenJTalkVoiceForUser(userID)
+			return speech.NormalizeRequest(speech.SynthesisRequest{
+				Provider:      speech.ProviderOpenJTalk,
+				VoiceID:       voiceID,
+				SpeedScale:    guildCfg.SpeedScale,
+				PitchScale:    pitch,
+				VolumePercent: guildCfg.VolumePercent,
+			})
+		}
+		return speech.NormalizeRequest(speech.SynthesisRequest{
+			Provider:      speech.ProviderOpenJTalk,
+			VoiceID:       guildCfg.DefaultVoiceID,
+			SpeedScale:    guildCfg.SpeedScale,
 			VolumePercent: guildCfg.VolumePercent,
 		})
 	}
-	return speech.NormalizeRequest(speech.SynthesisRequest{
-		Provider:      speech.ProviderOpenJTalk,
-		VoiceID:       guildCfg.DefaultVoiceID,
-		SpeedScale:    guildCfg.SpeedScale,
-		VolumePercent: guildCfg.VolumePercent,
-	})
 }
 
 type disgoVoiceInspector struct {

@@ -30,6 +30,7 @@ const (
 	customIDJoinOpenHelp     = "tts:join:open_help"
 
 	customIDVoiceSelect         = "tts:voice:select"
+	customIDVoiceSelectProvider = "tts:voice:select_provider"
 	customIDVoiceEdit           = "tts:voice:edit"
 	customIDVoiceToggleProvider = "tts:voice:toggle_provider"
 	customIDVoiceResetGuild     = "tts:voice:reset:guild"
@@ -42,6 +43,7 @@ const (
 	customIDDictRefreshPrefix = "tts:dict:refresh:"
 
 	customIDSettingsSelectVoice    = "tts:settings:select_voice"
+	customIDSettingsSelectProvider = "tts:settings:select_provider"
 	customIDSettingsEdit           = "tts:settings:edit"
 	customIDSettingsToggleProvider = "tts:settings:toggle_provider"
 
@@ -52,10 +54,39 @@ const (
 )
 
 func formatProviderName(provider string) string {
-	if provider == speech.ProviderVoicevox {
+	switch provider {
+	case speech.ProviderVoicevox:
 		return "VOICEVOX"
+	case speech.ProviderChibi:
+		return "Chibi-TTS"
+	default:
+		return "Open JTalk"
 	}
-	return "Open JTalk"
+}
+
+func nextProvider(cur string) string {
+	switch cur {
+	case speech.ProviderOpenJTalk:
+		return speech.ProviderChibi
+	case speech.ProviderChibi:
+		return speech.ProviderVoicevox
+	default:
+		return speech.ProviderOpenJTalk
+	}
+}
+
+func buildProviderSelectOptions(current string) []discord.StringSelectMenuOption {
+	return []discord.StringSelectMenuOption{
+		discord.NewStringSelectMenuOption("Open JTalk", speech.ProviderOpenJTalk).
+			WithDescription("超軽量・10 声種（既定）").
+			WithDefault(current == speech.ProviderOpenJTalk),
+		discord.NewStringSelectMenuOption("Chibi-TTS", speech.ProviderChibi).
+			WithDescription("軽量ニューラル・ミオ / ヤマト").
+			WithDefault(current == speech.ProviderChibi),
+		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
+			WithDescription("多話者・高表現力（オンデマンド起動）").
+			WithDefault(current == speech.ProviderVoicevox),
+	}
 }
 
 func formatBoolOnOff(v bool) string {
@@ -114,7 +145,7 @@ func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
 	items = append(items, headerBlock(
 		avatarURL,
 		discord.NewTextDisplay("## 🗣️ TTS 読み上げ Bot ヘルプ"),
-		discord.NewTextDisplay("Open JTalk と VOICEVOX の 2 つのエンジンに対応した、Discord ボイスチャンネル読み上げ Bot です。"),
+		discord.NewTextDisplay("Open JTalk・Chibi-TTS・VOICEVOX の 3 つのエンジンに対応した、Discord ボイスチャンネル読み上げ Bot です。"),
 	)...)
 	items = append(items,
 		discord.NewSmallSeparator(),
@@ -160,6 +191,7 @@ func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
 				discord.NewTextDisplay(
 					"• **Open JTalk / hts_engine / NAIST-jdic / nitech_jp_atr503_m001**: Nagoya Institute of Technology & Nara Institute of Science and Technology (Modified BSD License)\n"+
 						"• **HTS Voice \"Mei\" & \"Takumi\"**: Copyright (c) 2009-2018 MMDAgent Project Team, Nagoya Institute of Technology — **CC BY 3.0** (https://creativecommons.org/licenses/by/3.0/)\n"+
+						"• **Chibi-TTS / Chibi-Yomi**: Simulacra Inc. — **Apache-2.0** (https://github.com/simulacra-inc/chibi-runtime)\n"+
 						"• **VOICEVOX**: 各キャラクターの利用規約に基づき、必要に応じてクレジット表記（例: `VOICEVOX:ずんだもん`）をご利用ください。詳細なライセンス通知はリポジトリの `THIRD_PARTY_NOTICES.md` を参照してください。",
 				),
 			),
@@ -228,6 +260,14 @@ func buildDisconnectedPanelComponents(avatarURL string) []discord.LayoutComponen
 }
 
 func (b *Bot) buildVoiceSelectOptions(provider, currentVoiceID string, currentStyleID int) []discord.StringSelectMenuOption {
+	if provider == speech.ProviderChibi {
+		voices := speech.ChibiVoices()
+		opts := make([]discord.StringSelectMenuOption, 0, len(voices))
+		for _, v := range voices {
+			opts = append(opts, discord.NewStringSelectMenuOption(clampChoiceName(v.Name), v.ID).WithDefault(v.ID == currentVoiceID))
+		}
+		return opts
+	}
 	if provider == speech.ProviderVoicevox {
 		styles := b.catalog.All()
 		const maxOpts = 25
@@ -310,12 +350,9 @@ func buildVoiceCardComponents(
 	}
 	detail.WriteString("適用順位: このサーバー限定 ＞ 全サーバー共通 ＞ サーバー既定")
 
-	toggleLabel := "VOICEVOX に切替"
-	if req.Provider == speech.ProviderVoicevox {
-		toggleLabel = "Open JTalk に切替"
-	}
+	toggleLabel := formatProviderName(nextProvider(req.Provider)) + " に切替"
 
-	items := make([]discord.ContainerSubComponent, 0, 7)
+	items := make([]discord.ContainerSubComponent, 0, 8)
 	items = append(items, headerBlock(
 		userAvatarURL,
 		discord.NewTextDisplay("### 🎙️ 自分のボイス設定"),
@@ -329,6 +366,9 @@ func buildVoiceCardComponents(
 			),
 		),
 		discord.NewSmallSeparator(),
+		discord.NewActionRow(
+			discord.NewStringSelectMenu(customIDVoiceSelectProvider, "エンジンを選択...", buildProviderSelectOptions(req.Provider)...),
+		),
 	)
 	if len(voiceOptions) > 0 {
 		items = append(items, discord.NewActionRow(
@@ -477,15 +517,15 @@ func buildSettingsCardComponents(
 	items = append(items, discord.NewSmallSeparator())
 
 	if canManage {
+		items = append(items, discord.NewActionRow(
+			discord.NewStringSelectMenu(customIDSettingsSelectProvider, "既定エンジンを選択...", buildProviderSelectOptions(cfg.DefaultProvider)...),
+		))
 		if len(voiceOptions) > 0 {
 			items = append(items, discord.NewActionRow(
 				discord.NewStringSelectMenu(customIDSettingsSelectVoice, "既定の声をクイック変更...", voiceOptions...),
 			))
 		}
-		toggleLabel := "VOICEVOX に切替"
-		if cfg.DefaultProvider == speech.ProviderVoicevox {
-			toggleLabel = "Open JTalk に切替"
-		}
+		toggleLabel := formatProviderName(nextProvider(cfg.DefaultProvider)) + " に切替"
 		items = append(items, discord.NewActionRow(
 			discord.NewPrimaryButton("設定を編集", customIDSettingsEdit).WithEmoji(discord.NewComponentEmoji("⚙️")),
 			discord.NewSecondaryButton(toggleLabel, customIDSettingsToggleProvider).WithEmoji(discord.NewComponentEmoji("🔁")),
@@ -503,8 +543,11 @@ func buildVoiceEditModal(req speech.SynthesisRequest, currentScope string) disco
 	speedVal := fmt.Sprintf("%.2f", req.SpeedScale)
 	pitchDesc := "-12.0〜+12.0（標準: 0.0）"
 	pitchVal := fmt.Sprintf("%.2f", req.PitchScale)
-	if req.Provider == speech.ProviderVoicevox {
+	switch req.Provider {
+	case speech.ProviderVoicevox:
 		pitchDesc = "-0.15〜+0.15（標準: 0.00）"
+	case speech.ProviderChibi:
+		pitchDesc = "-6.0〜+6.0（標準: 0.0）"
 	}
 
 	comps := []discord.LayoutComponent{
@@ -542,7 +585,8 @@ func buildSettingsEditModal(cfg store.TTSGuildSettings) discord.ModalCreate {
 			"既定エンジン",
 			discord.NewRadioGroup(
 				"provider",
-				discord.NewRadioGroupOption(speech.ProviderOpenJTalk, "Open JTalk").WithDefault(cfg.DefaultProvider != speech.ProviderVoicevox),
+				discord.NewRadioGroupOption(speech.ProviderOpenJTalk, "Open JTalk").WithDefault(cfg.DefaultProvider == speech.ProviderOpenJTalk || (cfg.DefaultProvider != speech.ProviderChibi && cfg.DefaultProvider != speech.ProviderVoicevox)),
+				discord.NewRadioGroupOption(speech.ProviderChibi, "Chibi-TTS").WithDefault(cfg.DefaultProvider == speech.ProviderChibi),
 				discord.NewRadioGroupOption(speech.ProviderVoicevox, "VOICEVOX").WithDefault(cfg.DefaultProvider == speech.ProviderVoicevox),
 			).WithRequired(true),
 		),
@@ -721,19 +765,20 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 		if source == "guild_override" {
 			prefGuildID = guildStr
 		}
+		targetProvider := nextProvider(req.Provider)
 		newPref := store.TTSUserPref{
 			GuildID:    prefGuildID,
 			UserID:     userStr,
+			Provider:   targetProvider,
 			SpeedScale: req.SpeedScale,
 			PitchScale: 0,
+			StyleID:    speech.DefaultStyleID,
 		}
-		if req.Provider == speech.ProviderVoicevox {
-			newPref.Provider = speech.ProviderOpenJTalk
+		switch targetProvider {
+		case speech.ProviderOpenJTalk:
 			newPref.VoiceID = speech.DefaultOpenJTalkVoiceID
-			newPref.StyleID = speech.DefaultStyleID
-		} else {
-			newPref.Provider = speech.ProviderVoicevox
-			newPref.StyleID = speech.DefaultStyleID
+		case speech.ProviderChibi:
+			newPref.VoiceID = speech.DefaultChibiVoiceID
 		}
 		if err := b.store.UpsertTTSUserPref(ctx, newPref); err != nil {
 			b.logger.Error("failed to toggle user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
@@ -807,13 +852,17 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericLoad)
 			return
 		}
-		if cfg.DefaultProvider == speech.ProviderVoicevox {
-			cfg.DefaultProvider = speech.ProviderOpenJTalk
-			if cfg.DefaultVoiceID == "" {
+		cfg.DefaultProvider = nextProvider(cfg.DefaultProvider)
+		switch cfg.DefaultProvider {
+		case speech.ProviderOpenJTalk:
+			if _, ok := speech.LookupOpenJTalkVoice(cfg.DefaultVoiceID); !ok {
 				cfg.DefaultVoiceID = speech.DefaultOpenJTalkVoiceID
 			}
-		} else {
-			cfg.DefaultProvider = speech.ProviderVoicevox
+		case speech.ProviderChibi:
+			if _, ok := speech.LookupChibiVoice(cfg.DefaultVoiceID); !ok {
+				cfg.DefaultVoiceID = speech.DefaultChibiVoiceID
+			}
+		case speech.ProviderVoicevox:
 			if cfg.StyleID < 0 {
 				cfg.StyleID = speech.DefaultStyleID
 			}
@@ -861,6 +910,49 @@ func (b *Bot) handleComponentSelect(ctx context.Context, e *events.ComponentInte
 	userStr := e.User().ID.String()
 
 	switch customID {
+	case customIDVoiceSelectProvider:
+		if !isValidProvider(value) {
+			b.replyComponentEphemeral(e, "⚠️ 無効な読み上げエンジンです。")
+			return
+		}
+		req, _, source, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
+		if err != nil {
+			b.logger.Error("failed to load voice pref for provider select", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+			b.replyComponentEphemeral(e, errMsgGenericLoad)
+			return
+		}
+		prefGuildID := ""
+		if source == "guild_override" {
+			prefGuildID = guildStr
+		}
+		newPref := store.TTSUserPref{
+			GuildID:    prefGuildID,
+			UserID:     userStr,
+			Provider:   value,
+			SpeedScale: req.SpeedScale,
+			PitchScale: 0,
+			StyleID:    speech.DefaultStyleID,
+		}
+		switch value {
+		case speech.ProviderOpenJTalk:
+			newPref.VoiceID = speech.DefaultOpenJTalkVoiceID
+		case speech.ProviderChibi:
+			newPref.VoiceID = speech.DefaultChibiVoiceID
+		}
+		if err := b.store.UpsertTTSUserPref(ctx, newPref); err != nil {
+			b.logger.Error("failed to switch user provider", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+			b.replyComponentEphemeral(e, errMsgGenericSave)
+			return
+		}
+		b.invalidateUserPref(newPref.GuildID, userStr)
+		updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
+		if err != nil {
+			b.replyComponentEphemeral(e, fmt.Sprintf("✅ エンジンを `%s` に切り替えました。", formatProviderName(newPref.Provider)))
+			return
+		}
+		notice := fmt.Sprintf("✅ エンジンを `%s` に切り替えました。", formatProviderName(newPref.Provider))
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
+
 	case customIDVoiceSelect:
 		req, _, source, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 		if err != nil {
@@ -899,6 +991,45 @@ func (b *Bot) handleComponentSelect(ctx context.Context, e *events.ComponentInte
 		}
 		notice := fmt.Sprintf("✅ 声を **%s** に変更しました。", voiceLabel)
 		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
+
+	case customIDSettingsSelectProvider:
+		if !hasManageGuild(e.Member()) {
+			b.replyComponentEphemeral(e, errMsgManageRequired)
+			return
+		}
+		if !isValidProvider(value) {
+			b.replyComponentEphemeral(e, "⚠️ 無効な読み上げエンジンです。")
+			return
+		}
+		cfg, err := b.store.GetTTSGuildSettings(ctx, guildStr)
+		if err != nil {
+			b.logger.Error("failed to load guild settings for provider select", slog.String("guild_id", guildStr), slog.Any("err", err))
+			b.replyComponentEphemeral(e, errMsgGenericLoad)
+			return
+		}
+		cfg.DefaultProvider = value
+		switch value {
+		case speech.ProviderOpenJTalk:
+			if _, ok := speech.LookupOpenJTalkVoice(cfg.DefaultVoiceID); !ok {
+				cfg.DefaultVoiceID = speech.DefaultOpenJTalkVoiceID
+			}
+		case speech.ProviderChibi:
+			if _, ok := speech.LookupChibiVoice(cfg.DefaultVoiceID); !ok {
+				cfg.DefaultVoiceID = speech.DefaultChibiVoiceID
+			}
+		case speech.ProviderVoicevox:
+			if cfg.StyleID < 0 {
+				cfg.StyleID = speech.DefaultStyleID
+			}
+		}
+		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
+			b.logger.Error("failed to switch guild provider", slog.String("guild_id", guildStr), slog.Any("err", err))
+			b.replyComponentEphemeral(e, errMsgGenericSave)
+			return
+		}
+		b.invalidateGuildSettings(guildStr)
+		notice := fmt.Sprintf("✅ サーバー既定エンジンを `%s` に切り替えました。", formatProviderName(cfg.DefaultProvider))
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), true, notice)...))
 
 	case customIDSettingsSelectVoice:
 		if !hasManageGuild(e.Member()) {
@@ -1034,11 +1165,25 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			return
 		}
 		if prov, ok := e.Data.OptRadioGroupValue("provider"); ok {
-			if prov != speech.ProviderOpenJTalk && prov != speech.ProviderVoicevox {
+			if !isValidProvider(prov) {
 				b.replyModalEphemeral(e, "⚠️ 無効な読み上げエンジンです。")
 				return
 			}
 			cfg.DefaultProvider = prov
+			switch prov {
+			case speech.ProviderOpenJTalk:
+				if _, ok := speech.LookupOpenJTalkVoice(cfg.DefaultVoiceID); !ok {
+					cfg.DefaultVoiceID = speech.DefaultOpenJTalkVoiceID
+				}
+			case speech.ProviderChibi:
+				if _, ok := speech.LookupChibiVoice(cfg.DefaultVoiceID); !ok {
+					cfg.DefaultVoiceID = speech.DefaultChibiVoiceID
+				}
+			case speech.ProviderVoicevox:
+				if cfg.StyleID < 0 {
+					cfg.StyleID = speech.DefaultStyleID
+				}
+			}
 		}
 		speedRaw := strings.TrimSpace(e.Data.Text("speed"))
 		speed, err := strconv.ParseFloat(speedRaw, 64)

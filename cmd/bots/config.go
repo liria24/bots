@@ -51,6 +51,10 @@ type AppConfig struct {
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
 	OpenJTalkConcurrency int
+	ChibiModelsDir       string
+	ChibiIdleTTL         time.Duration
+	ChibiStopGrace       time.Duration
+	ChibiMaxConcurrency  int
 	LogLevel             slog.Level
 }
 
@@ -138,6 +142,22 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, err
 	}
 
+	chibiIdleTTL, err := parseDurationEnv("CHIBI_IDLE_TTL", speech.DefaultChibiIdleTTL)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	chibiStopGrace, err := parseDurationEnv("CHIBI_STOP_GRACE", speech.DefaultChibiStopGrace)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	chibiConcurrency := speech.DefaultChibiMaxConc
+	if raw := strings.TrimSpace(os.Getenv("CHIBI_MAX_CONCURRENCY")); raw != "" {
+		chibiConcurrency, err = strconv.Atoi(raw)
+		if err != nil || chibiConcurrency < 1 || chibiConcurrency > 4 {
+			return AppConfig{}, fmt.Errorf("invalid CHIBI_MAX_CONCURRENCY %q (expected 1..4)", raw)
+		}
+	}
+
 	return AppConfig{
 		HTTPAddr:             port,
 		DataDir:              envOr("DATA_DIR", "./data"),
@@ -174,6 +194,10 @@ func LoadConfig() (AppConfig, error) {
 		OpenJTalkDicDir:      envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
 		OpenJTalkVoiceDir:    envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
 		OpenJTalkConcurrency: ojtConcurrency,
+		ChibiModelsDir:       envOr("CHIBI_MODELS_DIR", speech.DefaultChibiModelsDir),
+		ChibiIdleTTL:         chibiIdleTTL,
+		ChibiStopGrace:       chibiStopGrace,
+		ChibiMaxConcurrency:  chibiConcurrency,
 		LogLevel:             parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }

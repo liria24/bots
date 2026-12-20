@@ -78,6 +78,10 @@ func runSmokeTTS() error {
 		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
 		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
 		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+		ChibiModelsDir:       cfg.ChibiModelsDir,
+		ChibiIdleTTL:         cfg.ChibiIdleTTL,
+		ChibiStopGrace:       cfg.ChibiStopGrace,
+		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		LogLevel:             cfg.LogLevel,
 	}, st, guildguard.New(nil, logger), logger)
 	defer func() {
@@ -117,7 +121,39 @@ func runSmokeTTS() error {
 	} else if len(procs) != 0 {
 		return fmt.Errorf("expected 0 voicevox-go processes after openjtalk, found %+v", procs)
 	}
-	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, 0 running voicevox-go)\n", len(ojtBlob))
+	if ttsBot.Chibi().IsLoaded() {
+		return errors.New("expected Chibi-TTS unloaded after startup and Open JTalk synthesis")
+	}
+	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob))
+
+	// 2.5. Chibi-TTS lazy mmap load, real int8 synthesis (with fraction preprocessing), cache hit, and unload.
+	chibiReq := speech.SynthesisRequest{
+		Provider:      speech.ProviderChibi,
+		VoiceID:       speech.DefaultChibiVoiceID,
+		Text:          "本日は1/4の確率で晴れです",
+		SpeedScale:    1.0,
+		VolumePercent: 100,
+	}
+	chibiBlob, chibiHit, err := ttsBot.Router().Synthesize(ctx, chibiReq)
+	if err != nil || len(chibiBlob) == 0 || chibiHit {
+		return fmt.Errorf("chibi synthesize failed: hit=%v len=%d err=%w", chibiHit, len(chibiBlob), err)
+	}
+	if !ttsBot.Chibi().IsLoaded() {
+		return errors.New("expected Chibi-TTS loaded after first synthesis")
+	}
+	if procs, err := findVoicevoxProcesses(); err != nil {
+		return fmt.Errorf("scan /proc after chibi: %w", err)
+	} else if len(procs) != 0 {
+		return fmt.Errorf("expected 0 voicevox-go processes after chibi, found %+v", procs)
+	}
+	if _, hit2, err := ttsBot.Router().Synthesize(ctx, chibiReq); err != nil || !hit2 {
+		return fmt.Errorf("expected chibi cache hit on repeat: hit=%v err=%w", hit2, err)
+	}
+	ttsBot.Chibi().UnloadNow()
+	if ttsBot.Chibi().IsLoaded() {
+		return errors.New("expected Chibi-TTS unloaded after UnloadNow")
+	}
+	fmt.Printf("smoke-tts: chibi OK (%d opus bytes, cache hit verified, unmapped, 0 running voicevox-go)\n", len(chibiBlob))
 
 	// 3. Join stub VC + VOICEVOX synthesis spawns voicevox-go on demand.
 	ttsBot.Pipeline().SetVoiceManager(smokeVoiceMgr{}, snowflake.ID(999))

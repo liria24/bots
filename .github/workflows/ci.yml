@@ -46,6 +46,10 @@ jobs:
             test \"\$(id -u voicevox)\" = \"10001\"
             test -f /var/lib/voicevox/models/0.vvm
             test -f /usr/share/licenses/bots/voicevox-go/TERMS.txt
+            test -f /var/lib/chibi/chibi-tts-int8.gguf
+            test -f /var/lib/chibi/chibi-yomi-int8.gguf
+            test -f /var/lib/chibi/words.tsv
+            test -f /usr/share/licenses/bots/chibi/LICENSE
             ldd /usr/local/bin/voicevox-go | tee /dev/stderr | grep -q libvoicevox_core.so
             ldd /usr/local/bin/voicevox-go | grep -q libopus
             test -f /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md

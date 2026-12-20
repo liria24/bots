@@ -49,6 +49,7 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 
 	providerChoices := []discord.ApplicationCommandOptionChoiceString{
 		{Name: "Open JTalk", Value: speech.ProviderOpenJTalk},
+		{Name: "Chibi-TTS", Value: speech.ProviderChibi},
 		{Name: "VOICEVOX", Value: speech.ProviderVoicevox},
 	}
 
@@ -128,7 +129,7 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 						},
 						discord.ApplicationCommandOptionFloat{
 							Name:        "pitch",
-							Description: "声の高さ（Open JTalk: -12〜+12 / VOICEVOX: -0.15〜+0.15）",
+							Description: "声の高さ（Open JTalk: -12〜+12 / Chibi-TTS: -6〜+6 / VOICEVOX: -0.15〜+0.15）",
 							Required:    false,
 							MinValue:    &minPitch,
 							MaxValue:    &maxPitch,
@@ -456,9 +457,19 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 	}
 }
 
+func isValidProvider(provider string) bool {
+	switch provider {
+	case speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox:
+		return true
+	default:
+		return false
+	}
+}
+
 func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
 	pitch := 0.0
-	if provider == speech.ProviderVoicevox {
+	switch provider {
+	case speech.ProviderVoicevox:
 		if alphaOpt != nil {
 			return 0, nil, fmt.Errorf("声質・声の太さ（`alpha`）は Open JTalk 専用の設定です（VOICEVOX では指定できません）。")
 		}
@@ -466,6 +477,18 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 			if *pitchOpt < speech.MinVoicevoxPitch || *pitchOpt > speech.MaxVoicevoxPitch {
 				return 0, nil, fmt.Errorf("VOICEVOX の声の高さ（`pitch`）は `%.2f` 〜 `+%.2f` の範囲で指定してください（指定値: `%.2f`）。",
 					speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
+			}
+			pitch = *pitchOpt
+		}
+		return pitch, nil, nil
+	case speech.ProviderChibi:
+		if alphaOpt != nil {
+			return 0, nil, fmt.Errorf("声質・声の太さ（`alpha`）は Open JTalk 専用の設定です（Chibi-TTS では指定できません）。")
+		}
+		if pitchOpt != nil {
+			if *pitchOpt < speech.MinChibiPitch || *pitchOpt > speech.MaxChibiPitch {
+				return 0, nil, fmt.Errorf("Chibi-TTS の声の高さ（`pitch`）は `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
+					speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
 			}
 			pitch = *pitchOpt
 		}
@@ -509,8 +532,8 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 	switch sub {
 	case "set":
 		provider := data.String("provider")
-		if provider != speech.ProviderOpenJTalk && provider != speech.ProviderVoicevox {
-			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk または VOICEVOX を選択してください）。")
+		if !isValidProvider(provider) {
+			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk / Chibi-TTS / VOICEVOX から選択してください）。")
 			return
 		}
 		voiceInput := strings.TrimSpace(data.String("voice"))
@@ -686,8 +709,8 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 	}
 
 	if hasProv {
-		if provOpt != speech.ProviderOpenJTalk && provOpt != speech.ProviderVoicevox {
-			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk または VOICEVOX を選択してください）。")
+		if !isValidProvider(provOpt) {
+			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk / Chibi-TTS / VOICEVOX から選択してください）。")
 			return
 		}
 		cfg.DefaultProvider = provOpt
@@ -702,6 +725,16 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 			cfg.StyleID = styleID
 		} else {
 			cfg.DefaultVoiceID = voiceID
+		}
+	} else if hasProv {
+		if cfg.DefaultProvider == speech.ProviderChibi {
+			if _, ok := speech.LookupChibiVoice(cfg.DefaultVoiceID); !ok {
+				cfg.DefaultVoiceID = speech.DefaultChibiVoiceID
+			}
+		} else if cfg.DefaultProvider == speech.ProviderOpenJTalk {
+			if _, ok := speech.LookupOpenJTalkVoice(cfg.DefaultVoiceID); !ok {
+				cfg.DefaultVoiceID = speech.DefaultOpenJTalkVoiceID
+			}
 		}
 	}
 	if hasSpeed {
@@ -933,7 +966,8 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 	cancel()
 
 	var choices []discord.AutocompleteChoice
-	if provider == speech.ProviderVoicevox {
+	switch provider {
+	case speech.ProviderVoicevox:
 		for _, st := range b.catalog.Search(query, 25) {
 			name := clampChoiceName(fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID))
 			choices = append(choices, discord.AutocompleteChoiceString{
@@ -941,7 +975,14 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 				Value: strconv.Itoa(st.ID),
 			})
 		}
-	} else {
+	case speech.ProviderChibi:
+		for _, v := range speech.SearchChibiVoices(query, 25) {
+			choices = append(choices, discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(v.Name),
+				Value: v.ID,
+			})
+		}
+	default:
 		for _, v := range speech.SearchOpenJTalkVoices(query, 25) {
 			choices = append(choices, discord.AutocompleteChoiceString{
 				Name:  clampChoiceName(v.Name),
@@ -953,7 +994,8 @@ func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 }
 
 func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID int, label string, err error) {
-	if provider == speech.ProviderVoicevox {
+	switch provider {
+	case speech.ProviderVoicevox:
 		if id, convErr := strconv.Atoi(raw); convErr == nil && id >= 0 {
 			if st, ok := b.catalog.Lookup(id); ok {
 				return "", st.ID, fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID), nil
@@ -968,26 +1010,42 @@ func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID
 			return "", matches[0].ID, fmt.Sprintf("%s (ID: %d)", matches[0].DisplayName(), matches[0].ID), nil
 		}
 		return "", 0, "", fmt.Errorf("VOICEVOX のスタイル ID（数値）または表示される候補から選択してください: %q", raw)
+	case speech.ProviderChibi:
+		v, ok := speech.LookupChibiVoice(raw)
+		if !ok {
+			return "", 0, "", fmt.Errorf("無効な Chibi-TTS の声です: %q（表示される候補から選択してください）", raw)
+		}
+		return v.ID, speech.DefaultStyleID, v.Name, nil
+	default:
+		v, ok := speech.LookupOpenJTalkVoice(raw)
+		if !ok {
+			return "", 0, "", fmt.Errorf("無効な Open JTalk の声です: %q（表示される候補から選択してください）", raw)
+		}
+		return v.ID, speech.DefaultStyleID, v.Name, nil
 	}
-
-	v, ok := speech.LookupOpenJTalkVoice(raw)
-	if !ok {
-		return "", 0, "", fmt.Errorf("無効な Open JTalk の声です: %q（表示される候補から選択してください）", raw)
-	}
-	return v.ID, speech.DefaultStyleID, v.Name, nil
 }
 
 func (b *Bot) formatVoiceLabel(provider, voiceID string, styleID int) string {
-	if provider == speech.ProviderVoicevox {
+	switch provider {
+	case speech.ProviderVoicevox:
 		if st, ok := b.catalog.Lookup(styleID); ok {
 			return fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID)
 		}
 		return fmt.Sprintf("スタイル %d", styleID)
+	case speech.ProviderChibi:
+		if v, ok := speech.LookupChibiVoice(voiceID); ok {
+			return v.Name
+		}
+		if v, ok := speech.LookupChibiVoice(speech.DefaultChibiVoiceID); ok {
+			return v.Name
+		}
+		return voiceID
+	default:
+		if v, ok := speech.LookupOpenJTalkVoice(voiceID); ok {
+			return v.Name
+		}
+		return voiceID
 	}
-	if v, ok := speech.LookupOpenJTalkVoice(voiceID); ok {
-		return v.Name
-	}
-	return voiceID
 }
 
 func clampChoiceName(s string) string {
