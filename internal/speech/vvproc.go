@@ -119,10 +119,11 @@ func (mp *managedProcess) closePipe() {
 }
 
 type startAttempt struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	gen    uint64
-	err    error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	gen     uint64
+	err     error
 }
 
 // VoicevoxSupervisor manages an on-demand local voicevox-go child process over a UNIX domain socket.
@@ -432,17 +433,21 @@ func (s *VoicevoxSupervisor) ensureRunningGen(ctx context.Context) (uint64, erro
 
 		case StateStarting:
 			attempt := s.starting
-			s.mu.Unlock()
 			if attempt == nil {
+				s.mu.Unlock()
 				continue
 			}
+			attempt.waiters++
+			s.mu.Unlock()
 			select {
 			case <-attempt.done:
+				s.releaseStartWaiter(attempt)
 				if attempt.err != nil {
 					return 0, attempt.err
 				}
 				return attempt.gen, nil
 			case <-ctx.Done():
+				s.releaseStartWaiter(attempt)
 				return 0, ctx.Err()
 			}
 
@@ -478,9 +483,10 @@ func (s *VoicevoxSupervisor) ensureRunningGen(ctx context.Context) (uint64, erro
 			gen := s.genSeq
 			attemptCtx, attemptCancel := context.WithCancel(context.Background())
 			attempt := &startAttempt{
-				done:   make(chan struct{}),
-				cancel: attemptCancel,
-				gen:    gen,
+				done:    make(chan struct{}),
+				cancel:  attemptCancel,
+				waiters: 1,
+				gen:     gen,
 			}
 			s.state = StateStarting
 			s.starting = attempt
@@ -490,14 +496,31 @@ func (s *VoicevoxSupervisor) ensureRunningGen(ctx context.Context) (uint64, erro
 
 			select {
 			case <-attempt.done:
+				s.releaseStartWaiter(attempt)
 				if attempt.err != nil {
 					return 0, attempt.err
 				}
 				return attempt.gen, nil
 			case <-ctx.Done():
+				s.releaseStartWaiter(attempt)
 				return 0, ctx.Err()
 			}
 		}
+	}
+}
+
+func (s *VoicevoxSupervisor) releaseStartWaiter(attempt *startAttempt) {
+	var cancel context.CancelFunc
+	s.mu.Lock()
+	if attempt.waiters > 0 {
+		attempt.waiters--
+	}
+	if attempt.waiters == 0 && s.starting == attempt {
+		cancel = attempt.cancel
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -626,6 +649,8 @@ func (s *VoicevoxSupervisor) Shutdown(ctx context.Context) error {
 		select {
 		case <-starting.done:
 		case <-ctx.Done():
+			s.killActiveProcessBestEffort()
+			s.CloseIdleConnections()
 			return ctx.Err()
 		}
 		// Refresh mp/waitDone in case runStartup finished spawning right before cancel took effect.
@@ -650,6 +675,8 @@ func (s *VoicevoxSupervisor) Shutdown(ctx context.Context) error {
 			select {
 			case <-waitDone:
 			case <-ctx.Done():
+				killProcessBestEffort(mp)
+				s.CloseIdleConnections()
 				return ctx.Err()
 			}
 		}
@@ -657,6 +684,8 @@ func (s *VoicevoxSupervisor) Shutdown(ctx context.Context) error {
 		select {
 		case <-waitDone:
 		case <-ctx.Done():
+			s.killActiveProcessBestEffort()
+			s.CloseIdleConnections()
 			return ctx.Err()
 		}
 	}
@@ -665,9 +694,44 @@ func (s *VoicevoxSupervisor) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+func (s *VoicevoxSupervisor) killActiveProcessBestEffort() {
+	s.mu.Lock()
+	mp := s.proc
+	s.mu.Unlock()
+	killProcessBestEffort(mp)
+}
+
+func killProcessBestEffort(mp *managedProcess) {
+	if mp == nil {
+		return
+	}
+	mp.closePipe()
+	if mp.cmd != nil && mp.cmd.Process != nil {
+		_ = mp.cmd.Process.Kill()
+	}
+}
+
 func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx context.Context, gen uint64) {
 	defer attempt.cancel()
 	defer close(attempt.done)
+
+	if err := attemptCtx.Err(); err != nil {
+		s.mu.Lock()
+		if s.starting == attempt {
+			s.starting = nil
+		}
+		if s.state == StateStarting {
+			s.state = StateStopped
+		}
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			attempt.err = ErrSupervisorClosed
+		} else {
+			attempt.err = err
+		}
+		return
+	}
 
 	mp, err := s.spawnProcess(gen)
 	if err != nil {
@@ -678,7 +742,7 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 		if s.state == StateStarting {
 			s.state = StateStopped
 		}
-		if !s.closed {
+		if !s.closed && attemptCtx.Err() == nil {
 			s.recordFailureLocked()
 		}
 		s.mu.Unlock()
@@ -688,6 +752,7 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 
 	s.mu.Lock()
 	if s.closed || attemptCtx.Err() != nil {
+		closed := s.closed
 		mp.expectedStop.Store(true)
 		s.proc = mp
 		s.state = StateStopping
@@ -703,7 +768,11 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 			<-mp.waitDone
 		}
 		s.CloseIdleConnections()
-		attempt.err = ErrSupervisorClosed
+		if closed {
+			attempt.err = ErrSupervisorClosed
+		} else {
+			attempt.err = attemptCtx.Err()
+		}
 		return
 	}
 	s.proc = mp
@@ -719,7 +788,8 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 		if s.starting == attempt {
 			s.starting = nil
 		}
-		if !s.closed {
+		// Only record crash backoff for genuine startup failures, not waiter-driven cancellation.
+		if !s.closed && attemptCtx.Err() == nil {
 			s.recordFailureLocked()
 		}
 		s.mu.Unlock()
@@ -929,27 +999,25 @@ func (s *VoicevoxSupervisor) stopProcessWithCtx(ctx context.Context, mp *managed
 	mp.closePipe()
 
 	grace := s.cfg.KillGrace
-	if waitForDone(mp.waitDone, min(grace, 500*time.Millisecond)) {
+	if waitForDoneCtx(ctx, mp.waitDone, min(grace, 500*time.Millisecond)) {
 		return
 	}
 
-	if mp.cmd != nil && mp.cmd.Process != nil {
+	if ctx.Err() == nil && mp.cmd != nil && mp.cmd.Process != nil {
 		_ = terminateProcess(mp.cmd.Process)
-	}
-	if waitForDone(mp.waitDone, grace) {
-		return
+		if waitForDoneCtx(ctx, mp.waitDone, grace) {
+			return
+		}
 	}
 
-	if mp.cmd != nil && mp.cmd.Process != nil {
-		_ = mp.cmd.Process.Kill()
-	}
+	killProcessBestEffort(mp)
 	select {
 	case <-mp.waitDone:
 	case <-ctx.Done():
 	}
 }
 
-func waitForDone(ch <-chan struct{}, d time.Duration) bool {
+func waitForDoneCtx(ctx context.Context, ch <-chan struct{}, d time.Duration) bool {
 	if d <= 0 {
 		select {
 		case <-ch:
@@ -963,6 +1031,8 @@ func waitForDone(ch <-chan struct{}, d time.Duration) bool {
 	select {
 	case <-ch:
 		return true
+	case <-ctx.Done():
+		return false
 	case <-t.C:
 		return false
 	}

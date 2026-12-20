@@ -145,6 +145,8 @@ type Poller struct {
 	presenceFn  PresenceUpdateFunc
 
 	sf         singleflight.Group
+	stopMu     sync.Mutex
+	stopped    bool
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	inFlightWG sync.WaitGroup
@@ -301,7 +303,11 @@ func (p *Poller) Run(ctx context.Context) {
 // Shutdown signals the poller to stop starting new fetches and waits for any active
 // broadcast/commit cycle to complete within ctx.
 func (p *Poller) Shutdown(ctx context.Context) {
+	p.stopMu.Lock()
+	p.stopped = true
 	p.stopCancel()
+	p.stopMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		p.inFlightWG.Wait()
@@ -348,7 +354,16 @@ func (p *Poller) PollOnce(ctx context.Context) (CheckSummary, time.Duration, err
 	}
 
 	ch := p.sf.DoChan("poll:"+p.source.ID(), func() (any, error) {
+		p.stopMu.Lock()
+		if p.stopped {
+			p.stopMu.Unlock()
+			return pollFlightResult{
+				summary:  CheckSummary{SourceID: p.source.ID(), CheckedAt: p.nowFn().UTC()},
+				nextWait: p.computeInterval(0, 0, true),
+			}, p.stopCtx.Err()
+		}
 		p.inFlightWG.Add(1)
+		p.stopMu.Unlock()
 		defer p.inFlightWG.Done()
 
 		workCtx := context.WithoutCancel(ctx)
@@ -473,33 +488,74 @@ func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duratio
 		return summary, p.computeInterval(len(allNew), 0, false), nil
 	}
 
-	// Broadcast and DB commit use detached independent timeouts so a caller's 20s timeout
-	// or shutdown transition never aborts mid-broadcast and leaves items uncommitted.
+	// Broadcast in batches while honoring stopCtx between batches so shutdown halts unsent
+	// batches promptly and commits only already-delivered items before the store closes.
+	itemsToCommit := allNew
 	if len(filtered) > 0 && p.broadcastFn != nil {
-		bCtx, bCancel := context.WithTimeout(context.WithoutCancel(ctx), p.broadcastTimeout)
-		bErr := p.broadcastFn(bCtx, p.source, filtered)
+		if err := p.stopCtx.Err(); err != nil {
+			return summary, p.computeInterval(len(allNew), 0, true), err
+		}
+		bCtx, bCancel := context.WithTimeout(p.stopCtx, p.broadcastTimeout)
+		var lastSentExternalID string
+		sentCount := 0
+		stoppedMidBatch := false
+		for i := 0; i < len(filtered); i += maxEmbedsPerMessage {
+			if err := p.stopCtx.Err(); err != nil {
+				stoppedMidBatch = true
+				break
+			}
+			end := min(i+maxEmbedsPerMessage, len(filtered))
+			batch := filtered[i:end]
+			if bErr := p.broadcastFn(bCtx, p.source, batch); bErr != nil {
+				if p.stopCtx.Err() != nil {
+					stoppedMidBatch = true
+					break
+				}
+				bCancel()
+				p.logger.Error("broadcast failed; items remain unmarked so next poll can retry", slog.Any("err", bErr))
+				return summary, p.computeInterval(len(allNew), 0, true), bErr
+			}
+			sentCount = end
+			lastSentExternalID = batch[len(batch)-1].ExternalID
+		}
 		bCancel()
-		if bErr != nil {
-			p.logger.Error("broadcast failed; items remain unmarked so next poll can retry", slog.Any("err", bErr))
-			return summary, p.computeInterval(len(allNew), 0, true), bErr
+		if stoppedMidBatch {
+			if sentCount == 0 {
+				return summary, p.computeInterval(len(allNew), 0, true), p.stopCtx.Err()
+			}
+			itemsToCommit = prefixUpToID(allNew, lastSentExternalID)
+			commitTimeout := min(defaultCommitTimeout, 5*time.Second)
+			cCtx, cCancel := context.WithTimeout(context.Background(), commitTimeout)
+			_ = p.commitKnownItems(cCtx, itemsToCommit, page1.TotalCount, now)
+			cCancel()
+			return summary, p.computeInterval(len(itemsToCommit), 0, true), p.stopCtx.Err()
 		}
 	}
 
 	// Mark ALL unseen items (including blocked items) as known oldest-to-newest so blocked items are not re-evaluated.
-	cCtx, cCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCommitTimeout)
-	err = p.commitKnownItems(cCtx, allNew, page1.TotalCount, now)
+	cCtx, cCancel := context.WithTimeout(context.Background(), defaultCommitTimeout)
+	err = p.commitKnownItems(cCtx, itemsToCommit, page1.TotalCount, now)
 	cCancel()
 	if err != nil {
 		return summary, p.computeInterval(len(allNew), 0, false), err
 	}
-	if p.presenceFn != nil && page1.TotalCount != nil {
-		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if p.presenceFn != nil && page1.TotalCount != nil && p.stopCtx.Err() == nil {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		p.presenceFn(pCtx, *page1.TotalCount)
 		pCancel()
 	}
 
 	p.recordCachedSummary(summary)
 	return summary, p.computeInterval(len(allNew), 0, false), nil
+}
+
+func prefixUpToID(items []CatalogItem, targetID string) []CatalogItem {
+	for i, it := range items {
+		if it.ExternalID == targetID {
+			return items[:i+1]
+		}
+	}
+	return nil
 }
 
 func (p *Poller) recordCachedSummary(summary CheckSummary) {

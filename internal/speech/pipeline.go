@@ -190,12 +190,24 @@ type guildSession struct {
 
 	skipGen    atomic.Uint64
 	workerOnce sync.Once
+	connOpMu   sync.Mutex // serializes async open/move/close transitions on this session
 
 	mu          sync.Mutex
 	conn        voice.Conn
 	stream      *sessionOpusProvider
 	workerDone  chan struct{}
 	synthCancel context.CancelFunc
+	moveCancel  context.CancelFunc
+}
+
+func (s *guildSession) setMoveCancel(cancel context.CancelFunc) {
+	s.mu.Lock()
+	old := s.moveCancel
+	s.moveCancel = cancel
+	s.mu.Unlock()
+	if old != nil {
+		old()
+	}
 }
 
 func (s *guildSession) getWorkerDone() <-chan struct{} {
@@ -222,6 +234,25 @@ func (s *guildSession) setConn(c voice.Conn) {
 	s.mu.Lock()
 	s.conn = c
 	s.mu.Unlock()
+}
+
+func (s *guildSession) takeConn() voice.Conn {
+	s.mu.Lock()
+	c := s.conn
+	s.conn = nil
+	s.mu.Unlock()
+	return c
+}
+
+func (s *guildSession) takeIfConn(target voice.Conn) bool {
+	s.mu.Lock()
+	if s.conn == target {
+		s.conn = nil
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	return false
 }
 
 func (s *guildSession) getStream() *sessionOpusProvider {
@@ -475,7 +506,7 @@ func (p *Pipeline) joinInternal(
 	// Replacing an existing session in the same guild MUST NOT trigger onAllSessionsClosed or onSessionLeft.
 	if existing, ok := p.sessions[guildID]; ok {
 		p.stopSessionLocked(guildID, existing)
-		oldConn = existing.getConn()
+		oldConn = existing.takeConn()
 		oldWorkerDone = existing.getWorkerDone()
 	}
 
@@ -509,6 +540,9 @@ func (p *Pipeline) joinInternal(
 
 	// CRITICAL: conn.Close / conn.Open MUST run asynchronously outside Gateway event listener threads.
 	go func() {
+		sess.connOpMu.Lock()
+		defer sess.connOpMu.Unlock()
+
 		if oldConn != nil {
 			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
 			waitWorkerDone(cCtx, oldWorkerDone)
@@ -521,10 +555,9 @@ func (p *Pipeline) joinInternal(
 			p.mu.Unlock()
 			return
 		}
-		p.mu.Unlock()
-
 		conn := mgr.CreateConn(guildID)
 		sess.setConn(conn)
+		p.mu.Unlock()
 
 		// Derive openCtx from session-scoped sCtx so replacing/leaving cancels stale conn.Open immediately.
 		openCtx, openCancel := context.WithTimeout(sCtx, 15*time.Second)
@@ -540,8 +573,12 @@ func (p *Pipeline) joinInternal(
 				slog.String("channel_id", voiceChannelID.String()),
 				slog.Any("err", err),
 			)
-			// Only tear down if this session is still the active session for guildID.
-			p.leaveSession(guildID, sess)
+			// Only tear down if this session is still active; otherwise still release conn if unclaimed.
+			if !p.leaveSession(guildID, sess) && sess.takeIfConn(conn) {
+				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+				closeVoiceConn(cCtx, conn)
+				cCancel()
+			}
 			if onReady != nil {
 				onReady(err)
 			}
@@ -551,9 +588,11 @@ func (p *Pipeline) joinInternal(
 		p.mu.Lock()
 		if cur, ok := p.sessions[guildID]; !ok || cur != sess {
 			p.mu.Unlock()
-			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-			closeVoiceConn(cCtx, conn)
-			cCancel()
+			if sess.takeIfConn(conn) {
+				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+				closeVoiceConn(cCtx, conn)
+				cCancel()
+			}
 			return
 		}
 		workerDone := make(chan struct{})
@@ -635,16 +674,16 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
 	return true
 }
 
-func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) {
+func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) bool {
 	p.mu.Lock()
 	cur, ok := p.sessions[guildID]
 	if !ok || cur != target {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	p.stopSessionLocked(guildID, cur)
 	becameEmpty := !p.shuttingDown && len(p.sessions) == 0
@@ -658,15 +697,16 @@ func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) {
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), cur.getWorkerDone(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(cur.takeConn(), cur.getWorkerDone(), becameEmpty, cb)
+	return true
 }
 
-func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession, gen uint64) {
+func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession, gen uint64) bool {
 	p.mu.Lock()
 	cur, ok := p.sessions[guildID]
 	if !ok || cur != target || cur.moveGen != gen {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	p.stopSessionLocked(guildID, cur)
 	becameEmpty := !p.shuttingDown && len(p.sessions) == 0
@@ -680,7 +720,8 @@ func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession,
 	if leftCb != nil {
 		leftCb(guildID)
 	}
-	p.closeConnAndMaybeNotifyEmpty(cur.getConn(), cur.getWorkerDone(), becameEmpty, cb)
+	p.closeConnAndMaybeNotifyEmpty(cur.takeConn(), cur.getWorkerDone(), becameEmpty, cb)
+	return true
 }
 
 func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
@@ -692,10 +733,15 @@ func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	sess.mu.Lock()
 	cancelSynth := sess.synthCancel
 	sess.synthCancel = nil
+	cancelMove := sess.moveCancel
+	sess.moveCancel = nil
 	stream := sess.stream
 	sess.stream = nil
 	sess.mu.Unlock()
 
+	if cancelMove != nil {
+		cancelMove()
+	}
 	if cancelSynth != nil {
 		cancelSynth()
 	}
@@ -814,7 +860,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			if leftCb != nil {
 				leftCb(vs.GuildID)
 			}
-			p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
+			p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
 			return
 		}
 
@@ -836,7 +882,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				if leftCb != nil {
 					leftCb(vs.GuildID)
 				}
-				p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
+				p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
 				return
 			}
 			if inspector != nil {
@@ -856,9 +902,19 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 					if leftCb != nil {
 						leftCb(vs.GuildID)
 					}
-					p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
+					p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
 					return
 				}
+			}
+
+			mgr, _ := p.getVoiceManager()
+			if mgr == nil {
+				p.logger.Warn("cannot follow forced VC move: voice manager not ready",
+					slog.String("guild_id", vs.GuildID.String()),
+					slog.String("new_vc", newVC.String()),
+				)
+				p.mu.Unlock()
+				return
 			}
 
 			// Bot was force-moved by an admin to a new VC.
@@ -870,20 +926,14 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			sess.moving = true
 			sess.moveGen++
 			myGen := sess.moveGen
-			oldConn := sess.getConn()
-			sessCtx := sess.ctx
-			mgr, _ := p.getVoiceManager()
+			moveCtx, moveCancel := context.WithCancel(sess.ctx)
+			sess.setMoveCancel(moveCancel)
 			p.mu.Unlock()
 
 			go func() {
-				if oldConn != nil {
-					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-					closeVoiceConn(cCtx, oldConn)
-					cCancel()
-				}
-				if mgr == nil {
-					return
-				}
+				defer moveCancel()
+				sess.connOpMu.Lock()
+				defer sess.connOpMu.Unlock()
 
 				p.mu.Lock()
 				cur, ok := p.sessions[vs.GuildID]
@@ -891,12 +941,26 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 					p.mu.Unlock()
 					return
 				}
+				oldConn := cur.takeConn()
 				p.mu.Unlock()
 
+				if oldConn != nil {
+					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+					closeVoiceConn(cCtx, oldConn)
+					cCancel()
+				}
+
+				p.mu.Lock()
+				cur, ok = p.sessions[vs.GuildID]
+				if !ok || cur != sess || cur.moveGen != myGen {
+					p.mu.Unlock()
+					return
+				}
 				newConn := mgr.CreateConn(vs.GuildID)
 				cur.setConn(newConn)
+				p.mu.Unlock()
 
-				oCtx, oCancel := context.WithTimeout(sessCtx, 15*time.Second)
+				oCtx, oCancel := context.WithTimeout(moveCtx, 15*time.Second)
 				err := newConn.Open(oCtx, newVC, false, true)
 				oCancel()
 				if err != nil {
@@ -905,7 +969,11 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 						slog.String("new_vc", newVC.String()),
 						slog.Any("err", err),
 					)
-					p.leaveSessionIfGen(vs.GuildID, sess, myGen)
+					if !p.leaveSessionIfGen(vs.GuildID, sess, myGen) && sess.takeIfConn(newConn) {
+						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+						closeVoiceConn(nCtx, newConn)
+						nCancel()
+					}
 					return
 				}
 
@@ -913,9 +981,11 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				cur2, ok := p.sessions[vs.GuildID]
 				if !ok || cur2 != sess || cur2.moveGen != myGen {
 					p.mu.Unlock()
-					nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-					closeVoiceConn(nCtx, newConn)
-					nCancel()
+					if sess.takeIfConn(newConn) {
+						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+						closeVoiceConn(nCtx, newConn)
+						nCancel()
+					}
 					return
 				}
 				cur2.moving = false
@@ -975,7 +1045,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 		if leftCb != nil {
 			leftCb(vs.GuildID)
 		}
-		p.closeConnAndMaybeNotifyEmpty(sess.getConn(), sess.getWorkerDone(), becameEmpty, cb)
+		p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
 		return
 	}
 	p.mu.Unlock()
@@ -1039,7 +1109,7 @@ func (p *Pipeline) Shutdown(ctx context.Context) {
 	p.mu.Unlock()
 
 	for _, sess := range sessions {
-		if conn := sess.getConn(); conn != nil {
+		if conn := sess.takeConn(); conn != nil {
 			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
 			waitWorkerDone(cCtx, sess.getWorkerDone())
 			closeVoiceConn(cCtx, conn)
