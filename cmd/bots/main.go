@@ -134,6 +134,10 @@ func runServer() error {
 		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
 		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
 		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+		ChibiModelsDir:       cfg.ChibiModelsDir,
+		ChibiIdleTTL:         cfg.ChibiIdleTTL,
+		ChibiStopGrace:       cfg.ChibiStopGrace,
+		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		LogLevel:             cfg.LogLevel,
 	}, st, guard, logger)
 

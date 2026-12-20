@@ -1064,3 +1064,341 @@ func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
 		}
 	}
 }
+
+func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
+	if !isValidProvider(speech.ProviderOpenJTalk) || !isValidProvider(speech.ProviderChibi) || !isValidProvider(speech.ProviderVoicevox) {
+		t.Fatal("expected openjtalk, chibi, and voicevox to be valid providers")
+	}
+	if isValidProvider("unknown") {
+		t.Fatal("expected unknown provider to be invalid")
+	}
+
+	if got := nextProvider(speech.ProviderOpenJTalk); got != speech.ProviderChibi {
+		t.Fatalf("nextProvider(openjtalk) = %q, want chibi", got)
+	}
+	if got := nextProvider(speech.ProviderChibi); got != speech.ProviderVoicevox {
+		t.Fatalf("nextProvider(chibi) = %q, want voicevox", got)
+	}
+	if got := nextProvider(speech.ProviderVoicevox); got != speech.ProviderOpenJTalk {
+		t.Fatalf("nextProvider(voicevox) = %q, want openjtalk", got)
+	}
+
+	// Pitch bounds [-6.0, +6.0] accepted; out-of-range and alpha rejected.
+	for _, p := range []float64{-6.0, 0.0, 3.5, 6.0} {
+		val := p
+		gotPitch, gotAlpha, err := validateVoiceSetParams(speech.ProviderChibi, &val, nil)
+		if err != nil || gotPitch != p || gotAlpha != nil {
+			t.Fatalf("validateVoiceSetParams(chibi, %v) = (%v, %v, %v), want (%v, nil, nil)", p, gotPitch, gotAlpha, err, p)
+		}
+	}
+	for _, bad := range []float64{-6.1, 6.1, 12.0} {
+		val := bad
+		if _, _, err := validateVoiceSetParams(speech.ProviderChibi, &val, nil); err == nil {
+			t.Fatalf("expected Chibi pitch %v rejected", bad)
+		}
+	}
+	alpha := 0.55
+	if _, _, err := validateVoiceSetParams(speech.ProviderChibi, nil, &alpha); err == nil {
+		t.Fatal("expected alpha rejected for Chibi-TTS")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	voiceID, styleID, label, err := b.parseVoiceSelection(speech.ProviderChibi, "mio")
+	if err != nil || voiceID != "mio" || styleID != speech.DefaultStyleID || !strings.Contains(label, "ミオ") {
+		t.Fatalf("parseVoiceSelection(mio) = (%q, %d, %q, %v)", voiceID, styleID, label, err)
+	}
+	voiceID, styleID, label, err = b.parseVoiceSelection(speech.ProviderChibi, "yamato")
+	if err != nil || voiceID != "yamato" || styleID != speech.DefaultStyleID || !strings.Contains(label, "ヤマト") {
+		t.Fatalf("parseVoiceSelection(yamato) = (%q, %d, %q, %v)", voiceID, styleID, label, err)
+	}
+	for _, badVoice := range []string{"mei_normal", "3", "nonexistent"} {
+		if _, _, _, err := b.parseVoiceSelection(speech.ProviderChibi, badVoice); err == nil {
+			t.Fatalf("expected invalid Chibi voice %q rejected", badVoice)
+		}
+	}
+
+	if got := b.formatVoiceLabel(speech.ProviderChibi, "yamato", 0); !strings.Contains(got, "ヤマト") {
+		t.Fatalf("unexpected yamato label: %q", got)
+	}
+	if got := b.formatVoiceLabel(speech.ProviderChibi, "invalid_id", 0); !strings.Contains(got, "ミオ") {
+		t.Fatalf("expected unknown Chibi voice to fall back to default mio label, got %q", got)
+	}
+
+	guildCfg := store.TTSGuildSettings{
+		GuildID:             "g-chibi",
+		DefaultProvider:     speech.ProviderChibi,
+		DefaultVoiceID:      "mei_normal",
+		StyleID:             speech.DefaultStyleID,
+		SpeedScale:          1.1,
+		VolumePercent:       100,
+		MaxChars:            90,
+		AutoAssignOpenJTalk: true,
+	}
+	if err := st.UpsertTTSGuildSettings(ctx, guildCfg); err != nil {
+		t.Fatalf("UpsertTTSGuildSettings: %v", err)
+	}
+	if got := b.resolveAutocompleteProvider(ctx, "g-chibi", "u1", "settings", ""); got != speech.ProviderChibi {
+		t.Fatalf("expected guild settings autocomplete provider chibi, got %s", got)
+	}
+	req, _, src, err := b.resolveUserSynthesisRequest(ctx, "g-chibi", "u1")
+	if err != nil {
+		t.Fatalf("resolveUserSynthesisRequest: %v", err)
+	}
+	if src != "guild_default" || req.Provider != speech.ProviderChibi || req.VoiceID != speech.DefaultChibiVoiceID || req.PitchScale != 0 {
+		t.Fatalf("unexpected chibi guild default resolution: req=%+v src=%q", req, src)
+	}
+
+	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+		GuildID: "", UserID: "u-chibi", Provider: speech.ProviderChibi, VoiceID: "yamato", SpeedScale: 1.0,
+	}); err != nil {
+		t.Fatalf("UpsertTTSUserPref: %v", err)
+	}
+	if got := b.resolveAutocompleteProvider(ctx, "g-other", "u-chibi", "voice", ""); got != speech.ProviderChibi {
+		t.Fatalf("expected user pref autocomplete provider chibi, got %s", got)
+	}
+}
+
+func TestChibiTTSComponentsV2AndModals(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	voiceOpts := b.buildVoiceSelectOptions(speech.ProviderChibi, "yamato", 0)
+	if len(voiceOpts) != 2 {
+		t.Fatalf("expected 2 Chibi voice options, got %d", len(voiceOpts))
+	}
+	var sawYamatoDefault bool
+	for _, opt := range voiceOpts {
+		if opt.Value == "yamato" && opt.Default {
+			sawYamatoDefault = true
+		}
+	}
+	if !sawYamatoDefault {
+		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
+	}
+
+	helpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	helpRaw, err := json.Marshal(helpMsg.Components)
+	if err != nil {
+		t.Fatalf("marshal help: %v", err)
+	}
+	helpText := string(helpRaw)
+	for _, must := range []string{"Chibi-TTS", "Apache-2.0", "Simulacra Inc."} {
+		if !strings.Contains(helpText, must) {
+			t.Fatalf("help components missing %q", must)
+		}
+	}
+	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
+		if strings.Contains(helpText, forbidden) {
+			t.Fatalf("help components contain forbidden text %q", forbidden)
+		}
+	}
+
+	cfg := store.TTSGuildSettings{
+		GuildID:         "100",
+		DefaultProvider: speech.ProviderChibi,
+		DefaultVoiceID:  "yamato",
+		StyleID:         speech.DefaultStyleID,
+		SpeedScale:      1.0,
+		VolumePercent:   100,
+		MaxChars:        90,
+	}
+	req := speech.SynthesisRequest{
+		Provider:   speech.ProviderChibi,
+		VoiceID:    "yamato",
+		SpeedScale: 1.0,
+		PitchScale: 1.5,
+	}
+	avatar := "https://cdn.discordapp.com/embed/avatars/0.png"
+
+	cardCases := []struct {
+		name  string
+		comps []discord.LayoutComponent
+		must  []string
+	}{
+		{
+			name:  "voice card chibi",
+			comps: buildVoiceCardComponents(req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts),
+			must:  []string{"Chibi-TTS", customIDVoiceSelectProvider, customIDVoiceSelect},
+		},
+		{
+			name:  "settings card chibi admin",
+			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts),
+			must:  []string{"Chibi-TTS", customIDSettingsSelectProvider, customIDSettingsSelectVoice},
+		},
+		{
+			name:  "settings card chibi readonly",
+			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts),
+			must:  []string{"Chibi-TTS"},
+		},
+	}
+	for _, tc := range cardCases {
+		t.Run(tc.name, func(t *testing.T) {
+			count, maxOverflow := inspectComponents(t, tc.comps)
+			if count > 40 {
+				t.Fatalf("component count %d exceeds Discord limit 40", count)
+			}
+			if maxOverflow > 8 {
+				t.Fatalf("overflow menu items %d exceed Discord limit 8", maxOverflow)
+			}
+			raw, err := json.Marshal(tc.comps)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			s := string(raw)
+			for _, m := range tc.must {
+				if !strings.Contains(s, m) {
+					t.Fatalf("expected %s in %s", m, s)
+				}
+			}
+			for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("component JSON contains forbidden text %q", forbidden)
+				}
+			}
+		})
+	}
+
+	voiceModal := buildVoiceEditModal(req, "global")
+	voiceModalRaw, err := json.Marshal(voiceModal)
+	if err != nil {
+		t.Fatalf("marshal voice modal: %v", err)
+	}
+	if !strings.Contains(string(voiceModalRaw), "-6.0〜+6.0") {
+		t.Fatalf("expected Chibi pitch hint in voice modal: %s", string(voiceModalRaw))
+	}
+	if strings.Contains(string(voiceModalRaw), `"custom_id":"alpha"`) {
+		t.Fatalf("Chibi voice modal must not include alpha field: %s", string(voiceModalRaw))
+	}
+
+	settingsModal := buildSettingsEditModal(cfg)
+	settingsModalRaw, err := json.Marshal(settingsModal)
+	if err != nil {
+		t.Fatalf("marshal settings modal: %v", err)
+	}
+	for _, must := range []string{speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox} {
+		if !strings.Contains(string(settingsModalRaw), must) {
+			t.Fatalf("settings modal missing provider option %q: %s", must, string(settingsModalRaw))
+		}
+	}
+	for _, m := range []discord.ModalCreate{voiceModal, settingsModal} {
+		if utf8.RuneCountInString(m.Title) > 45 {
+			t.Fatalf("modal %s title exceeds 45 runes: %q", m.CustomID, m.Title)
+		}
+		if len(m.Components) == 0 || len(m.Components) > 5 {
+			t.Fatalf("modal %s must have 1..5 top-level labels, got %d", m.CustomID, len(m.Components))
+		}
+		for _, comp := range m.Components {
+			lbl, ok := comp.(discord.LabelComponent)
+			if !ok {
+				t.Fatalf("modal %s component must be LabelComponent, got %T", m.CustomID, comp)
+			}
+			if utf8.RuneCountInString(lbl.Label) > 45 {
+				t.Fatalf("modal %s label exceeds 45 runes: %q", m.CustomID, lbl.Label)
+			}
+			if utf8.RuneCountInString(lbl.Description) > 100 {
+				t.Fatalf("modal %s label description exceeds 100 runes: %q", m.CustomID, lbl.Description)
+			}
+		}
+	}
+}
+
+func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var vvPrewarmHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version", "/v1/prewarm":
+			vvPrewarmHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/v1/unload":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBot(Config{
+		VoicevoxMode:   speech.VoicevoxModeRemote,
+		VoicevoxURL:    srv.URL,
+		ChibiModelsDir: t.TempDir(),
+		ChibiStopGrace: 50 * time.Millisecond,
+	}, st, guildguard.New(nil, nil), nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	guildID := snowflake.ID(700)
+	vcID := snowflake.ID(701)
+	tcID := snowflake.ID(702)
+	userChibi := snowflake.ID(703)
+
+	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
+		StyleID: speech.DefaultStyleID, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+		GuildID: guildID.String(), UserID: userChibi.String(), Provider: speech.ProviderChibi, VoiceID: "mio", SpeedScale: 1.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan error, 1)
+	if err := b.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{userChibi: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+
+	if b.Chibi().IsLoaded() {
+		t.Fatal("expected ChibiProvider unloaded before first prewarm or synthesis")
+	}
+
+	b.handleJoinPrewarm(guildID, userChibi)
+	b.handleTypingStart(guildID, tcID, userChibi, false)
+	// Wait briefly for the async prewarm goroutines to fail on missing local models and roll back the typing gate.
+	time.Sleep(120 * time.Millisecond)
+
+	if got := vvPrewarmHits.Load(); got != 0 {
+		t.Fatalf("expected 0 voicevox-go prewarm/version hits for Chibi user, got %d", got)
+	}
+	if b.Chibi().IsLoaded() {
+		t.Fatal("expected ChibiProvider to remain unloaded when model files are missing")
+	}
+	if !b.claimTypingGate(guildID, userChibi) {
+		t.Fatal("expected typing gate rolled back after failed Chibi prewarm")
+	}
+
+	// Leaving last VC (0-VC transition) schedules Chibi unload without panicking.
+	if !b.pipeline.Leave(ctx, guildID) {
+		t.Fatal("expected Leave to return true")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if b.Chibi().IsLoaded() {
+		t.Fatal("expected ChibiProvider unloaded after 0-VC transition")
+	}
+}
