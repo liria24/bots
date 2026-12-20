@@ -26,10 +26,11 @@ const (
 	DefaultVoicevoxBin            = "/usr/local/bin/voicevox-go"
 	DefaultVoicevoxModelsDir      = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier        = "commercial"
-	DefaultVoicevoxIdleTTL        = 60 * time.Second
+	DefaultVoicevoxIdleTTL        = 30 * time.Second
+	DefaultVoicevoxBaseIdleTTL    = 45 * time.Second
 	DefaultVoicevoxStopGrace      = 15 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB = 512
-	DefaultVoicevoxMaxRSSMB       = 1536
+	DefaultVoicevoxMaxRSSMB       = 384
 	DefaultEmbeddedHTTPTimeout    = 70 * time.Second
 
 	defaultHealthPollInterval   = 25 * time.Millisecond
@@ -80,6 +81,7 @@ type VoicevoxSupervisorConfig struct {
 	VVMTierSet          bool
 	LazyCacheDir        string
 	LazyCacheMaxMB      int
+	MaxRSSMB            int
 	VVMBaseURL          string
 	IdleTTL             time.Duration
 	StopGrace           time.Duration
@@ -164,6 +166,9 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	}
 	if cfg.LazyCacheMaxMB <= 0 {
 		cfg.LazyCacheMaxMB = DefaultVoicevoxLazyCacheMaxMB
+	}
+	if cfg.MaxRSSMB <= 0 {
+		cfg.MaxRSSMB = DefaultVoicevoxMaxRSSMB
 	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = DefaultVoicevoxIdleTTL
@@ -298,10 +303,10 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CPU_NUM_THREADS=2",
 			"VV_BASE_SLOTS=1",
 			"VV_MAX_SLOTS=2",
-			"VV_BASE_IDLE_TTL=90s",
+			"VV_BASE_IDLE_TTL="+DefaultVoicevoxBaseIdleTTL.String(),
 			"VV_BURST_IDLE_TTL=45s",
 			"VV_UNCLAIMED_PREWARM_TTL=30s",
-			"VV_MAX_RSS_MB="+strconv.Itoa(DefaultVoicevoxMaxRSSMB),
+			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
 			"VV_CORE_ORT_ARENA=disabled",
 			"VV_CORE_ARENA_SHRINK=true",
 			"VV_CORE_GLOBAL_THREADS=2",
@@ -583,6 +588,33 @@ func (s *VoicevoxSupervisor) CancelScheduledStop() {
 	s.mu.Lock()
 	s.cancelStopTimerLocked()
 	s.mu.Unlock()
+}
+
+// TryStopIfRunning gracefully unloads and stops the running voicevox-go worker immediately.
+// Returns true if a running worker was stopped (or waited on while stopping).
+func (s *VoicevoxSupervisor) TryStopIfRunning(ctx context.Context) bool {
+	s.mu.Lock()
+	if s.closed || s.state != StateRunning || s.proc == nil {
+		s.mu.Unlock()
+		return false
+	}
+	s.cancelStopTimerLocked()
+	mp := s.proc
+	mp.expectedStop.Store(true)
+	s.state = StateStopping
+	s.stoppingDone = mp.waitDone
+	s.mu.Unlock()
+
+	if mp.stopStarted.CompareAndSwap(false, true) {
+		s.stopProcessWithCtx(ctx, mp, true)
+	} else {
+		select {
+		case <-mp.waitDone:
+		case <-ctx.Done():
+		}
+	}
+	s.CloseIdleConnections()
+	return true
 }
 
 func (s *VoicevoxSupervisor) cancelStopTimerLocked() {

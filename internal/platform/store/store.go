@@ -32,9 +32,16 @@ type pendingCacheTouch struct {
 	lastAccessed time.Time
 }
 
+const (
+	botsCacheSizeKB        = -1000 // ~1 MiB per conn (writer + 1 reader = ~2 MiB max)
+	botsReaderMaxConns     = 1
+	ttsCacheSizeKB         = -1000 // ~1 MiB per conn (writer + 1 reader = ~2 MiB max; 4 MiB total)
+	ttsCacheReaderMaxConns = 1
+)
+
 // Store manages two separated SQLite databases (bots.db and tts_cache.db),
 // each split into a single-connection immediate-locking writer pool and a
-// 4-connection query_only reader pool.
+// single-connection query_only reader pool.
 type Store struct {
 	dataDir  string
 	bots     dbPair
@@ -74,12 +81,12 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	botsPath := filepath.Join(absDir, "bots.db")
 	ttsCachePath := filepath.Join(absDir, "tts_cache.db")
 
-	botsPair, err := openPair(ctx, botsPath, migrateBotsDB, -4000, 4)
+	botsPair, err := openPair(ctx, botsPath, migrateBotsDB, botsCacheSizeKB, botsReaderMaxConns)
 	if err != nil {
 		return nil, fmt.Errorf("store: open bots.db: %w", err)
 	}
 
-	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB, -8000, 2)
+	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB, ttsCacheSizeKB, ttsCacheReaderMaxConns)
 	if err != nil {
 		_ = closePair(ctx, &botsPair)
 		return nil, fmt.Errorf("store: open tts_cache.db: %w", err)
@@ -168,7 +175,7 @@ func tightenSQLiteFilePerms(dbPath string) {
 }
 
 func buildSQLiteDSN(dbPath string, isWriter bool) string {
-	return buildSQLiteDSNWithCache(dbPath, isWriter, -4000)
+	return buildSQLiteDSNWithCache(dbPath, isWriter, botsCacheSizeKB)
 }
 
 func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) string {

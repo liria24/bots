@@ -124,8 +124,10 @@ func (m *fakeVoiceMgr) GetConn(_ snowflake.ID) voice.Conn { return m.conn }
 func (m *fakeVoiceMgr) Close(_ context.Context)           {}
 
 type fakeOpusEncoder struct {
-	lastMonoPCM   []byte
-	lastStereoPCM []byte
+	lastMonoPCM      []byte
+	lastStereoPCM    []byte
+	lastFloat24k     []float32
+	lastFloat24kGain float64
 }
 
 func makeDummyOpusLE32(frames int) []byte {
@@ -159,6 +161,12 @@ func (e *fakeOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
 
 func (e *fakeOpusEncoder) EncodePCM48kMono(pcm []byte) ([]byte, error) {
 	e.lastMonoPCM = append([]byte(nil), pcm...)
+	return makeDummyOpusLE32(2), nil
+}
+
+func (e *fakeOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) ([]byte, error) {
+	e.lastFloat24k = append([]float32(nil), samples...)
+	e.lastFloat24kGain = gain
 	return makeDummyOpusLE32(2), nil
 }
 
@@ -1599,5 +1607,47 @@ func BenchmarkChunkTextWithRules(b *testing.B) {
 	text := "VRChatのVCで今日のアップデートについて話しましょう。とても面白い機能が増えました！"
 	for i := 0; i < b.N; i++ {
 		_ = ChunkTextWithRules(text, rules, DefaultMaxChunkRunes)
+	}
+}
+
+func TestReadBoundedOpusBody(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+
+	// Exact Content-Length fast path.
+	got, err := readBoundedOpusBody(bytes.NewReader(payload), int64(len(payload)), 64)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("exact length: got=%q err=%v", got, err)
+	}
+
+	// Unknown Content-Length (-1) path.
+	got, err = readBoundedOpusBody(bytes.NewReader(payload), -1, 64)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("unknown length: got=%q err=%v", got, err)
+	}
+
+	// Content-Length exceeds maxBytes.
+	if _, err := readBoundedOpusBody(bytes.NewReader(payload), 100, 64); err == nil {
+		t.Fatal("expected error for Content-Length > maxBytes")
+	}
+
+	// Unknown length exceeds maxBytes.
+	if _, err := readBoundedOpusBody(bytes.NewReader(bytes.Repeat([]byte("a"), 65)), -1, 64); err == nil {
+		t.Fatal("expected error for unknown-length body > maxBytes")
+	}
+
+	// Truncated body shorter than Content-Length.
+	if _, err := readBoundedOpusBody(bytes.NewReader(payload[:5]), int64(len(payload)), 64); err == nil {
+		t.Fatal("expected error for truncated body")
+	}
+
+	// Body with extra trailing bytes beyond positive Content-Length (still within maxBytes).
+	got, err = readBoundedOpusBody(bytes.NewReader(payload), 10, 64)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("extra trailing within limit: got=%q err=%v", got, err)
+	}
+
+	// Body with extra trailing bytes exceeding maxBytes.
+	if _, err := readBoundedOpusBody(bytes.NewReader(bytes.Repeat([]byte("x"), 65)), 10, 64); err == nil {
+		t.Fatal("expected error for trailing bytes pushing past maxBytes")
 	}
 }

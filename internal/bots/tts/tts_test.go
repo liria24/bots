@@ -1402,3 +1402,127 @@ func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
 		t.Fatal("expected ChibiProvider unloaded after 0-VC transition")
 	}
 }
+
+func TestBotFlagMemberCacheOnlyRetainsBotFlags(t *testing.T) {
+	c := newBotFlagMemberCache()
+	g1 := snowflake.ID(100)
+	g2 := snowflake.ID(200)
+	botID := snowflake.ID(1)
+	humanID := snowflake.ID(2)
+
+	c.AddMember(discord.Member{GuildID: g1, User: discord.User{ID: humanID, Username: "alice", Bot: false}})
+	c.AddMember(discord.Member{GuildID: g1, User: discord.User{ID: botID, Username: "helper", Bot: true}})
+	c.AddMember(discord.Member{GuildID: g2, User: discord.User{ID: botID, Username: "helper2", Bot: true}})
+
+	if c.MemberCache() != nil {
+		t.Fatal("expected nil underlying GroupedCache")
+	}
+	if got := c.MembersLen(g1); got != 1 {
+		t.Fatalf("expected only 1 bot entry in g1, got %d", got)
+	}
+	if got := c.MembersAllLen(); got != 2 {
+		t.Fatalf("expected 2 bot entries total, got %d", got)
+	}
+	if _, ok := c.Member(g1, humanID); ok {
+		t.Fatal("human member must not be retained")
+	}
+	m, ok := c.Member(g1, botID)
+	if !ok || !m.User.Bot || m.User.ID != botID || m.GuildID != g1 || m.User.Username != "" {
+		t.Fatalf("unexpected bot member entry: ok=%v member=%+v", ok, m)
+	}
+	var iterated []snowflake.ID
+	for bm := range c.Members(g1) {
+		iterated = append(iterated, bm.User.ID)
+	}
+	if len(iterated) != 1 || iterated[0] != botID {
+		t.Fatalf("unexpected Members iterator output: %+v", iterated)
+	}
+
+	// Updating bot to non-bot evicts entry and prunes empty guild map.
+	c.AddMember(discord.Member{GuildID: g1, User: discord.User{ID: botID, Bot: false}})
+	if _, ok := c.Member(g1, botID); ok || c.MembersLen(g1) != 0 {
+		t.Fatalf("expected bot evicted on non-bot update, ok=%v len=%d", ok, c.MembersLen(g1))
+	}
+
+	if _, removed := c.RemoveMember(g2, botID); !removed || c.MembersAllLen() != 0 {
+		t.Fatalf("expected RemoveMember to clean up g2, removed=%v total=%d", removed, c.MembersAllLen())
+	}
+	c.AddMember(discord.Member{GuildID: g2, User: discord.User{ID: botID, Bot: true}})
+	c.RemoveMembersByGuildID(g2)
+	if c.MembersAllLen() != 0 {
+		t.Fatalf("expected RemoveMembersByGuildID to clear g2, total=%d", c.MembersAllLen())
+	}
+}
+
+func TestSingleEngineModeMutualExclusion(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var unloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/v1/unload":
+			unloads.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// SingleEngineMode enabled: respects cooldown, then unloads idle voicevox when Chibi attempts cold load.
+	b := NewBot(Config{
+		VoicevoxMode:         speech.VoicevoxModeRemote,
+		VoicevoxURL:          srv.URL,
+		ChibiModelsDir:       t.TempDir(),
+		SingleEngineMode:     true,
+		SingleEngineCooldown: 50 * time.Millisecond,
+	}, st, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	if err := b.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
+		t.Fatalf("voicevox Prewarm: %v", err)
+	}
+	// Within cooldown -> must NOT unload voicevox (prevents thrashing).
+	_ = b.Chibi().Prewarm(ctx)
+	if got := unloads.Load(); got != 0 {
+		t.Fatalf("expected 0 unloads within cooldown, got %d", got)
+	}
+	// Past cooldown -> Chibi cold load BeforeLoad hook unloads idle voicevox.
+	time.Sleep(70 * time.Millisecond)
+	_ = b.Chibi().Prewarm(ctx)
+	if got := unloads.Load(); got != 1 {
+		t.Fatalf("expected 1 unload after cooldown, got %d", got)
+	}
+
+	// SingleEngineMode disabled: never unloads voicevox when Chibi attempts cold load.
+	unloads.Store(0)
+	bOff := NewBot(Config{
+		VoicevoxMode:         speech.VoicevoxModeRemote,
+		VoicevoxURL:          srv.URL,
+		ChibiModelsDir:       t.TempDir(),
+		SingleEngineMode:     false,
+		SingleEngineCooldown: 10 * time.Millisecond,
+	}, st, guildguard.New(nil, nil), nil)
+	defer func() { _ = bOff.Shutdown(ctx) }()
+
+	if err := bOff.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
+		t.Fatalf("voicevox Prewarm (disabled): %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	_ = bOff.Chibi().Prewarm(ctx)
+	if got := unloads.Load(); got != 0 {
+		t.Fatalf("expected 0 unloads when SingleEngineMode is disabled, got %d", got)
+	}
+}

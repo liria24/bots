@@ -14,6 +14,9 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_UNIX_SOCKET", "")
 	t.Setenv("VOICEVOX_IDLE_TTL", "")
 	t.Setenv("VOICEVOX_STOP_GRACE", "")
+	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
+	t.Setenv("CHIBI_IDLE_TTL", "")
+	t.Setenv("TTS_SINGLE_ENGINE_MODE", "")
 
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -31,11 +34,20 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxVVMTier != speech.DefaultVoicevoxVVMTier || cfg.VoicevoxVVMTierSet {
 		t.Fatalf("expected default commercial tier (unset flag), got tier=%q set=%v", cfg.VoicevoxVVMTier, cfg.VoicevoxVVMTierSet)
 	}
-	if cfg.VoicevoxIdleTTL != 60*time.Second {
-		t.Fatalf("expected 60s idle TTL, got %s", cfg.VoicevoxIdleTTL)
+	if cfg.VoicevoxIdleTTL != 30*time.Second {
+		t.Fatalf("expected 30s idle TTL, got %s", cfg.VoicevoxIdleTTL)
 	}
 	if cfg.VoicevoxStopGrace != 15*time.Second {
 		t.Fatalf("expected 15s stop grace, got %s", cfg.VoicevoxStopGrace)
+	}
+	if cfg.VoicevoxMaxRSSMB != 384 {
+		t.Fatalf("expected 384 MB max RSS, got %d", cfg.VoicevoxMaxRSSMB)
+	}
+	if cfg.ChibiIdleTTL != 2*time.Minute {
+		t.Fatalf("expected 2m chibi idle TTL, got %s", cfg.ChibiIdleTTL)
+	}
+	if !cfg.TTSSingleEngineMode {
+		t.Fatal("expected TTS_SINGLE_ENGINE_MODE default true")
 	}
 
 	// Setting VOICEVOX_URL automatically selects remote mode.
@@ -53,6 +65,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_VVM_TIER", "")
 	t.Setenv("VOICEVOX_IDLE_TTL", "90")
 	t.Setenv("VOICEVOX_STOP_GRACE", "5s")
+	t.Setenv("VOICEVOX_MAX_RSS_MB", "512")
+	t.Setenv("TTS_SINGLE_ENGINE_MODE", "false")
 	cfg, err = LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig explicit override: %v", err)
@@ -65,6 +79,9 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	}
 	if cfg.VoicevoxIdleTTL != 90*time.Second || cfg.VoicevoxStopGrace != 5*time.Second {
 		t.Fatalf("unexpected durations: idle=%s grace=%s", cfg.VoicevoxIdleTTL, cfg.VoicevoxStopGrace)
+	}
+	if cfg.VoicevoxMaxRSSMB != 512 || cfg.TTSSingleEngineMode {
+		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v", cfg.VoicevoxMaxRSSMB, cfg.TTSSingleEngineMode)
 	}
 }
 
@@ -90,5 +107,11 @@ func TestLoadConfigVoicevoxValidationErrors(t *testing.T) {
 	t.Setenv("VOICEVOX_STOP_GRACE", "-1s")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected negative VOICEVOX_STOP_GRACE error")
+	}
+
+	t.Setenv("VOICEVOX_STOP_GRACE", "10s")
+	t.Setenv("VOICEVOX_MAX_RSS_MB", "0")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected non-positive VOICEVOX_MAX_RSS_MB error")
 	}
 }

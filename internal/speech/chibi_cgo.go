@@ -126,6 +126,68 @@ func (e *nativeChibiEngine) Synthesize(text string, voiceIndex int, speed, pitch
 	return copied, nil
 }
 
+func (e *nativeChibiEngine) SynthesizeToOpus(
+	text string,
+	voiceIndex int,
+	speed, pitchShift, pitchRange float32,
+	seed uint32,
+	gain float64,
+	encoder OpusEncoder,
+) ([]byte, error) {
+	if text == "" {
+		return nil, errors.New("chibi: empty synthesis text")
+	}
+	if encoder == nil {
+		return nil, errors.New("chibi: nil opus encoder")
+	}
+	textBytes := []byte(text)
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.ptr == nil {
+		return nil, errors.New("chibi: engine is closed")
+	}
+
+	var outSamples *C.float
+	var outLen C.size_t
+	var cErr *C.char
+
+	rc := C.chibi_engine_synthesize(
+		e.ptr,
+		(*C.char)(unsafe.Pointer(&textBytes[0])),
+		C.size_t(len(textBytes)),
+		C.uint32_t(voiceIndex),
+		C.float(speed),
+		C.float(pitchShift),
+		C.float(pitchRange),
+		C.uint32_t(seed),
+		&outSamples,
+		&outLen,
+		&cErr,
+	)
+	runtime.KeepAlive(textBytes)
+
+	if rc != 0 {
+		msg := "unknown error"
+		if cErr != nil {
+			msg = C.GoString(cErr)
+			C.chibi_string_free(cErr)
+		}
+		return nil, fmt.Errorf("chibi_engine_synthesize failed (rc=%d): %s", int(rc), msg)
+	}
+	if outSamples == nil || outLen == 0 {
+		return nil, errors.New("chibi_engine_synthesize returned empty audio")
+	}
+	defer C.chibi_f32_free(outSamples, outLen)
+
+	borrowed := unsafe.Slice((*float32)(unsafe.Pointer(outSamples)), int(outLen))
+	opusBlob, err := encoder.EncodeFloat32_24kMono(borrowed, gain)
+	if err != nil {
+		return nil, fmt.Errorf("chibi opus encode: %w", err)
+	}
+	return opusBlob, nil
+}
+
 func (e *nativeChibiEngine) Close() error {
 	e.mu.Lock()
 	ptr := e.ptr
