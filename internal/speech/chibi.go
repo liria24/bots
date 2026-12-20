@@ -17,15 +17,16 @@ import (
 )
 
 const (
-	DefaultChibiModelsDir  = "/var/lib/chibi"
-	DefaultChibiTTSFile    = "chibi-tts-int8.gguf"
-	DefaultChibiYomiFile   = "chibi-yomi-int8.gguf"
-	DefaultChibiWordsFile  = "words.tsv"
-	DefaultChibiIdleTTL    = 5 * time.Minute
-	DefaultChibiStopGrace  = 15 * time.Second
-	DefaultChibiMaxConc    = 2
-	defaultChibiPitchRange = 1.0
-	chibiExpectedRate      = 24000
+	DefaultChibiModelsDir       = "/var/lib/chibi"
+	DefaultChibiTTSFile         = "chibi-tts-int8.gguf"
+	DefaultChibiYomiFile        = "chibi-yomi-int8.gguf"
+	DefaultChibiWordsFile       = "words.tsv"
+	DefaultChibiIdleTTL         = 2 * time.Minute
+	DefaultChibiStopGrace       = 15 * time.Second
+	DefaultSingleEngineCooldown = 20 * time.Second
+	DefaultChibiMaxConc         = 2
+	defaultChibiPitchRange      = 1.0
+	chibiExpectedRate           = 24000
 )
 
 // ChibiConfig configures the in-process lazy-loaded Chibi-TTS + Chibi-Yomi provider.
@@ -38,6 +39,7 @@ type ChibiConfig struct {
 	StopGrace      time.Duration
 	MaxConcurrency int
 	OpusEncoder    OpusEncoder
+	BeforeLoad     func(ctx context.Context)
 
 	opener chibiOpener
 	nowFn  func() time.Time
@@ -54,6 +56,7 @@ type ChibiProvider struct {
 	sem         chan struct{}
 	encoder     OpusEncoder
 	ownsEncoder bool
+	beforeLoad  func(ctx context.Context)
 	opener      chibiOpener
 	nowFn       func() time.Time
 	logger      *slog.Logger
@@ -63,6 +66,7 @@ type ChibiProvider struct {
 	mu            sync.Mutex
 	engine        chibiEngine
 	inFlight      int
+	lastActivity  time.Time
 	unloadPending bool
 	closed        bool
 	idleTimer     *time.Timer
@@ -133,6 +137,7 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 		sem:         make(chan struct{}, maxConc),
 		encoder:     enc,
 		ownsEncoder: ownsEnc,
+		beforeLoad:  cfg.BeforeLoad,
 		opener:      opener,
 		nowFn:       nowFn,
 		logger:      logger.With(slog.String("component", "speech-chibi")),
@@ -201,19 +206,26 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 	voiceIdx := resolveChibiVoiceIndex(eng.Voices(), norm.VoiceID)
 	pitchShift := float32(norm.PitchScale * math.Ln2 / 12.0)
 
+	if sr := eng.SampleRate(); sr != 0 && sr != chibiExpectedRate {
+		return nil, fmt.Errorf("chibi: unexpected sample rate %d (expected %d)", sr, chibiExpectedRate)
+	}
+	gain := EffectiveVolumeGain(norm.VolumePercent)
+	if opusEng, ok := eng.(chibiOpusSynthesizer); ok {
+		opusBlob, err := opusEng.SynthesizeToOpus(text, voiceIdx, float32(norm.SpeedScale), pitchShift, defaultChibiPitchRange, 0, gain, p.encoder)
+		if err != nil {
+			return nil, fmt.Errorf("chibi synthesize: %w", err)
+		}
+		return opusBlob, nil
+	}
+
 	samples, err := eng.Synthesize(text, voiceIdx, float32(norm.SpeedScale), pitchShift, defaultChibiPitchRange, 0)
 	if err != nil {
 		return nil, fmt.Errorf("chibi synthesize: %w", err)
 	}
-	if sr := eng.SampleRate(); sr != 0 && sr != chibiExpectedRate {
-		return nil, fmt.Errorf("chibi: unexpected sample rate %d (expected %d)", sr, chibiExpectedRate)
-	}
-
-	pcm := Upsample24kF32To48kPCM16LE(samples, EffectiveVolumeGain(norm.VolumePercent))
-	if len(pcm) == 0 {
+	if len(samples) == 0 {
 		return nil, errors.New("chibi: empty PCM output")
 	}
-	opusBlob, err := p.encoder.EncodePCM48kMono(pcm)
+	opusBlob, err := p.encoder.EncodeFloat32_24kMono(samples, gain)
 	if err != nil {
 		return nil, fmt.Errorf("chibi opus encode: %w", err)
 	}
@@ -247,6 +259,7 @@ func (p *ChibiProvider) ensureLoaded(ctx context.Context) (chibiEngine, func(chi
 	if p.engine != nil {
 		eng := p.engine
 		p.inFlight++
+		p.lastActivity = p.nowFn()
 		p.unloadPending = false
 		p.cancelStopTimerLocked()
 		p.mu.Unlock()
@@ -267,6 +280,11 @@ func (p *ChibiProvider) ensureLoaded(ctx context.Context) (chibiEngine, func(chi
 		}
 		p.mu.Unlock()
 
+		// Invoke single-engine mutual exclusion hook outside p.mu to prevent cross-provider deadlocks.
+		if p.beforeLoad != nil {
+			p.beforeLoad(context.Background())
+		}
+
 		eng, err := p.opener(p.ttsPath, p.yomiPath, p.wordsPath)
 		if err != nil {
 			return nil, err
@@ -285,6 +303,7 @@ func (p *ChibiProvider) ensureLoaded(ctx context.Context) (chibiEngine, func(chi
 			return existing, nil
 		}
 		p.engine = eng
+		p.lastActivity = p.nowFn()
 		p.unloadPending = false
 		p.resetIdleTimerLocked()
 		p.mu.Unlock()
@@ -311,6 +330,7 @@ func (p *ChibiProvider) ensureLoaded(ctx context.Context) (chibiEngine, func(chi
 	}
 	eng := p.engine
 	p.inFlight++
+	p.lastActivity = p.nowFn()
 	p.unloadPending = false
 	p.cancelStopTimerLocked()
 	p.mu.Unlock()
@@ -324,6 +344,9 @@ func (p *ChibiProvider) releaseEngine(eng chibiEngine, hadActivity bool) {
 		p.inFlight--
 	}
 	if p.engine == eng {
+		if hadActivity {
+			p.lastActivity = p.nowFn()
+		}
 		if p.unloadPending && p.inFlight == 0 {
 			toClose = p.engine
 			p.engine = nil
@@ -476,6 +499,37 @@ func (p *ChibiProvider) UnloadNow() {
 		_ = toClose.Close()
 		p.logger.Info("chibi models unmapped")
 	}
+}
+
+// TryUnloadIfIdleFor immediately unmaps Chibi models only when loaded, idle (no in-flight calls),
+// and unused for at least minIdle. Returns true if the models were unmapped.
+func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
+	if p == nil {
+		return false
+	}
+	var toClose chibiEngine
+	p.mu.Lock()
+	if p.engine == nil || p.inFlight > 0 {
+		p.mu.Unlock()
+		return false
+	}
+	if minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle {
+		p.mu.Unlock()
+		return false
+	}
+	toClose = p.engine
+	p.engine = nil
+	p.unloadPending = false
+	p.cancelIdleTimerLocked()
+	p.cancelStopTimerLocked()
+	p.mu.Unlock()
+
+	if toClose != nil {
+		_ = toClose.Close()
+		p.logger.Info("chibi models unmapped for single-engine mode")
+		return true
+	}
+	return false
 }
 
 // Close marks the provider closed, unmaps any loaded models (or defers until in-flight calls finish),

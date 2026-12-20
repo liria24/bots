@@ -148,7 +148,12 @@ type VoicevoxClient struct {
 	catalogTTL time.Duration
 	logger     *slog.Logger
 	nowFn      func() time.Time
+	beforeLoad func(ctx context.Context)
 	syncSF     singleflight.Group
+
+	activityMu   sync.Mutex
+	inFlight     int
+	lastActivity time.Time
 }
 
 // VoicevoxOption customizes VoicevoxClient.
@@ -213,6 +218,14 @@ func WithVoicevoxClock(now func() time.Time) VoicevoxOption {
 	}
 }
 
+// WithVoicevoxBeforeLoad registers a hook called before waking or spawning voicevox-go
+// (e.g. to unload an idle peer engine in single-engine mode).
+func WithVoicevoxBeforeLoad(fn func(ctx context.Context)) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		c.beforeLoad = fn
+	}
+}
+
 // NewVoicevoxClient creates a voicevox-go client backed by WakeupGate and tts_cache.db.
 func NewVoicevoxClient(
 	baseURL string,
@@ -274,6 +287,49 @@ type v1TTSRequest struct {
 	Stream          bool    `json:"stream,omitempty"`
 }
 
+func (c *VoicevoxClient) beginActivity() func() {
+	c.activityMu.Lock()
+	c.inFlight++
+	c.lastActivity = c.nowFn()
+	c.activityMu.Unlock()
+	return func() {
+		c.activityMu.Lock()
+		if c.inFlight > 0 {
+			c.inFlight--
+		}
+		c.lastActivity = c.nowFn()
+		c.activityMu.Unlock()
+	}
+}
+
+// TryUnloadIfIdleFor unloads/stops voicevox-go only when awake/running, idle (no in-flight requests),
+// and unused for at least minIdle. Returns true if an unload/stop was performed.
+func (c *VoicevoxClient) TryUnloadIfIdleFor(ctx context.Context, minIdle time.Duration) bool {
+	if c == nil || c.baseURL == "" {
+		return false
+	}
+	if c.supervisor != nil && !c.supervisor.IsRunning() {
+		return false
+	}
+	if c.supervisor == nil && (c.wakeup == nil || !c.wakeup.IsRecentlyAwake()) {
+		return false
+	}
+	c.activityMu.Lock()
+	if c.inFlight > 0 || (minIdle > 0 && !c.lastActivity.IsZero() && c.nowFn().Sub(c.lastActivity) < minIdle) {
+		c.activityMu.Unlock()
+		return false
+	}
+	c.activityMu.Unlock()
+
+	if c.supervisor != nil {
+		return c.supervisor.TryStopIfRunning(ctx)
+	}
+	if err := c.UnloadAll(ctx); err == nil {
+		return true
+	}
+	return false
+}
+
 // SynthesizeRaw sends a 1-RTT POST /v1/tts request to voicevox-go and returns 4-byte LE
 // length-prefixed Opus frames ready for disgo voice.NewOpusReader.
 func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
@@ -292,6 +348,12 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	if c.baseURL == "" {
 		return nil, errors.New("speech: VOICEVOX_URL is not configured")
 	}
+
+	if c.beforeLoad != nil {
+		c.beforeLoad(ctx)
+	}
+	endActivity := c.beginActivity()
+	defer endActivity()
 
 	var gen uint64
 	if c.supervisor != nil {
@@ -400,14 +462,36 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 		return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
 	}
 	if contentLength > 0 {
-		buf := bytes.NewBuffer(make([]byte, 0, int(contentLength)))
-		if _, err := buf.ReadFrom(io.LimitReader(body, maxBytes+1)); err != nil {
+		buf := make([]byte, int(contentLength))
+		if _, err := io.ReadFull(body, buf); err != nil {
 			return nil, fmt.Errorf("voicevox read /v1/tts body: %w", err)
 		}
-		if int64(buf.Len()) > maxBytes {
-			return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+		var extra [1]byte
+		n, extraErr := body.Read(extra[:])
+		if n == 0 && (extraErr == nil || errors.Is(extraErr, io.EOF)) {
+			return buf, nil
 		}
-		return buf.Bytes(), nil
+		if n > 0 {
+			if int64(len(buf))+int64(n) > maxBytes {
+				return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+			}
+			buf = append(buf, extra[:n]...)
+			if extraErr == nil {
+				remMax := maxBytes - int64(len(buf))
+				tail, err := io.ReadAll(io.LimitReader(body, remMax+1))
+				if err != nil {
+					return nil, fmt.Errorf("voicevox read /v1/tts body: %w", err)
+				}
+				if int64(len(tail)) > remMax {
+					return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+				}
+				buf = append(buf, tail...)
+			}
+		}
+		if extraErr != nil && !errors.Is(extraErr, io.EOF) {
+			return nil, fmt.Errorf("voicevox read /v1/tts body: %w", extraErr)
+		}
+		return buf, nil
 	}
 
 	buf := opusBodyBufPool.Get().(*bytes.Buffer)
@@ -517,6 +601,12 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 	if c.baseURL == "" {
 		return errors.New("speech: VOICEVOX_URL is not configured")
 	}
+
+	if c.beforeLoad != nil {
+		c.beforeLoad(ctx)
+	}
+	endActivity := c.beginActivity()
+	defer endActivity()
 
 	var gen uint64
 	if c.supervisor != nil {

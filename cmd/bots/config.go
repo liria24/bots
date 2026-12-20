@@ -45,6 +45,7 @@ type AppConfig struct {
 	VoicevoxVVMTierSet   bool
 	VoicevoxLazyCacheDir string
 	VoicevoxVVMBaseURL   string
+	VoicevoxMaxRSSMB     int
 	VoicevoxIdleTTL      time.Duration
 	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
@@ -55,6 +56,7 @@ type AppConfig struct {
 	ChibiIdleTTL         time.Duration
 	ChibiStopGrace       time.Duration
 	ChibiMaxConcurrency  int
+	TTSSingleEngineMode  bool
 	LogLevel             slog.Level
 }
 
@@ -133,6 +135,14 @@ func LoadConfig() (AppConfig, error) {
 		}
 	}
 
+	vvMaxRSSMB := speech.DefaultVoicevoxMaxRSSMB
+	if raw := strings.TrimSpace(os.Getenv("VOICEVOX_MAX_RSS_MB")); raw != "" {
+		vvMaxRSSMB, err = strconv.Atoi(raw)
+		if err != nil || vvMaxRSSMB <= 0 {
+			return AppConfig{}, fmt.Errorf("invalid VOICEVOX_MAX_RSS_MB %q (expected positive integer)", raw)
+		}
+	}
+
 	vvIdleTTL, err := parseDurationEnv("VOICEVOX_IDLE_TTL", speech.DefaultVoicevoxIdleTTL)
 	if err != nil {
 		return AppConfig{}, err
@@ -188,6 +198,7 @@ func LoadConfig() (AppConfig, error) {
 		VoicevoxVVMTierSet:   vvTierSet,
 		VoicevoxLazyCacheDir: strings.TrimSpace(os.Getenv("VOICEVOX_LAZY_CACHE_DIR")),
 		VoicevoxVVMBaseURL:   strings.TrimSpace(os.Getenv("VOICEVOX_VVM_BASE_URL")),
+		VoicevoxMaxRSSMB:     vvMaxRSSMB,
 		VoicevoxIdleTTL:      vvIdleTTL,
 		VoicevoxStopGrace:    vvStopGrace,
 		OpenJTalkBin:         envOr("OPEN_JTALK_BIN", "open_jtalk"),
@@ -198,6 +209,7 @@ func LoadConfig() (AppConfig, error) {
 		ChibiIdleTTL:         chibiIdleTTL,
 		ChibiStopGrace:       chibiStopGrace,
 		ChibiMaxConcurrency:  chibiConcurrency,
+		TTSSingleEngineMode:  parseBoolEnvDefault(os.Getenv("TTS_SINGLE_ENGINE_MODE"), true),
 		LogLevel:             parseLogLevel(os.Getenv("LOG_LEVEL")),
 	}, nil
 }
@@ -248,11 +260,19 @@ func parseSnowflakeList(raw string) ([]snowflake.ID, error) {
 }
 
 func parseBoolEnv(raw string) bool {
+	return parseBoolEnvDefault(raw, false)
+}
+
+func parseBoolEnvDefault(raw string, def bool) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return def
 	case "1", "true", "yes", "on":
 		return true
-	default:
+	case "0", "false", "no", "off":
 		return false
+	default:
+		return def
 	}
 }
 

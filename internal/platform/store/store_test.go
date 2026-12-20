@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -805,5 +806,35 @@ func TestLayer5SQLiteIndexPragmasResolveAndAsyncTouchPower(t *testing.T) {
 	s.touchMu.Unlock()
 	if staleStillPresent {
 		t.Fatal("expected stale lastTouchSync entry pruned after flush")
+	}
+}
+
+func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	pools := []struct {
+		name string
+		db   interface {
+			QueryRowContext(context.Context, string, ...any) *sql.Row
+			Stats() sql.DBStats
+		}
+	}{
+		{"bots writer", s.BotsWriter()},
+		{"bots reader", s.BotsReader()},
+		{"tts_cache writer", s.TTSCacheWriter()},
+		{"tts_cache reader", s.TTSCacheReader()},
+	}
+	for _, p := range pools {
+		var cacheSize int
+		if err := p.db.QueryRowContext(ctx, `PRAGMA cache_size;`).Scan(&cacheSize); err != nil {
+			t.Fatalf("%s PRAGMA cache_size: %v", p.name, err)
+		}
+		if cacheSize != -1000 {
+			t.Fatalf("%s cache_size = %d, want -1000", p.name, cacheSize)
+		}
+		if got := p.db.Stats().MaxOpenConnections; got != 1 {
+			t.Fatalf("%s MaxOpenConnections = %d, want 1", p.name, got)
+		}
 	}
 }

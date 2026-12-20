@@ -128,6 +128,7 @@ func runServer() error {
 		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
 		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
 		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
+		VoicevoxMaxRSSMB:     cfg.VoicevoxMaxRSSMB,
 		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
 		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
 		OpenJTalkBin:         cfg.OpenJTalkBin,
@@ -138,6 +139,7 @@ func runServer() error {
 		ChibiIdleTTL:         cfg.ChibiIdleTTL,
 		ChibiStopGrace:       cfg.ChibiStopGrace,
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
+		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
 	}, st, guard, logger)
 

@@ -43,6 +43,7 @@ type Config struct {
 	VoicevoxVVMTierSet   bool
 	VoicevoxLazyCacheDir string
 	VoicevoxVVMBaseURL   string
+	VoicevoxMaxRSSMB     int
 	VoicevoxIdleTTL      time.Duration
 	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
@@ -53,6 +54,8 @@ type Config struct {
 	ChibiIdleTTL         time.Duration
 	ChibiStopGrace       time.Duration
 	ChibiMaxConcurrency  int
+	SingleEngineMode     bool
+	SingleEngineCooldown time.Duration
 	LogLevel             slog.Level
 }
 
@@ -216,11 +219,29 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		}
 	}
 
+	cooldown := cfg.SingleEngineCooldown
+	if cooldown <= 0 {
+		cooldown = speech.DefaultSingleEngineCooldown
+	}
+
 	var (
 		vvSup  *speech.VoicevoxSupervisor
 		wakeup *speech.WakeupGate
 		vv     *speech.VoicevoxClient
+		chibi  *speech.ChibiProvider
 	)
+	vvOpts := []speech.VoicevoxOption{
+		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+		speech.WithSpeakerCatalog(catalog),
+		speech.WithPrewarmTracker(prewarm),
+	}
+	if cfg.SingleEngineMode {
+		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(_ context.Context) {
+			if chibi != nil {
+				chibi.TryUnloadIfIdleFor(cooldown)
+			}
+		}))
+	}
 	if mode == speech.VoicevoxModeEmbedded {
 		vvSup = speech.NewVoicevoxSupervisor(speech.VoicevoxSupervisorConfig{
 			BinaryPath:      cfg.VoicevoxBin,
@@ -230,33 +251,18 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 			VVMTier:         cfg.VoicevoxVVMTier,
 			VVMTierSet:      cfg.VoicevoxVVMTierSet,
 			LazyCacheDir:    cfg.VoicevoxLazyCacheDir,
+			MaxRSSMB:        cfg.VoicevoxMaxRSSMB,
 			VVMBaseURL:      cfg.VoicevoxVVMBaseURL,
 			IdleTTL:         cfg.VoicevoxIdleTTL,
 			StopGrace:       cfg.VoicevoxStopGrace,
 			LogLevel:        cfg.LogLevel,
 			OnExit:          prewarm.Reset,
 		}, l)
-		vv = speech.NewVoicevoxClient(
-			"",
-			nil,
-			st,
-			l,
-			speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
-			speech.WithSpeakerCatalog(catalog),
-			speech.WithPrewarmTracker(prewarm),
-			speech.WithVoicevoxSupervisor(vvSup),
-		)
+		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
+		vv = speech.NewVoicevoxClient("", nil, st, l, vvOpts...)
 	} else {
 		wakeup = speech.NewWakeupGate(cfg.VoicevoxURL, l)
-		vv = speech.NewVoicevoxClient(
-			cfg.VoicevoxURL,
-			wakeup,
-			st,
-			l,
-			speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
-			speech.WithSpeakerCatalog(catalog),
-			speech.WithPrewarmTracker(prewarm),
-		)
+		vv = speech.NewVoicevoxClient(cfg.VoicevoxURL, wakeup, st, l, vvOpts...)
 	}
 
 	sharedEnc := speech.NewOpusEncoder()
@@ -267,13 +273,24 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		MaxConcurrency: cfg.OpenJTalkConcurrency,
 		OpusEncoder:    sharedEnc,
 	}, l)
-	chibi := speech.NewChibiProvider(speech.ChibiConfig{
+	chibiCfg := speech.ChibiConfig{
 		ModelsDir:      cfg.ChibiModelsDir,
 		IdleTTL:        cfg.ChibiIdleTTL,
 		StopGrace:      cfg.ChibiStopGrace,
 		MaxConcurrency: cfg.ChibiMaxConcurrency,
 		OpusEncoder:    sharedEnc,
-	}, l)
+	}
+	if cfg.SingleEngineMode {
+		chibiCfg.BeforeLoad = func(ctx context.Context) {
+			if vv == nil {
+				return
+			}
+			uCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			vv.TryUnloadIfIdleFor(uCtx, cooldown)
+		}
+	}
+	chibi = speech.NewChibiProvider(chibiCfg, l)
 	router := speech.NewRouter(st, l, nil, ojt, chibi, vv)
 	dictCache := speech.NewDictCache(st, l)
 	pipeline := speech.NewPipeline(router, l)
@@ -446,8 +463,8 @@ func (b *Bot) Start(ctx context.Context) error {
 				cache.FlagGuilds,
 				cache.FlagChannels,
 				cache.FlagVoiceStates,
-				cache.FlagMembers,
 			),
+			cache.WithMemberCache(newBotFlagMemberCache()),
 		),
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(newDaveSessionCreateFunc(b.logger)),

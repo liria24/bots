@@ -72,6 +72,7 @@ func runSmokeTTS() error {
 		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
 		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
 		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
+		VoicevoxMaxRSSMB:     cfg.VoicevoxMaxRSSMB,
 		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
 		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
 		OpenJTalkBin:         cfg.OpenJTalkBin,
@@ -82,6 +83,7 @@ func runSmokeTTS() error {
 		ChibiIdleTTL:         cfg.ChibiIdleTTL,
 		ChibiStopGrace:       cfg.ChibiStopGrace,
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
+		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
 	}, st, guildguard.New(nil, logger), logger)
 	defer func() {
