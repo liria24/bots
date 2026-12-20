@@ -27,6 +27,9 @@ const (
 	MinOpenJTalkPitch = -12.0
 	MaxOpenJTalkPitch = 12.0
 
+	MinChibiPitch = -6.0
+	MaxChibiPitch = 6.0
+
 	MinVoicevoxPitch = -0.15
 	MaxVoicevoxPitch = 0.15
 
@@ -91,6 +94,20 @@ func ClampOpenJTalkPitch(v float64) float64 {
 	return v
 }
 
+// ClampChibiPitch clamps Chibi-TTS pitch shift in semitones to [-6.0, +6.0].
+func ClampChibiPitch(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0.0
+	}
+	if v < MinChibiPitch {
+		return MinChibiPitch
+	}
+	if v > MaxChibiPitch {
+		return MaxChibiPitch
+	}
+	return v
+}
+
 // ClampVoicevoxPitch clamps VOICEVOX pitch_scale to [-0.15, +0.15].
 func ClampVoicevoxPitch(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
@@ -140,6 +157,13 @@ func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 			out.StyleID = DefaultStyleID
 		}
 		out.VoiceID = ""
+		out.AlphaScale = nil
+	case ProviderChibi:
+		out.VoiceID = strings.ToLower(strings.TrimSpace(out.VoiceID))
+		if out.VoiceID == "" {
+			out.VoiceID = DefaultChibiVoiceID
+		}
+		out.PitchScale = ClampChibiPitch(out.PitchScale)
 		out.AlphaScale = nil
 	default:
 		out.VoiceID = strings.TrimSpace(out.VoiceID)

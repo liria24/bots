@@ -17,6 +17,8 @@ import (
 const (
 	// ProviderOpenJTalk selects the built-in local Open JTalk synthesizer (zero external cost).
 	ProviderOpenJTalk = "openjtalk"
+	// ProviderChibi selects the built-in lazy-loaded Chibi-TTS + Chibi-Yomi neural synthesizer.
+	ProviderChibi = "chibi"
 	// ProviderVoicevox selects the external Serverless voicevox-go inference server.
 	ProviderVoicevox = "voicevox"
 
@@ -24,7 +26,60 @@ const (
 	DefaultStyleID = 3
 	// DefaultOpenJTalkVoiceID is Mei Normal (MMDAgent Example 1.8).
 	DefaultOpenJTalkVoiceID = "mei_normal"
+	// DefaultChibiVoiceID is Mio (chibi-tts-int8.gguf).
+	DefaultChibiVoiceID = "mio"
 )
+
+// ChibiVoice describes a bundled Chibi-TTS speaker voice.
+type ChibiVoice struct {
+	ID   string
+	Name string
+}
+
+var bundledChibiVoices = []ChibiVoice{
+	{ID: "mio", Name: "ミオ（女性・標準）"},
+	{ID: "yamato", Name: "ヤマト（男性・標準）"},
+}
+
+var chibiVoiceIndex = func() map[string]ChibiVoice {
+	m := make(map[string]ChibiVoice, len(bundledChibiVoices))
+	for _, v := range bundledChibiVoices {
+		m[v.ID] = v
+	}
+	return m
+}()
+
+// ChibiVoices returns all bundled Chibi-TTS voices in canonical display order.
+func ChibiVoices() []ChibiVoice {
+	out := make([]ChibiVoice, len(bundledChibiVoices))
+	copy(out, bundledChibiVoices)
+	return out
+}
+
+// LookupChibiVoice looks up a bundled Chibi-TTS voice by ID.
+func LookupChibiVoice(id string) (ChibiVoice, bool) {
+	v, ok := chibiVoiceIndex[strings.ToLower(strings.TrimSpace(id))]
+	return v, ok
+}
+
+// SearchChibiVoices returns matching Chibi-TTS voices up to limit (default 25).
+func SearchChibiVoices(query string, limit int) []ChibiVoice {
+	if limit <= 0 || limit > 25 {
+		limit = 25
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]ChibiVoice, 0, min(limit, len(bundledChibiVoices)))
+	for _, v := range bundledChibiVoices {
+		if q != "" && !strings.Contains(strings.ToLower(v.ID), q) && !strings.Contains(strings.ToLower(v.Name), q) {
+			continue
+		}
+		out = append(out, v)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
 
 // OpenJTalkVoice describes a bundled local .htsvoice acoustic model.
 type OpenJTalkVoice struct {
