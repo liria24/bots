@@ -1,0 +1,14 @@
+[package]
+name = "chibi-capi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "chibi_tts_c"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+chibi-core = { path = "../core" }
+chibi-tts = { path = "../tts" }
+chibi-yomi = { path = "../yomi" }

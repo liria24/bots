@@ -79,3 +79,18 @@ This repository and its container image bundle or integrate the following third-
 - Upstream licenses and terms copied into container image: `/usr/share/licenses/bots/voicevox-go/` (including `TERMS.txt`, `ONNXRUNTIME_TERMS.txt`, `VOICEVOX_CORE_LICENSE`, `OPEN_JTALK_COPYING`, `LICENSE`, `THIRD_PARTY_NOTICES.md`).
 - Shares the system Open JTalk dictionary `/var/lib/mecab/dic/open-jtalk/naist-jdic` with `open-jtalk`.
 - Audio generated via VOICEVOX must follow the respective VOICEVOX character terms of use and include appropriate attribution (e.g., `VOICEVOX:ずんだもん`).
+
+---
+
+## Chibi-TTS / Chibi-Yomi (`simulacra-inc/chibi-runtime` `v0.2.0`)
+
+- License: **Apache License 2.0 (Apache-2.0)**
+- Upstream repositories and pinned revisions:
+  - Runtime: `simulacra-inc/chibi-runtime` (`v0.2.0`, commit `2f92f5b1e471a8f871525d7263858e7fcabace5b`, tarball SHA-256: `447c8a5f1daa5958c73895bd03e1a0fb967efac45539ed5e0e5bf13246d8dd2c`)
+  - Acoustic model: `simulacra-inc/chibi-tts` (commit `f1d97065f3bd87586e2af41aef24e9acc8569c95`)
+    - `/var/lib/chibi/chibi-tts-int8.gguf` (`5,050,656` bytes, SHA-256: `38b778d93e4defa6567f4ecf976be129b7e39ae456b16996d4a2fe670a248b66`)
+  - Reading / accent model: `simulacra-inc/chibi-yomi` (commit `d76d99c3c193db5bdd3086cb1723e80fb70749fd`)
+    - `/var/lib/chibi/chibi-yomi-int8.gguf` (`11,232,544` bytes, SHA-256: `340682bf27f951d72f36e963c93589c1267a05eaee698f82f9c539dc345feebc`)
+    - `/var/lib/chibi/words.tsv` (`193,974` bytes, SHA-256: `81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e`)
+- License text in container image: `/usr/share/licenses/bots/chibi/LICENSE` (SHA-256: `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8`).
+- Bundled as a static C ABI bridge (`libchibi_tts_c.a`) linked into `bots`; GGUF weights are memory-mapped on demand and unmapped when idle or when no voice channels are active.
