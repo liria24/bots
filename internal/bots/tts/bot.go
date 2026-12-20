@@ -395,6 +395,8 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.pipeline.Shutdown(ctx)
 	b.cancelAllPrewarms()
+	b.router.Shutdown(ctx)
+	_ = b.openjtalk.Close()
 
 	if b.vvSupervisor != nil {
 		if err := b.vvSupervisor.Shutdown(ctx); err != nil {

@@ -514,6 +514,7 @@ func TestRouterMultiProviderAndV3CacheKeyIsolation(t *testing.T) {
 	ojt := &stubProvider{name: ProviderOpenJTalk}
 	vv := &stubProvider{name: ProviderVoicevox}
 	router := NewRouter(st, nil, nil, ojt, vv)
+	defer router.Shutdown(ctx)
 
 	reqOJT := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "おはよう", SpeedScale: 1.0, VolumePercent: 100}
 	reqVV := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おはよう", SpeedScale: 1.0, VolumePercent: 100}
@@ -944,6 +945,7 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 
 	prov := &recordingProvider{name: ProviderOpenJTalk}
 	router := NewRouter(st, nil, nil, prov)
+	defer router.Shutdown(ctx)
 
 	// Normal speed cache miss -> cached.
 	baseReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "キャッシュ済み", SpeedScale: 1.0, VolumePercent: 100}
@@ -977,6 +979,7 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 	// with 4 remaining messages queued behind it, every chunk receives 1.30x (clamped at 2.00).
 	rec := &recordingProvider{name: ProviderOpenJTalk, done: make(chan struct{}), target: 2}
 	r2 := NewRouter(st, nil, nil, rec)
+	defer r2.Shutdown(ctx)
 	p := NewPipeline(r2, nil)
 	p.silenceFn = func() time.Duration { return 0 }
 	sess := &guildSession{
@@ -1327,5 +1330,227 @@ func TestDictBoundedExpansionAndSanitizeControlCombining(t *testing.T) {
 	want := "こんにちは か\u3099 a\u0300\u0301"
 	if cleaned != want {
 		t.Fatalf("unexpected sanitized output:\ngot:  %q\nwant: %q", cleaned, want)
+	}
+}
+
+type prefetchSpySynth struct {
+	mu      sync.Mutex
+	calls   []string
+	started map[string]chan struct{}
+	gate    map[string]chan struct{}
+}
+
+func (s *prefetchSpySynth) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, req.Text)
+	stCh := s.started[req.Text]
+	gCh := s.gate[req.Text]
+	s.mu.Unlock()
+	if stCh != nil {
+		select {
+		case stCh <- struct{}{}:
+		default:
+		}
+	}
+	if gCh != nil {
+		select {
+		case <-gCh:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	return makeDummyOpusLE32(2), false, nil
+}
+
+type callbackInspector struct {
+	p      *Pipeline
+	called atomic.Bool
+}
+
+func (ci *callbackInspector) IsStageChannel(_ snowflake.ID) bool {
+	_, _, _ = ci.p.MonitoredChannels(901)
+	ci.called.Store(true)
+	return false
+}
+
+func (ci *callbackInspector) NonBotMemberCount(_, _ snowflake.ID) (int, bool) {
+	_, _, _ = ci.p.MonitoredChannels(901)
+	return 2, true
+}
+
+func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
+	// 1. Zero-copy utteranceOpusProvider returns exact subslices & plain io.EOF.
+	blob := makeDummyOpusLE32(2)
+	u := newUtteranceOpusProvider(blob)
+	f1, err := u.ProvideOpusFrame()
+	if err != nil || len(f1) == 0 || &f1[0] != &blob[4] {
+		t.Fatalf("expected zero-copy subslice for frame 1, got len=%d err=%v", len(f1), err)
+	}
+	if _, err := u.ProvideOpusFrame(); err != nil {
+		t.Fatalf("frame 2 err: %v", err)
+	}
+	if _, err := u.ProvideOpusFrame(); err != io.EOF {
+		t.Fatalf("expected plain io.EOF, got %v", err)
+	}
+	if _, err := newUtteranceOpusProvider([]byte{1, 0}).ProvideOpusFrame(); err != io.ErrUnexpectedEOF {
+		t.Fatal("expected truncated header to return io.ErrUnexpectedEOF")
+	}
+
+	// 2. Concurrent lock-free sessionOpusProvider swap/read/skip/close.
+	sp := newSessionOpusProvider()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			sp.SetUtterance(newUtteranceOpusProvider(blob))
+			if i%5 == 0 {
+				sp.SkipCurrent()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_, _ = sp.ProvideOpusFrame()
+		}
+	}()
+	wg.Wait()
+	sp.Close()
+	if _, err := sp.ProvideOpusFrame(); err != io.EOF {
+		t.Fatalf("expected io.EOF after Close, got %v", err)
+	}
+
+	// 3. Depth-1 chunk prefetch overlaps chunk 2 synthesis with chunk 1 playback and cancels on Skip.
+	ctx := context.Background()
+	spy := &prefetchSpySynth{
+		started: map[string]chan struct{}{"c1": make(chan struct{}, 1), "c2": make(chan struct{}, 1)},
+		gate:    map[string]chan struct{}{"c2": make(chan struct{})},
+	}
+	p := NewPipeline(spy, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	sess := &guildSession{
+		guildID:        901,
+		voiceChannelID: 902,
+		textChannelID:  903,
+		queue:          NewGuildQueue(MaxGuildQueueSize),
+		ctx:            sessCtx,
+		cancel:         sessCancel,
+		stream:         newSessionOpusProvider(),
+	}
+	playDone := make(chan error, 1)
+	go func() {
+		playDone <- p.playOne(ctx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"},
+			Chunks:  []string{"c1", "c2", "c3"},
+		})
+	}()
+	select {
+	case <-spy.started["c2"]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected chunk c2 prefetched while c1 is playing")
+	}
+	sess.skipGen.Add(1)
+	sess.mu.Lock()
+	cancel := sess.synthCancel
+	sess.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	select {
+	case <-playDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected playOne to exit promptly after cancel")
+	}
+	spy.mu.Lock()
+	if len(spy.calls) != 2 {
+		t.Fatalf("expected c3 never synthesized after cancel, got calls=%v", spy.calls)
+	}
+	spy.mu.Unlock()
+
+	// 4. HandleVoiceStateUpdate calls inspector outside p.mu (no deadlock calling MonitoredChannels).
+	vc1 := snowflake.ID(902)
+	vc2 := snowflake.ID(904)
+	botID := snowflake.ID(999)
+	ci := &callbackInspector{p: p}
+	p.SetVoiceManager(&fakeVoiceMgr{conn: &fakeVoiceConn{openCh: make(chan snowflake.ID, 2), closeCh: make(chan struct{}, 2)}}, botID)
+	p.SetInspector(ci)
+	p.mu.Lock()
+	p.sessions[901] = sess
+	sess.vcMembers = map[snowflake.ID]map[snowflake.ID]struct{}{vc1: {1: {}}}
+	p.mu.Unlock()
+	p.HandleVoiceStateUpdate(discord.VoiceState{GuildID: 901, UserID: botID, ChannelID: &vc2}, true)
+	if !ci.called.Load() {
+		t.Fatal("expected inspector invoked on forced move")
+	}
+	p.Shutdown(ctx)
+
+	// 5. Router async cache write serves in-flight hit immediately and drains on Shutdown.
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+	rp := &recordingProvider{name: ProviderOpenJTalk}
+	router := NewRouter(st, nil, nil, rp)
+	req := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "非同期テスト", SpeedScale: 1.0, VolumePercent: 100}
+	if _, hit, err := router.Synthesize(ctx, req); err != nil || hit {
+		t.Fatalf("initial miss failed: hit=%v err=%v", hit, err)
+	}
+	if _, hit, err := router.Synthesize(ctx, req); err != nil || !hit {
+		t.Fatalf("expected immediate cache hit via in-flight/DB: hit=%v err=%v", hit, err)
+	}
+	router.Shutdown(ctx)
+	key, _ := CacheKeyV3(req)
+	if got, err := st.GetAudioCache(ctx, key, time.Now()); err != nil || got == nil {
+		t.Fatalf("expected async write drained into SQLite on Shutdown, got=%+v err=%v", got, err)
+	}
+
+	// 6. readBoundedOpusBody handles Content-Length > 0, chunked (-1), and oversized rejection.
+	sample := []byte("0123456789abcdef")
+	if got, err := readBoundedOpusBody(bytes.NewReader(sample), int64(len(sample)), 64); err != nil || !bytes.Equal(got, sample) {
+		t.Fatalf("known Content-Length read failed: got=%q err=%v", got, err)
+	}
+	if got, err := readBoundedOpusBody(bytes.NewReader(sample), -1, 64); err != nil || !bytes.Equal(got, sample) {
+		t.Fatalf("chunked read failed: got=%q err=%v", got, err)
+	}
+	if _, err := readBoundedOpusBody(bytes.NewReader(sample), int64(len(sample)), 8); err == nil {
+		t.Fatal("expected oversized Content-Length rejected")
+	}
+	if _, err := readBoundedOpusBody(bytes.NewReader(sample), -1, 8); err == nil {
+		t.Fatal("expected oversized chunked body rejected")
+	}
+
+	// 7. ScalePCM16LEInPlace Q15 exact value, clamping, zero gain, identity gain, negative samples.
+	pcm := make([]byte, 8)
+	neg10k := int16(-10000)
+	min16 := int16(-32768)
+	binary.LittleEndian.PutUint16(pcm[0:2], 10000)
+	binary.LittleEndian.PutUint16(pcm[2:4], uint16(neg10k))
+	binary.LittleEndian.PutUint16(pcm[4:6], 32767)
+	binary.LittleEndian.PutUint16(pcm[6:8], uint16(min16))
+
+	ScalePCM16LEInPlace(pcm, 1.0)
+	if int16(binary.LittleEndian.Uint16(pcm[0:2])) != 10000 {
+		t.Fatal("identity gain modified sample")
+	}
+	ScalePCM16LEInPlace(pcm, 0.40)
+	if got := int16(binary.LittleEndian.Uint16(pcm[0:2])); got != 4000 {
+		t.Fatalf("expected 10000*0.40 == 4000, got %d", got)
+	}
+	if got := int16(binary.LittleEndian.Uint16(pcm[2:4])); got != -4000 {
+		t.Fatalf("expected -10000*0.40 == -4000, got %d", got)
+	}
+	ScalePCM16LEInPlace(pcm, 10.0)
+	if got := int16(binary.LittleEndian.Uint16(pcm[4:6])); got != 32767 {
+		t.Fatalf("expected positive clamp 32767, got %d", got)
+	}
+	if got := int16(binary.LittleEndian.Uint16(pcm[6:8])); got != -32768 {
+		t.Fatalf("expected negative clamp -32768, got %d", got)
+	}
+	ScalePCM16LEInPlace(pcm, 0)
+	if !bytes.Equal(pcm, make([]byte, 8)) {
+		t.Fatalf("expected zero gain to clear pcm, got %v", pcm)
 	}
 }

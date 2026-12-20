@@ -1,8 +1,8 @@
 package speech
 
 import (
-	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -25,12 +25,13 @@ const (
 	voiceCloseTimeout = 3 * time.Second
 )
 
-// utteranceOpusProvider wraps disgo's voice.NewOpusReader per utterance.
-// IMPORTANT: voice.OpusReader wraps io.EOF with fmt.Errorf, while disgo's defaultAudioSender
-// checks `err != io.EOF`. Unwrapping errors.Is(err, io.EOF) to plain io.EOF ensures
-// defaultAudioSender emits the 5 Opus silence frames and SpeakingFlagNone cleanly without log spam.
+// utteranceOpusProvider reads 4-byte little-endian length-prefixed Opus frames directly
+// from opusBlob without allocating bytes.Reader or voice.OpusReader.
+// Always returns plain io.EOF on normal completion or skip so disgo's defaultAudioSender
+// emits 5 Opus silence frames and SpeakingFlagNone cleanly without log spam.
 type utteranceOpusProvider struct {
-	reader   *voice.OpusReader
+	data     []byte
+	offset   int
 	done     chan struct{}
 	doneOnce sync.Once
 	skipped  atomic.Bool
@@ -38,8 +39,8 @@ type utteranceOpusProvider struct {
 
 func newUtteranceOpusProvider(opusBlob []byte) *utteranceOpusProvider {
 	return &utteranceOpusProvider{
-		reader: voice.NewOpusReader(bytes.NewReader(opusBlob)),
-		done:   make(chan struct{}),
+		data: opusBlob,
+		done: make(chan struct{}),
 	}
 }
 
@@ -48,20 +49,27 @@ func (p *utteranceOpusProvider) ProvideOpusFrame() ([]byte, error) {
 		p.markDone()
 		return nil, io.EOF
 	}
-	frame, err := p.reader.ProvideOpusFrame()
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			p.markDone()
-			return nil, io.EOF
-		}
+	if p.offset >= len(p.data) {
 		p.markDone()
-		return nil, err
+		return nil, io.EOF
 	}
+	if p.offset+4 > len(p.data) {
+		p.markDone()
+		return nil, io.ErrUnexpectedEOF
+	}
+	pktLen := int(binary.LittleEndian.Uint32(p.data[p.offset : p.offset+4]))
+	p.offset += 4
+	if pktLen <= 0 || pktLen > maxOpusPacketBytes || p.offset+pktLen > len(p.data) {
+		p.markDone()
+		return nil, io.ErrUnexpectedEOF
+	}
+	frame := p.data[p.offset : p.offset+pktLen]
+	p.offset += pktLen
 	return frame, nil
 }
 
 func (p *utteranceOpusProvider) Close() {
-	p.reader.Close()
+	p.skipped.Store(true)
 	p.markDone()
 }
 
@@ -80,11 +88,10 @@ func (p *utteranceOpusProvider) markDone() {
 }
 
 // sessionOpusProvider is registered once per voice.Conn and swaps active utteranceOpusProvider
-// instances without tearing down or recreating disgo's audioSender goroutine between chunks.
+// instances lock-free without tearing down or recreating disgo's audioSender goroutine between chunks.
 type sessionOpusProvider struct {
-	mu      sync.Mutex
-	closed  bool
-	current *utteranceOpusProvider
+	closed  atomic.Bool
+	current atomic.Pointer[utteranceOpusProvider]
 }
 
 func newSessionOpusProvider() *sessionOpusProvider {
@@ -92,24 +99,17 @@ func newSessionOpusProvider() *sessionOpusProvider {
 }
 
 func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s.closed.Load() {
 		return nil, io.EOF
 	}
-	cur := s.current
-	s.mu.Unlock()
+	cur := s.current.Load()
 	if cur == nil {
 		return nil, io.EOF
 	}
 	frame, err := cur.ProvideOpusFrame()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			s.mu.Lock()
-			if s.current == cur {
-				s.current = nil
-			}
-			s.mu.Unlock()
+			s.current.CompareAndSwap(cur, nil)
 			return nil, io.EOF
 		}
 		return nil, err
@@ -118,17 +118,17 @@ func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
 }
 
 func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
-	s.mu.Lock()
-	old := s.current
-	if s.closed {
-		s.mu.Unlock()
+	if s.closed.Load() {
 		if prov != nil {
 			prov.Close()
 		}
 		return
 	}
-	s.current = prov
-	s.mu.Unlock()
+	old := s.current.Swap(prov)
+	if s.closed.Load() && prov != nil && s.current.CompareAndSwap(prov, nil) {
+		prov.Skip()
+		prov.Close()
+	}
 	if old != nil {
 		old.Skip()
 		old.Close()
@@ -136,21 +136,14 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 }
 
 func (s *sessionOpusProvider) SkipCurrent() {
-	s.mu.Lock()
-	cur := s.current
-	s.mu.Unlock()
-	if cur != nil {
+	if cur := s.current.Load(); cur != nil {
 		cur.Skip()
 	}
 }
 
 func (s *sessionOpusProvider) Close() {
-	s.mu.Lock()
-	s.closed = true
-	cur := s.current
-	s.current = nil
-	s.mu.Unlock()
-	if cur != nil {
+	s.closed.Store(true)
+	if cur := s.current.Swap(nil); cur != nil {
 		cur.Skip()
 		cur.Close()
 	}
@@ -866,27 +859,39 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 
 		if *vs.ChannelID != sess.voiceChannelID {
 			newVC := *vs.ChannelID
-			if inspector != nil && inspector.IsStageChannel(newVC) {
-				p.stopSessionLocked(vs.GuildID, sess)
-				becameEmpty := !p.shuttingDown && len(p.sessions) == 0
-				cb := p.onAllSessionsClosed
-				var leftCb func(snowflake.ID)
-				if !p.shuttingDown {
-					leftCb = p.onSessionLeft
-				}
-				p.mu.Unlock()
-				p.logger.Info("auto-leaving stage channel after forced move",
-					slog.String("guild_id", vs.GuildID.String()),
-					slog.String("channel_id", newVC.String()),
-				)
-				if leftCb != nil {
-					leftCb(vs.GuildID)
-				}
-				p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
-				return
-			}
+			oldVC := sess.voiceChannelID
+			moveGen := sess.moveGen
 			if inspector != nil {
-				if cnt, known := inspector.NonBotMemberCount(vs.GuildID, newVC); known && cnt == 0 {
+				p.mu.Unlock()
+				isStage := inspector.IsStageChannel(newVC)
+				destCount, destKnown := inspector.NonBotMemberCount(vs.GuildID, newVC)
+				p.mu.Lock()
+
+				cur, ok := p.sessions[vs.GuildID]
+				if !ok || cur != sess || cur.voiceChannelID != oldVC || cur.moveGen != moveGen {
+					p.mu.Unlock()
+					return
+				}
+				if isStage {
+					p.stopSessionLocked(vs.GuildID, sess)
+					becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+					cb := p.onAllSessionsClosed
+					var leftCb func(snowflake.ID)
+					if !p.shuttingDown {
+						leftCb = p.onSessionLeft
+					}
+					p.mu.Unlock()
+					p.logger.Info("auto-leaving stage channel after forced move",
+						slog.String("guild_id", vs.GuildID.String()),
+						slog.String("channel_id", newVC.String()),
+					)
+					if leftCb != nil {
+						leftCb(vs.GuildID)
+					}
+					p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+					return
+				}
+				if destKnown && destCount == 0 {
 					p.stopSessionLocked(vs.GuildID, sess)
 					becameEmpty := !p.shuttingDown && len(p.sessions) == 0
 					cb := p.onAllSessionsClosed
@@ -918,7 +923,6 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			}
 
 			// Bot was force-moved by an admin to a new VC.
-			oldVC := sess.voiceChannelID
 			sess.voiceChannelID = newVC
 			if sess.textChannelID == oldVC && sess.autoReadVCChat {
 				sess.textChannelID = newVC
@@ -1022,14 +1026,24 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 		members[vs.UserID] = struct{}{}
 	}
 
-	remaining := len(sess.vcMembers[sess.voiceChannelID])
+	vcID := sess.voiceChannelID
+	remaining := len(sess.vcMembers[vcID])
 	if inspector != nil {
-		if cnt, known := inspector.NonBotMemberCount(vs.GuildID, sess.voiceChannelID); known {
+		p.mu.Unlock()
+		cnt, known := inspector.NonBotMemberCount(vs.GuildID, vcID)
+		p.mu.Lock()
+		cur, ok := p.sessions[vs.GuildID]
+		if !ok || cur != sess || cur.voiceChannelID != vcID {
+			p.mu.Unlock()
+			return
+		}
+		if known {
 			remaining = cnt
+		} else {
+			remaining = len(cur.vcMembers[vcID])
 		}
 	}
 	if remaining == 0 {
-		vcID := sess.voiceChannelID
 		p.stopSessionLocked(vs.GuildID, sess)
 		becameEmpty := !p.shuttingDown && len(p.sessions) == 0
 		cb := p.onAllSessionsClosed
@@ -1136,16 +1150,71 @@ func (p *Pipeline) runSessionWorker(ctx context.Context, sess *guildSession) {
 	}
 }
 
+type prefetchedChunk struct {
+	opusBlob []byte
+	cacheHit bool
+	err      error
+}
+
 func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task UtteranceTask) error {
 	chunks := task.Chunks
 	if len(chunks) == 0 && task.Request.Text != "" {
 		chunks = []string{task.Request.Text}
 	}
+	if len(chunks) == 0 {
+		return nil
+	}
 	startSkipGen := sess.skipGen.Load()
 
+	taskCtx, taskCancel := context.WithCancel(ctx)
+	sess.mu.Lock()
+	sess.synthCancel = taskCancel
+	sess.mu.Unlock()
+
+	var wg sync.WaitGroup
+	defer func() {
+		sess.mu.Lock()
+		sess.synthCancel = nil
+		sess.mu.Unlock()
+		taskCancel()
+		wg.Wait()
+	}()
+
+	var ready <-chan prefetchedChunk
+	if len(chunks) >= 2 {
+		ch := make(chan prefetchedChunk, 1)
+		ready = ch
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(ch)
+			for _, chunkText := range chunks {
+				if taskCtx.Err() != nil || sess.skipGen.Load() != startSkipGen {
+					return
+				}
+				chunkReq := task.Request
+				chunkReq.Text = chunkText
+				opusBlob, cacheHit, err := p.synth.Synthesize(taskCtx, chunkReq)
+				res := prefetchedChunk{
+					opusBlob: opusBlob,
+					cacheHit: cacheHit,
+					err:      err,
+				}
+				select {
+				case ch <- res:
+				case <-taskCtx.Done():
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+
 	for _, chunkText := range chunks {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if taskCtx.Err() != nil {
+			return taskCtx.Err()
 		}
 		if sess.skipGen.Load() != startSkipGen {
 			return nil
@@ -1154,23 +1223,29 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		chunkReq := task.Request
 		chunkReq.Text = chunkText
 
-		synthCtx, synthCancel := context.WithCancel(ctx)
-		sess.mu.Lock()
-		sess.synthCancel = synthCancel
-		sess.mu.Unlock()
-
-		opusBlob, cacheHit, err := p.synth.Synthesize(synthCtx, chunkReq)
-
-		sess.mu.Lock()
-		sess.synthCancel = nil
-		sess.mu.Unlock()
-		synthCancel()
+		var res prefetchedChunk
+		if ready != nil {
+			select {
+			case <-taskCtx.Done():
+				return taskCtx.Err()
+			case got, ok := <-ready:
+				if !ok {
+					if sess.skipGen.Load() != startSkipGen {
+						return nil
+					}
+					return taskCtx.Err()
+				}
+				res = got
+			}
+		} else {
+			res.opusBlob, res.cacheHit, res.err = p.synth.Synthesize(taskCtx, chunkReq)
+		}
 
 		if sess.skipGen.Load() != startSkipGen {
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("synthesize: %w", err)
+		if res.err != nil {
+			return fmt.Errorf("synthesize: %w", res.err)
 		}
 
 		stream := sess.getStream()
@@ -1181,17 +1256,17 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		p.logger.Debug("playing tts utterance",
 			slog.String("guild_id", sess.guildID.String()),
 			slog.String("provider", chunkReq.Provider),
-			slog.Bool("cache_hit", cacheHit),
-			slog.Int("bytes", len(opusBlob)),
+			slog.Bool("cache_hit", res.cacheHit),
+			slog.Int("bytes", len(res.opusBlob)),
 		)
 
-		prov := newUtteranceOpusProvider(opusBlob)
+		prov := newUtteranceOpusProvider(res.opusBlob)
 		stream.SetUtterance(prov)
 
 		select {
-		case <-ctx.Done():
+		case <-taskCtx.Done():
 			prov.Skip()
-			return ctx.Err()
+			return taskCtx.Err()
 		case <-prov.Done():
 		}
 
@@ -1205,9 +1280,9 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		if grace > 0 {
 			t := time.NewTimer(grace)
 			select {
-			case <-ctx.Done():
+			case <-taskCtx.Done():
 				t.Stop()
-				return ctx.Err()
+				return taskCtx.Err()
 			case <-t.C:
 			}
 		}

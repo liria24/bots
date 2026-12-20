@@ -204,6 +204,9 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 			d.Timeout = 2 * time.Second
 			return d.DialContext(ctx, "unix", sockPath)
 		},
+		DisableCompression:  true,
+		ReadBufferSize:      32 * 1024,
+		WriteBufferSize:     8 * 1024,
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     30 * time.Second,

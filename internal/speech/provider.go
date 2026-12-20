@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -194,17 +196,46 @@ type Synthesizer interface {
 	Synthesize(ctx context.Context, req SynthesisRequest) (opusBlob []byte, cacheHit bool, err error)
 }
 
+const cacheWriteQueueSize = 16
+
+type cacheWriteJob struct {
+	entry store.AudioCacheEntry
+	seq   uint64
+}
+
+type inFlightWrite struct {
+	blob []byte
+	seq  uint64
+}
+
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
 type Router struct {
-	providers map[string]SpeechProvider
-	store     *store.Store
-	maxCache  int64
-	logger    *slog.Logger
-	nowFn     func() time.Time
+	providers       map[string]SpeechProvider
+	store           *store.Store
+	maxCache        int64
+	logger          *slog.Logger
+	nowFn           func() time.Time
+	syncCacheWrites bool
+
+	inFlightMu     sync.RWMutex
+	inFlightWrites map[string]inFlightWrite
+	writeSeq       uint64
+	cacheWriteCh   chan cacheWriteJob
+	closed         atomic.Bool
+	shutdownOnce   sync.Once
+	writeWG        sync.WaitGroup
 }
 
 // RouterOption customizes Router.
 type RouterOption func(*Router)
+
+// WithSyncCacheWrites persists newly synthesized Opus blobs synchronously on Synthesize
+// instead of spawning a background writer goroutine (intended for temporary one-shot routers).
+func WithSyncCacheWrites() RouterOption {
+	return func(r *Router) {
+		r.syncCacheWrites = true
+	}
+}
 
 // WithRouterCacheLimit overrides the byte ceiling enforced on tts_cache.db.
 func WithRouterCacheLimit(maxBytes int64) RouterOption {
@@ -246,7 +277,54 @@ func NewRouter(st *store.Store, logger *slog.Logger, opts []RouterOption, provid
 			opt(r)
 		}
 	}
+	if !r.syncCacheWrites && r.store != nil {
+		r.inFlightWrites = make(map[string]inFlightWrite)
+		r.cacheWriteCh = make(chan cacheWriteJob, cacheWriteQueueSize)
+		r.writeWG.Add(1)
+		go r.runCacheWriter()
+	}
 	return r
+}
+
+func (r *Router) runCacheWriter() {
+	defer r.writeWG.Done()
+	for job := range r.cacheWriteCh {
+		wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := r.store.PutAudioCache(wCtx, job.entry, r.maxCache); err != nil {
+			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		}
+		cancel()
+
+		r.inFlightMu.Lock()
+		if cur, ok := r.inFlightWrites[job.entry.CacheKey]; ok && cur.seq == job.seq {
+			delete(r.inFlightWrites, job.entry.CacheKey)
+		}
+		r.inFlightMu.Unlock()
+	}
+}
+
+// Shutdown drains pending asynchronous tts_cache.db writes before store closure.
+func (r *Router) Shutdown(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	r.shutdownOnce.Do(func() {
+		r.inFlightMu.Lock()
+		r.closed.Store(true)
+		if r.cacheWriteCh != nil {
+			close(r.cacheWriteCh)
+		}
+		r.inFlightMu.Unlock()
+	})
+	done := make(chan struct{})
+	go func() {
+		r.writeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // Synthesize resolves cache first (never waking voicevox-go on cache hit), then invokes the
@@ -268,6 +346,15 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	cacheKey, textHash := CacheKeyV3(norm)
 	now := r.nowFn().UTC()
 
+	if r.cacheWriteCh != nil {
+		r.inFlightMu.RLock()
+		pending, ok := r.inFlightWrites[cacheKey]
+		r.inFlightMu.RUnlock()
+		if ok && len(pending.blob) > 0 {
+			return pending.blob, true, nil
+		}
+	}
+
 	if r.store != nil {
 		if hit, err := r.store.GetAudioCache(ctx, cacheKey, now); err == nil && hit != nil && len(hit.OpusBlob) > 0 {
 			return hit.OpusBlob, true, nil
@@ -287,7 +374,7 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 
 	// Skip caching boosted utterances so normal-speed cache entries are never polluted.
 	if !boosted && r.store != nil && len(opusBlob) > 0 {
-		if err := r.store.PutAudioCache(ctx, store.AudioCacheEntry{
+		entry := store.AudioCacheEntry{
 			CacheKey:       cacheKey,
 			Provider:       norm.Provider,
 			VoiceID:        norm.VoiceID,
@@ -299,8 +386,24 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 			LastAccessedAt: now,
 			CreatedAt:      now,
 			ScoreUpdatedAt: now,
-		}, r.maxCache); err != nil {
-			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		}
+		if r.syncCacheWrites || r.cacheWriteCh == nil {
+			if err := r.store.PutAudioCache(ctx, entry, r.maxCache); err != nil {
+				r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+			}
+		} else {
+			r.inFlightMu.Lock()
+			if !r.closed.Load() {
+				r.writeSeq++
+				seq := r.writeSeq
+				select {
+				case r.cacheWriteCh <- cacheWriteJob{entry: entry, seq: seq}:
+					r.inFlightWrites[cacheKey] = inFlightWrite{blob: opusBlob, seq: seq}
+				default:
+					r.logger.Debug("dropping async tts cache write: queue full", slog.String("cache_key", cacheKey[:min(len(cacheKey), 12)]))
+				}
+			}
+			r.inFlightMu.Unlock()
 		}
 	}
 	return opusBlob, false, nil

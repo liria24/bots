@@ -156,6 +156,7 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 		errOnOverflow: true,
 		onOverflow:    cancel,
 	}
+	stdout.buf.Grow(64 * 1024)
 	stderr := &limitedBuffer{limit: maxOpenJTalkStderrBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -178,12 +179,23 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	if err != nil {
 		return nil, fmt.Errorf("openjtalk wav decode: %w", err)
 	}
-	pcm = ScalePCM16LE(pcm, EffectiveVolumeGain(norm.VolumePercent))
+	ScalePCM16LEInPlace(pcm, EffectiveVolumeGain(norm.VolumePercent))
 	opusBlob, err := p.encoder.EncodePCM48kMono(pcm)
 	if err != nil {
 		return nil, fmt.Errorf("openjtalk opus encode: %w", err)
 	}
 	return opusBlob, nil
+}
+
+// Close releases resources held by the underlying OpusEncoder if it implements io.Closer.
+func (p *OpenJTalkProvider) Close() error {
+	if p == nil {
+		return nil
+	}
+	if cl, ok := p.encoder.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
 }
 
 func normalizeOpenJTalkInput(s string) string {

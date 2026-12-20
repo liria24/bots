@@ -119,26 +119,42 @@ func EffectiveVolumeGain(percent int) float64 {
 	return BaseVolumeGain * (float64(NormalizeVolumePercent(percent)) / 100.0)
 }
 
-// ScalePCM16LE scales signed 16-bit little-endian PCM samples by linear gain with int16 clamping.
+// ScalePCM16LE scales signed 16-bit little-endian PCM samples into a new slice with int16 clamping.
 func ScalePCM16LE(pcm []byte, gain float64) []byte {
 	out := make([]byte, len(pcm))
-	if gain == 1.0 {
-		copy(out, pcm)
-		return out
-	}
 	if gain <= 0 {
 		return out
 	}
-	limit := len(pcm) &^ 1
-	for i := 0; i < limit; i += 2 {
-		sample := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
-		scaled := math.Round(float64(sample) * gain)
-		if scaled > math.MaxInt16 {
-			scaled = math.MaxInt16
-		} else if scaled < math.MinInt16 {
-			scaled = math.MinInt16
-		}
-		binary.LittleEndian.PutUint16(out[i:i+2], uint16(int16(scaled)))
-	}
+	copy(out, pcm)
+	ScalePCM16LEInPlace(out, gain)
 	return out
+}
+
+// ScalePCM16LEInPlace scales signed 16-bit little-endian PCM samples in place using
+// Q15 fixed-point integer arithmetic with symmetric rounding and int16 clamping.
+func ScalePCM16LEInPlace(pcm []byte, gain float64) {
+	if gain == 1.0 {
+		return
+	}
+	limit := len(pcm) &^ 1
+	if gain <= 0 {
+		clear(pcm[:limit])
+		return
+	}
+	scaleQ15 := int64(math.Round(gain * 32768.0))
+	for i := 0; i < limit; i += 2 {
+		sample := int64(int16(binary.LittleEndian.Uint16(pcm[i : i+2])))
+		prod := sample * scaleQ15
+		if prod >= 0 {
+			prod = (prod + 16384) >> 15
+		} else {
+			prod = -((-prod + 16384) >> 15)
+		}
+		if prod > math.MaxInt16 {
+			prod = math.MaxInt16
+		} else if prod < math.MinInt16 {
+			prod = math.MinInt16
+		}
+		binary.LittleEndian.PutUint16(pcm[i:i+2], uint16(int16(prod)))
+	}
 }
