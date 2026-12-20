@@ -1554,3 +1554,50 @@ func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
 		t.Fatalf("expected zero gain to clear pcm, got %v", pcm)
 	}
 }
+
+func TestLayer5TextProcessingParity(t *testing.T) {
+	plain := "今日はいい天気ですね。明日も晴れるといいな。"
+	if got := SanitizeDiscordText(plain); got != plain {
+		t.Fatalf("plain fast path altered text: got %q want %q", got, plain)
+	}
+	rich := "```\ncode\n``` `inline` ||secret|| [リンク](https://example.com) <https://a.test> https://b.test <:wave_hand:123> <@456> **太字** __下線__ ~~取消~~ *斜体* ❗❗"
+	gotRich := SanitizeDiscordText(rich)
+	for _, want := range []string{"コード省略", "伏せ字", "リンク", "URL省略", "wave hand", "太字", "下線", "取消", "斜体", "！"} {
+		if !strings.Contains(gotRich, want) {
+			t.Fatalf("missing %q in sanitized output %q", want, gotRich)
+		}
+	}
+	if strings.Contains(gotRich, "！！") {
+		t.Fatalf("expected deduplicated exclamation in %q", gotRich)
+	}
+
+	// Byte-offset hard split on multi-byte UTF-8 text without punctuation must preserve all runes.
+	longJP := strings.Repeat("あいうえお", 30) // 150 runes
+	chunks := chunkSanitizedText(longJP, 60)
+	if len(chunks) != 3 || strings.Join(chunks, "") != longJP {
+		t.Fatalf("unexpected chunk split: count=%d totalLen=%d want=%d", len(chunks), len(strings.Join(chunks, "")), len(longJP))
+	}
+	for i, c := range chunks {
+		if !utf8.ValidString(c) {
+			t.Fatalf("chunk %d invalid UTF-8", i)
+		}
+	}
+}
+
+func BenchmarkSanitizeDiscordTextPlain(b *testing.B) {
+	plain := "今日はいい天気ですね。明日も晴れるといいな。ボイスチャンネルで少し話しましょう。"
+	for i := 0; i < b.N; i++ {
+		_ = SanitizeDiscordText(plain)
+	}
+}
+
+func BenchmarkChunkTextWithRules(b *testing.B) {
+	rules := []DictRule{
+		{Pattern: "VRChat", Replacement: "ブイアールチャット"},
+		{Pattern: "VC", Replacement: "ブイシー"},
+	}
+	text := "VRChatのVCで今日のアップデートについて話しましょう。とても面白い機能が増えました！"
+	for i := 0; i < b.N; i++ {
+		_ = ChunkTextWithRules(text, rules, DefaultMaxChunkRunes)
+	}
+}

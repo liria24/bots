@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/liria24/bots/internal/platform/store"
@@ -161,13 +162,19 @@ func isHTTPURL(raw string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
-// SafetyFilter filters out blocked shops/items using both SQLite rules and static seed exclusions.
+// SafetyFilter filters out blocked shops/items using both SQLite rules (cached in memory)
+// and static seed exclusions.
 type SafetyFilter struct {
 	store *store.Store
 
 	mu           sync.RWMutex
 	blockedShops map[string]struct{} // key: sourceID + ":" + shopID
 	blockedItems map[string]struct{} // key: sourceID + ":" + externalID
+
+	dynVersion atomic.Uint64
+	dynLoaded  bool
+	dynShops   map[string]struct{}
+	dynItems   map[string]struct{}
 }
 
 // NewSafetyFilter constructs a SafetyFilter with optional static excluded shop/item pairs (`source:id`).
@@ -190,27 +197,53 @@ func NewSafetyFilter(st *store.Store, staticBlockedShops, staticBlockedItems []s
 	return sf
 }
 
+// Invalidate clears the cached dynamic blocklist so the next FilterItems reloads from SQLite.
+func (f *SafetyFilter) Invalidate() {
+	if f == nil {
+		return
+	}
+	f.dynVersion.Add(1)
+	f.mu.Lock()
+	f.dynLoaded = false
+	f.dynShops = nil
+	f.dynItems = nil
+	f.mu.Unlock()
+}
+
 // FilterItems removes items matching shop or item blocklist entries.
 func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]CatalogItem, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
 
-	dynamicShops := make(map[string]struct{})
-	dynamicItems := make(map[string]struct{})
 	if f.store != nil {
-		entries, err := f.store.ListBlocklist(ctx, "")
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			key := strings.ToLower(e.SourceID + ":" + e.TargetID)
-			switch e.Kind {
-			case "shop":
-				dynamicShops[key] = struct{}{}
-			case "item":
-				dynamicItems[key] = struct{}{}
+		f.mu.RLock()
+		loaded := f.dynLoaded
+		f.mu.RUnlock()
+		if !loaded {
+			loadVer := f.dynVersion.Load()
+			entries, err := f.store.ListBlocklist(ctx, "")
+			if err != nil {
+				return nil, err
 			}
+			shops := make(map[string]struct{})
+			itemSet := make(map[string]struct{})
+			for _, e := range entries {
+				key := strings.ToLower(e.SourceID + ":" + e.TargetID)
+				switch e.Kind {
+				case "shop":
+					shops[key] = struct{}{}
+				case "item":
+					itemSet[key] = struct{}{}
+				}
+			}
+			f.mu.Lock()
+			if f.dynVersion.Load() == loadVer {
+				f.dynShops = shops
+				f.dynItems = itemSet
+				f.dynLoaded = true
+			}
+			f.mu.Unlock()
 		}
 	}
 
@@ -223,7 +256,7 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 		if _, blocked := f.blockedItems[itemKey]; blocked {
 			continue
 		}
-		if _, blocked := dynamicItems[itemKey]; blocked {
+		if _, blocked := f.dynItems[itemKey]; blocked {
 			continue
 		}
 		if it.ShopID != "" {
@@ -231,7 +264,7 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 			if _, blocked := f.blockedShops[shopKey]; blocked {
 				continue
 			}
-			if _, blocked := dynamicShops[shopKey]; blocked {
+			if _, blocked := f.dynShops[shopKey]; blocked {
 				continue
 			}
 		}

@@ -40,79 +40,185 @@ var (
 // SanitizeDiscordText cleans Discord-specific formatting (code blocks, spoilers, markdown links,
 // URLs, custom emoji, mentions, markdown emphasis, Unicode emoji) into natural spoken Japanese text.
 func SanitizeDiscordText(raw string) string {
-	s := codeBlockPattern.ReplaceAllString(raw, " コード省略 ")
-	s = inlineCodePattern.ReplaceAllString(s, " コード省略 ")
-	s = spoilerPattern.ReplaceAllString(s, " 伏せ字 ")
-	s = markdownLinkPattern.ReplaceAllString(s, " $1 ")
-	s = angleURLPattern.ReplaceAllString(s, " URL省略 ")
-	s = urlPattern.ReplaceAllString(s, " URL省略 ")
-	s = customEmojiPattern.ReplaceAllStringFunc(s, func(match string) string {
-		sub := customEmojiPattern.FindStringSubmatch(match)
-		if len(sub) < 2 {
-			return " "
+	s := raw
+	if strings.ContainsRune(s, '`') {
+		if strings.Contains(s, "```") {
+			s = codeBlockPattern.ReplaceAllString(s, " コード省略 ")
 		}
-		return " " + strings.ReplaceAll(sub[1], "_", " ") + " "
-	})
-	s = mentionPattern.ReplaceAllString(s, " ")
-	s = blockquotePattern.ReplaceAllString(s, "")
-	s = headingPattern.ReplaceAllString(s, "")
-	s = boldItalicPattern.ReplaceAllString(s, "$1")
-	s = boldPattern.ReplaceAllString(s, "$1")
-	s = underlinePattern.ReplaceAllString(s, "$1")
-	s = strikethroughPattern.ReplaceAllString(s, "$1")
-	s = italicAsteriskPat.ReplaceAllString(s, "$1")
+		s = inlineCodePattern.ReplaceAllString(s, " コード省略 ")
+	}
+	if strings.Contains(s, "||") {
+		s = spoilerPattern.ReplaceAllString(s, " 伏せ字 ")
+	}
+	if strings.ContainsRune(s, '[') && strings.Contains(s, "](http") {
+		s = markdownLinkPattern.ReplaceAllString(s, " $1 ")
+	}
+	if strings.Contains(s, "<http") {
+		s = angleURLPattern.ReplaceAllString(s, " URL省略 ")
+	}
+	if strings.Contains(s, "http") {
+		s = urlPattern.ReplaceAllString(s, " URL省略 ")
+	}
+	if strings.ContainsRune(s, '<') {
+		if strings.ContainsRune(s, ':') {
+			s = customEmojiPattern.ReplaceAllStringFunc(s, func(match string) string {
+				first := strings.IndexByte(match, ':')
+				last := strings.LastIndexByte(match, ':')
+				if first < 0 || last <= first {
+					return " "
+				}
+				return " " + strings.ReplaceAll(match[first+1:last], "_", " ") + " "
+			})
+		}
+		s = mentionPattern.ReplaceAllString(s, " ")
+	}
+	if strings.ContainsRune(s, '>') {
+		s = blockquotePattern.ReplaceAllString(s, "")
+	}
+	if strings.ContainsRune(s, '#') {
+		s = headingPattern.ReplaceAllString(s, "")
+	}
+	if strings.ContainsRune(s, '*') {
+		s = boldItalicPattern.ReplaceAllString(s, "$1")
+		s = boldPattern.ReplaceAllString(s, "$1")
+	}
+	if strings.Contains(s, "__") {
+		s = underlinePattern.ReplaceAllString(s, "$1")
+	}
+	if strings.Contains(s, "~~") {
+		s = strikethroughPattern.ReplaceAllString(s, "$1")
+	}
+	if strings.ContainsRune(s, '*') {
+		s = italicAsteriskPat.ReplaceAllString(s, "$1")
+	}
 	s = stripEmojiAndSymbols(s)
-	s = whitespacePattern.ReplaceAllString(s, " ")
-	return strings.TrimSpace(s)
+	return collapseWhitespace(s)
+}
+
+func collapseWhitespace(s string) string {
+	// Fast path: return s directly if trimmed with only single ASCII spaces.
+	needBuild := false
+	prevSpace := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' {
+			if prevSpace {
+				needBuild = true
+				break
+			}
+			prevSpace = true
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || c >= 0x80 {
+			if c < 0x80 {
+				needBuild = true
+				break
+			}
+			r, _ := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
+				needBuild = true
+				break
+			}
+		}
+		prevSpace = false
+	}
+	if !needBuild {
+		if len(s) > 0 && prevSpace {
+			needBuild = true
+		} else {
+			return s
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				inSpace = true
+			}
+			continue
+		}
+		if inSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		inSpace = false
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 const maxConsecutiveCombiningMarks = 2
 
 func stripEmojiAndSymbols(s string) string {
 	var b strings.Builder
-	b.Grow(len(s))
+	allocated := false
 
 	var lastWritten rune
 	hasBase := false
 	combiningCount := 0
-	writeRune := func(r rune) {
-		if (r == '！' || r == '？') && lastWritten == r {
-			return
+
+	ensureBuilder := func(prefixEnd int) {
+		if !allocated {
+			b.Grow(len(s))
+			b.WriteString(s[:prefixEnd])
+			allocated = true
 		}
-		b.WriteRune(r)
-		lastWritten = r
 	}
 
-	for _, r := range s {
+	for i, r := range s {
 		switch r {
 		case '❗', '❕', '‼', '⁉':
+			ensureBuilder(i)
 			hasBase = true
 			combiningCount = 0
-			writeRune('！')
+			if lastWritten != '！' {
+				b.WriteRune('！')
+				lastWritten = '！'
+			}
 			continue
 		case '❓', '❔':
+			ensureBuilder(i)
 			hasBase = true
 			combiningCount = 0
-			writeRune('？')
+			if lastWritten != '？' {
+				b.WriteRune('？')
+				lastWritten = '？'
+			}
 			continue
 		}
 
 		if isStrippedEmojiOrModifier(r) || isStrippedControl(r) {
+			ensureBuilder(i)
 			continue
 		}
 		if isCombiningMark(r) {
 			if !hasBase || combiningCount >= maxConsecutiveCombiningMarks {
+				ensureBuilder(i)
 				continue
 			}
 			combiningCount++
-			b.WriteRune(r)
+			if allocated {
+				b.WriteRune(r)
+			}
 			continue
 		}
 		hasBase = true
 		combiningCount = 0
-		writeRune(r)
+		if (r == '！' || r == '？') && lastWritten == r {
+			ensureBuilder(i)
+			continue
+		}
+		if allocated {
+			b.WriteRune(r)
+		}
+		lastWritten = r
 	}
 
+	if !allocated {
+		return s
+	}
 	return b.String()
 }
 
@@ -248,16 +354,23 @@ func chunkSanitizedText(cleaned string, maxRunes int) []string {
 				}
 				continue
 			}
-			// Clause still exceeds maxRunes: hard-split by rune count.
+			// Clause still exceeds maxRunes: hard-split by rune count using byte offsets.
 			flushCurrent()
-			runes := []rune(clause)
-			for i := 0; i < len(runes); i += maxRunes {
-				end := i + maxRunes
-				if end > len(runes) {
-					end = len(runes)
+			segStart := 0
+			segRunes := 0
+			for i, r := range clause {
+				if segRunes == maxRunes {
+					if part := strings.TrimSpace(clause[segStart:i]); part != "" {
+						chunks = append(chunks, part)
+					}
+					segStart = i
+					segRunes = 0
 				}
-				part := strings.TrimSpace(string(runes[i:end]))
-				if part != "" {
+				_ = r
+				segRunes++
+			}
+			if segStart < len(clause) {
+				if part := strings.TrimSpace(clause[segStart:]); part != "" {
 					chunks = append(chunks, part)
 				}
 			}
@@ -297,18 +410,20 @@ func CapMessageChunks(chunks []string, maxChunks int) []string {
 
 func splitOnDelimiters(s string, isBreak func(rune) bool) []string {
 	var parts []string
-	var buf strings.Builder
-	for _, r := range s {
-		buf.WriteRune(r)
+	start := 0
+	for i, r := range s {
 		if isBreak(r) {
-			if txt := strings.TrimSpace(buf.String()); txt != "" {
+			end := i + utf8.RuneLen(r)
+			if txt := strings.TrimSpace(s[start:end]); txt != "" {
 				parts = append(parts, txt)
 			}
-			buf.Reset()
+			start = end
 		}
 	}
-	if txt := strings.TrimSpace(buf.String()); txt != "" {
-		parts = append(parts, txt)
+	if start < len(s) {
+		if txt := strings.TrimSpace(s[start:]); txt != "" {
+			parts = append(parts, txt)
+		}
 	}
 	return parts
 }

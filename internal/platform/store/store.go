@@ -40,9 +40,13 @@ type Store struct {
 	bots     dbPair
 	ttsCache dbPair
 
+	flushMu       sync.Mutex
 	touchMu       sync.Mutex
 	pendingTouch  map[string]pendingCacheTouch
-	lastTouchSync map[string]time.Time
+	lastTouchSync map[[16]byte]time.Time
+	touchFlushCh  chan struct{}
+	touchStopCh   chan struct{}
+	touchDoneCh   chan struct{}
 
 	cacheKeysMu        sync.RWMutex
 	knownCacheKeys     map[[16]byte]uint16
@@ -70,12 +74,12 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	botsPath := filepath.Join(absDir, "bots.db")
 	ttsCachePath := filepath.Join(absDir, "tts_cache.db")
 
-	botsPair, err := openPair(ctx, botsPath, migrateBotsDB)
+	botsPair, err := openPair(ctx, botsPath, migrateBotsDB, -4000, 4)
 	if err != nil {
 		return nil, fmt.Errorf("store: open bots.db: %w", err)
 	}
 
-	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB)
+	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB, -8000, 2)
 	if err != nil {
 		_ = closePair(ctx, &botsPair)
 		return nil, fmt.Errorf("store: open tts_cache.db: %w", err)
@@ -86,7 +90,10 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		bots:               botsPair,
 		ttsCache:           ttsPair,
 		pendingTouch:       make(map[string]pendingCacheTouch),
-		lastTouchSync:      make(map[string]time.Time),
+		lastTouchSync:      make(map[[16]byte]time.Time),
+		touchFlushCh:       make(chan struct{}, 1),
+		touchStopCh:        make(chan struct{}),
+		touchDoneCh:        make(chan struct{}),
 		knownCacheKeys:     make(map[[16]byte]uint16),
 		maxTTSCacheEntries: MaxTTSCacheEntries,
 	}
@@ -95,11 +102,26 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		_ = closePair(ctx, &botsPair)
 		return nil, fmt.Errorf("store: load tts cache keys: %w", err)
 	}
+	go s.runTouchFlusher()
 	return s, nil
 }
 
-func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error) (dbPair, error) {
-	writerDSN := buildSQLiteDSN(dbPath, true)
+func (s *Store) runTouchFlusher() {
+	defer close(s.touchDoneCh)
+	for {
+		select {
+		case <-s.touchStopCh:
+			return
+		case <-s.touchFlushCh:
+			fCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.flushPendingCacheTouches(fCtx)
+			cancel()
+		}
+	}
+}
+
+func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error, cacheSizeKB, readerMaxConns int) (dbPair, error) {
+	writerDSN := buildSQLiteDSNWithCache(dbPath, true, cacheSizeKB)
 	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
 		return dbPair{}, fmt.Errorf("open writer: %w", err)
@@ -116,14 +138,14 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 		return dbPair{}, fmt.Errorf("migrate: %w", err)
 	}
 
-	readerDSN := buildSQLiteDSN(dbPath, false)
+	readerDSN := buildSQLiteDSNWithCache(dbPath, false, cacheSizeKB)
 	reader, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
 		_ = writer.Close()
 		return dbPair{}, fmt.Errorf("open reader: %w", err)
 	}
-	reader.SetMaxOpenConns(4)
-	reader.SetMaxIdleConns(4)
+	reader.SetMaxOpenConns(readerMaxConns)
+	reader.SetMaxIdleConns(readerMaxConns)
 
 	if err := reader.PingContext(ctx); err != nil {
 		_ = reader.Close()
@@ -146,6 +168,10 @@ func tightenSQLiteFilePerms(dbPath string) {
 }
 
 func buildSQLiteDSN(dbPath string, isWriter bool) string {
+	return buildSQLiteDSNWithCache(dbPath, isWriter, -4000)
+}
+
+func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) string {
 	slash := filepath.ToSlash(dbPath)
 	// Ensure Windows drive paths become valid SQLite file URIs (e.g. file:///E:/path/db).
 	u := url.URL{
@@ -161,6 +187,10 @@ func buildSQLiteDSN(dbPath string, isWriter bool) string {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	if cacheSizeKB != 0 {
+		q.Add("_pragma", fmt.Sprintf("cache_size(%d)", cacheSizeKB))
+	}
 	if !isWriter {
 		q.Add("_pragma", "query_only(ON)")
 	}
@@ -191,6 +221,10 @@ func (s *Store) TTSCacheWriter() *sql.DB {
 // runs PRAGMA wal_checkpoint(TRUNCATE) on both writers, and closes writer pools.
 func (s *Store) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {
+		if s.touchStopCh != nil {
+			close(s.touchStopCh)
+			<-s.touchDoneCh
+		}
 		var errs []error
 		if err := s.flushPendingCacheTouches(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("tts_cache.db flush touches: %w", err))

@@ -740,6 +740,7 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateUserPref(newPref.GuildID, userStr)
 		updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 		if err != nil {
 			b.replyComponentEphemeral(e, fmt.Sprintf("✅ エンジンを `%s` に切り替えました。", formatProviderName(newPref.Provider)))
@@ -822,6 +823,7 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateGuildSettings(guildStr)
 		notice := fmt.Sprintf("✅ サーバー既定エンジンを `%s` に切り替えました。", formatProviderName(cfg.DefaultProvider))
 		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), canManage, notice)...))
 
@@ -889,6 +891,7 @@ func (b *Bot) handleComponentSelect(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateUserPref(prefGuildID, userStr)
 		updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 		if err != nil {
 			b.replyComponentEphemeral(e, fmt.Sprintf("✅ 声を **%s** に変更しました。", voiceLabel))
@@ -923,6 +926,7 @@ func (b *Bot) handleComponentSelect(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateGuildSettings(guildStr)
 		notice := fmt.Sprintf("✅ サーバー既定の声を **%s** に変更しました。", voiceLabel)
 		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), true, notice)...))
 	}
@@ -1008,6 +1012,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			b.replyModalEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateUserPref(prefGuildID, userStr)
 
 		updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 		if err != nil {
@@ -1059,6 +1064,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			b.replyModalEphemeral(e, errMsgGenericSave)
 			return
 		}
+		b.invalidateGuildSettings(guildStr)
 		b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 		b.respondModalCardUpdate(e, b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), true, "✅ サーバー既定設定を更新しました。"))
 

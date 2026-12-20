@@ -345,6 +345,9 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 			b.editDeferred(e, fmt.Sprintf("追加に失敗しました: %v", err))
 			return
 		}
+		if b.safety != nil {
+			b.safety.Invalidate()
+		}
 		b.editDeferred(e, fmt.Sprintf("✅ ブロックリストに追加しました: `[%s] %s:%s`", kind, sourceID, target))
 
 	case "remove":
@@ -363,6 +366,9 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 		if !removed {
 			b.editDeferred(e, "該当エントリが見つかりませんでした。")
 			return
+		}
+		if b.safety != nil {
+			b.safety.Invalidate()
 		}
 		b.editDeferred(e, fmt.Sprintf("🗑️ ブロックリストから削除しました: `[%s] %s:%s`", kind, sourceID, target))
 

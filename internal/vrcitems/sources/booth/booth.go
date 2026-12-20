@@ -160,6 +160,10 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
+	parsedBase, baseErr := url.Parse(baseURL)
+	if baseErr != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
+		parsedBase = nil
+	}
 
 	tok := html.NewTokenizer(r)
 
@@ -269,18 +273,13 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				countTagDepth++
 			}
 
-			var attrs map[string]string
-			if tag == "li" || inCard {
-				attrs = attrMap(t.Attr)
-			}
-
 			// A new item-card <li> always closes any preceding unclosed card cleanly so omitted closing tags
 			// never swallow subsequent items on the page.
-			if tag == "li" && hasClass(attrs, "item-card") {
+			if tag == "li" && hasClass(getAttr(t.Attr, "class"), "item-card") {
 				if inCard {
 					finishCard()
 				}
-				productID := strings.TrimSpace(attrs["data-product-id"])
+				productID := strings.TrimSpace(getAttr(t.Attr, "data-product-id"))
 				if productID != "" {
 					inCard = true
 					cardTags = append(cardTags[:0], "li")
@@ -288,7 +287,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 						SourceID:   "booth",
 						ExternalID: productID,
 					}
-					if adult := strings.ToLower(strings.TrimSpace(attrs["data-product-adult"])); adult == "true" || adult == "1" {
+					if adult := strings.ToLower(strings.TrimSpace(getAttr(t.Attr, "data-product-adult"))); adult == "true" || adult == "1" {
 						cur.IsAdult = true
 					}
 				}
@@ -303,7 +302,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				cardTags = append(cardTags, tag)
 			}
 			depth := len(cardTags)
-			classes := attrs["class"]
+			classes := getAttr(t.Attr, "class")
 
 			if hasAnyClass(classes, "item-card__badge--adult", "r18", "r18-badge", "adult-badge") {
 				cur.IsAdult = true
@@ -311,7 +310,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 
 			if hasAnyClass(classes, "item-card__thumbnail-image", "js-thumbnail-image") {
 				if cur.ThumbnailURL == "" {
-					cur.ThumbnailURL = extractThumbnailURL(attrs, baseURL)
+					cur.ThumbnailURL = extractThumbnailURL(t.Attr, parsedBase)
 				}
 			}
 
@@ -321,8 +320,8 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 					if captureTarget != "" {
 						flushCapture()
 					}
-					if href := strings.TrimSpace(attrs["href"]); href != "" {
-						cur.URL = resolveBoothURL(baseURL, href)
+					if href := strings.TrimSpace(getAttr(t.Attr, "href")); href != "" {
+						cur.URL = resolveBoothURLParsed(parsedBase, href)
 					}
 					captureTarget = "title"
 					captureDepth = depth
@@ -338,8 +337,8 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 					if captureTarget != "" {
 						flushCapture()
 					}
-					if href := strings.TrimSpace(attrs["href"]); href != "" {
-						cur.ShopURL = resolveBoothURL(baseURL, href)
+					if href := strings.TrimSpace(getAttr(t.Attr, "href")); href != "" {
+						cur.ShopURL = resolveBoothURLParsed(parsedBase, href)
 						cur.ShopID = extractShopID(cur.ShopURL)
 					}
 				case hasClass(classes, "item-card__shop-name"):
@@ -407,24 +406,29 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 	}
 }
 
-func attrMap(attrs []html.Attribute) map[string]string {
-	m := make(map[string]string, len(attrs))
-	for _, a := range attrs {
-		m[strings.ToLower(a.Key)] = a.Val
+func getAttr(attrs []html.Attribute, key string) string {
+	for i := range attrs {
+		if strings.EqualFold(attrs[i].Key, key) {
+			return attrs[i].Val
+		}
 	}
-	return m
+	return ""
 }
 
-func hasClass(valOrMap any, target string) bool {
-	var cls string
-	switch v := valOrMap.(type) {
-	case map[string]string:
-		cls = v["class"]
-	case string:
-		cls = v
-	}
-	for _, part := range strings.Fields(cls) {
-		if part == target {
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
+func hasClass(classes, target string) bool {
+	for i := 0; i < len(classes); {
+		for i < len(classes) && isASCIISpace(classes[i]) {
+			i++
+		}
+		start := i
+		for i < len(classes) && !isASCIISpace(classes[i]) {
+			i++
+		}
+		if start < i && classes[start:i] == target {
 			return true
 		}
 	}
@@ -432,11 +436,20 @@ func hasClass(valOrMap any, target string) bool {
 }
 
 func hasAnyClass(classes string, targets ...string) bool {
-	fields := strings.Fields(classes)
-	for _, f := range fields {
-		for _, t := range targets {
-			if f == t {
-				return true
+	for i := 0; i < len(classes); {
+		for i < len(classes) && isASCIISpace(classes[i]) {
+			i++
+		}
+		start := i
+		for i < len(classes) && !isASCIISpace(classes[i]) {
+			i++
+		}
+		if start < i {
+			tok := classes[start:i]
+			for _, t := range targets {
+				if tok == t {
+					return true
+				}
 			}
 		}
 	}
@@ -452,23 +465,24 @@ func isVoidElement(tag string) bool {
 	}
 }
 
-func extractThumbnailURL(attrs map[string]string, baseURL string) string {
-	candidates := []string{
-		strings.TrimSpace(attrs["data-original"]),
+func extractThumbnailURL(attrs []html.Attribute, parsedBase *url.URL) string {
+	if raw := strings.TrimSpace(getAttr(attrs, "data-original")); raw != "" && !strings.HasPrefix(raw, "data:") {
+		if resolved := resolveBoothURLParsed(parsedBase, raw); isValidHTTPURL(resolved) {
+			return resolved
+		}
 	}
-	if style := attrs["style"]; style != "" {
+	if style := getAttr(attrs, "style"); style != "" {
 		if m := styleURLPattern.FindStringSubmatch(style); len(m) == 2 {
-			candidates = append(candidates, strings.TrimSpace(m[1]))
+			raw := strings.TrimSpace(m[1])
+			if raw != "" && !strings.HasPrefix(raw, "data:") {
+				if resolved := resolveBoothURLParsed(parsedBase, raw); isValidHTTPURL(resolved) {
+					return resolved
+				}
+			}
 		}
 	}
-	candidates = append(candidates, strings.TrimSpace(attrs["src"]))
-
-	for _, raw := range candidates {
-		if raw == "" || strings.HasPrefix(raw, "data:") {
-			continue
-		}
-		resolved := resolveBoothURL(baseURL, raw)
-		if isValidHTTPURL(resolved) {
+	if raw := strings.TrimSpace(getAttr(attrs, "src")); raw != "" && !strings.HasPrefix(raw, "data:") {
+		if resolved := resolveBoothURLParsed(parsedBase, raw); isValidHTTPURL(resolved) {
 			return resolved
 		}
 	}
@@ -476,11 +490,26 @@ func extractThumbnailURL(attrs map[string]string, baseURL string) string {
 }
 
 func isAdultBadgeClass(classes string) bool {
-	for _, f := range strings.Fields(strings.ToLower(classes)) {
-		if f == "badge" || f == "item-card__badge" || f == "item-card__badge--adult" ||
-			f == "adult-badge" || f == "r18" || f == "r18-badge" ||
-			strings.HasPrefix(f, "badge--") || strings.HasSuffix(f, "__badge") {
-			return true
+	for i := 0; i < len(classes); {
+		for i < len(classes) && isASCIISpace(classes[i]) {
+			i++
+		}
+		start := i
+		for i < len(classes) && !isASCIISpace(classes[i]) {
+			i++
+		}
+		if start < i {
+			f := classes[start:i]
+			if strings.EqualFold(f, "badge") ||
+				strings.EqualFold(f, "item-card__badge") ||
+				strings.EqualFold(f, "item-card__badge--adult") ||
+				strings.EqualFold(f, "adult-badge") ||
+				strings.EqualFold(f, "r18") ||
+				strings.EqualFold(f, "r18-badge") ||
+				(len(f) > 7 && strings.EqualFold(f[:7], "badge--")) ||
+				(len(f) > 7 && strings.EqualFold(f[len(f)-7:], "__badge")) {
+				return true
+			}
 		}
 	}
 	return false
@@ -508,7 +537,7 @@ func normalizeBadgeText(s string) string {
 	return b.String()
 }
 
-func resolveBoothURL(baseURL, raw string) string {
+func resolveBoothURLParsed(base *url.URL, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
@@ -533,8 +562,7 @@ func resolveBoothURL(baseURL, raw string) string {
 		}
 		return ""
 	}
-	base, err := url.Parse(baseURL)
-	if err != nil || base.Scheme == "" || base.Host == "" {
+	if base == nil || base.Scheme == "" || base.Host == "" {
 		return ""
 	}
 	resolved := base.ResolveReference(ref).String()
@@ -542,6 +570,14 @@ func resolveBoothURL(baseURL, raw string) string {
 		return ""
 	}
 	return resolved
+}
+
+func resolveBoothURL(baseURL, raw string) string {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return ""
+	}
+	return resolveBoothURLParsed(base, raw)
 }
 
 func isValidHTTPURL(raw string) bool {

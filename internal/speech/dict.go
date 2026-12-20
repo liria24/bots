@@ -42,25 +42,31 @@ type DictRule struct {
 	compiled    *regexp.Regexp
 }
 
-// ValidateDictPattern verifies that pattern is non-empty, within rune bounds,
-// and (when isRegex is true) compiles cleanly with RE2 without matching empty strings.
-func ValidateDictPattern(pattern string, isRegex bool) error {
+func validateAndCompilePattern(pattern string, isRegex bool) (*regexp.Regexp, error) {
 	if strings.TrimSpace(pattern) == "" {
-		return errors.New("単語／パターンは空にできません")
+		return nil, errors.New("単語／パターンは空にできません")
 	}
 	if utf8.RuneCountInString(pattern) > MaxDictPatternRunes {
-		return fmt.Errorf("パターンは %d 文字以内で指定してください", MaxDictPatternRunes)
+		return nil, fmt.Errorf("パターンは %d 文字以内で指定してください", MaxDictPatternRunes)
 	}
 	if isRegex {
 		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return fmt.Errorf("正規表現が不正です: %w", err)
+			return nil, fmt.Errorf("正規表現が不正です: %w", err)
 		}
 		if re.MatchString("") {
-			return errors.New("空文字に一致する正規表現は登録できません")
+			return nil, errors.New("空文字に一致する正規表現は登録できません")
 		}
+		return re, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// ValidateDictPattern verifies that pattern is non-empty, within rune bounds,
+// and (when isRegex is true) compiles cleanly with RE2 without matching empty strings.
+func ValidateDictPattern(pattern string, isRegex bool) error {
+	_, err := validateAndCompilePattern(pattern, isRegex)
+	return err
 }
 
 // ValidateAndCompileDictEntry validates length constraints and compiles RE2 regexes
@@ -68,29 +74,23 @@ func ValidateDictPattern(pattern string, isRegex bool) error {
 // while rejecting patterns that match empty strings.
 func ValidateAndCompileDictEntry(entry store.TTSDictEntry) (DictRule, error) {
 	pattern := strings.TrimSpace(entry.Pattern)
-	if err := ValidateDictPattern(pattern, entry.IsRegex); err != nil {
+	compiled, err := validateAndCompilePattern(pattern, entry.IsRegex)
+	if err != nil {
 		return DictRule{}, err
 	}
 	if utf8.RuneCountInString(entry.Replacement) > MaxDictReplacementRunes {
 		return DictRule{}, fmt.Errorf("読み替え後の文字列は %d 文字以内で指定してください", MaxDictReplacementRunes)
 	}
 
-	rule := DictRule{
+	return DictRule{
 		EntryID:     entry.EntryID,
 		Pattern:     pattern,
 		Replacement: entry.Replacement,
 		Reading:     entry.Replacement,
 		IsRegex:     entry.IsRegex,
 		Priority:    entry.Priority,
-	}
-	if entry.IsRegex {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return DictRule{}, fmt.Errorf("正規表現が不正です: %w", err)
-		}
-		rule.compiled = re
-	}
-	return rule, nil
+		compiled:    compiled,
+	}, nil
 }
 
 func (r DictRule) effectiveReplacement() string {
@@ -112,7 +112,10 @@ func ApplyDictRules(text string, rules []DictRule) string {
 			continue
 		}
 		rep := r.effectiveReplacement()
-		var truncated bool
+		var (
+			next      string
+			truncated bool
+		)
 		if r.IsRegex {
 			re := r.compiled
 			if re == nil {
@@ -122,20 +125,20 @@ func ApplyDictRules(text string, rules []DictRule) string {
 				}
 				re = compiled
 			}
-			out, truncated = replaceAllRegexBounded(out, re, rep, MaxDictResultRunes)
+			next, truncated = replaceAllRegexBounded(out, re, rep, MaxDictResultRunes)
 		} else {
-			out, truncated = replaceAllLiteralBounded(out, r.Pattern, rep, MaxDictResultRunes)
+			next, truncated = replaceAllLiteralBounded(out, r.Pattern, rep, MaxDictResultRunes)
 		}
+		out = next
 		if truncated {
 			break
 		}
-		if utf8.RuneCountInString(out) > MaxDictResultRunes {
+		if len(out) > MaxDictResultRunes && utf8.RuneCountInString(out) > MaxDictResultRunes {
 			out = truncateRunes(out, MaxDictResultRunes)
 			break
 		}
 	}
-	out = whitespacePattern.ReplaceAllString(out, " ")
-	return strings.TrimSpace(out)
+	return collapseWhitespace(out)
 }
 
 func writeRunesBounded(b *strings.Builder, s string, written, maxRunes int) (int, bool) {
