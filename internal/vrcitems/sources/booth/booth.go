@@ -77,8 +77,9 @@ func NewSource(opts ...Option) *Source {
 	s := &Source{
 		baseURL: DefaultBaseURL,
 		httpClient: &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: tr,
+			Timeout:       20 * time.Second,
+			Transport:     tr,
+			CheckRedirect: checkBoothRedirect,
 		},
 		nowFn: time.Now,
 	}
@@ -88,6 +89,20 @@ func NewSource(opts ...Option) *Source {
 		}
 	}
 	return s
+}
+
+func checkBoothRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("booth redirect limit exceeded (%d)", len(via))
+	}
+	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("booth redirect blocked: non-https scheme")
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host != "booth.pm" && !strings.HasSuffix(host, ".booth.pm") {
+		return fmt.Errorf("booth redirect blocked: unexpected host %q", host)
+	}
+	return nil
 }
 
 func (s *Source) ID() string          { return "booth" }

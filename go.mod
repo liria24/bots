@@ -10,6 +10,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
+	golang.org/x/text v0.45.0
 	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
 )

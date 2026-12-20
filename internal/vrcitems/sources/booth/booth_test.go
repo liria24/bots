@@ -156,3 +156,33 @@ func TestBoothShortTitlesOmittedTagsAndSafeURLs(t *testing.T) {
 		t.Fatalf("omitted closing tags in item 1 broke item 2 parsing: %+v", res.Items[1])
 	}
 }
+
+func TestCheckBoothRedirect(t *testing.T) {
+	allowed := []string{
+		"https://booth.pm/ja/items/1",
+		"https://example-shop.booth.pm/items/1",
+	}
+	for _, raw := range allowed {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if err := checkBoothRedirect(req, []*http.Request{{}}); err != nil {
+			t.Fatalf("expected redirect allowed for %q, got %v", raw, err)
+		}
+	}
+
+	blocked := []string{
+		"http://booth.pm/ja/items/1",
+		"https://evil.example/ja/items/1",
+		"https://notbooth.pm/ja/items/1",
+	}
+	for _, raw := range blocked {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if err := checkBoothRedirect(req, []*http.Request{{}}); err == nil {
+			t.Fatalf("expected redirect blocked for %q", raw)
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "https://booth.pm/ja/items/1", nil)
+	if err := checkBoothRedirect(req, make([]*http.Request, 5)); err == nil {
+		t.Fatal("expected redirect blocked after 5 hops")
+	}
+}

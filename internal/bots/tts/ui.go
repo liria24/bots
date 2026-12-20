@@ -634,6 +634,10 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 
 	switch customID {
 	case customIDJoinSkip:
+		if _, _, connected := b.pipeline.MonitoredChannels(guildID); connected && !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+			b.replyComponentEphemeral(e, errMsgVCControlRequired)
+			return
+		}
 		if !b.pipeline.Skip(guildID) {
 			b.replyComponentEphemeral(e, errMsgNotConnected)
 			return
@@ -641,6 +645,16 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 		b.replyComponentEphemeral(e, "⏭️ 現在の読み上げと待機キューをスキップしました。")
 
 	case customIDJoinLeave:
+		_, _, connected := b.pipeline.MonitoredChannels(guildID)
+		if connected {
+			if !b.canControlActiveVC(guildID, e.User().ID, e.Member()) {
+				b.replyComponentEphemeral(e, errMsgVCControlRequired)
+				return
+			}
+		} else if !canManage {
+			b.replyComponentEphemeral(e, errMsgNotConnected)
+			return
+		}
 		if !b.pipeline.Leave(ctx, guildID) {
 			if b.store != nil {
 				_ = b.store.DeleteTTSActiveSession(ctx, guildStr)

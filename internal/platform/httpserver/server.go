@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/bots/liria"
@@ -245,6 +246,10 @@ func (s *Server) handleServiceAdmins(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "missing_admins", "admins field is required (use [] to clear all admins)")
 		return
 	}
+	if len(req.Admins) > 256 {
+		writeJSONError(w, http.StatusBadRequest, "too_many_admins", "admins must contain at most 256 entries")
+		return
+	}
 
 	inputs := make([]store.ServiceAdminInput, 0, len(req.Admins))
 	for _, a := range req.Admins {
@@ -256,9 +261,14 @@ func (s *Server) handleServiceAdmins(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_discord_user_id", "discord_user_id must be a valid Discord snowflake")
 			return
 		}
+		displayName := strings.TrimSpace(a.DisplayName)
+		if utf8.RuneCountInString(displayName) > 128 {
+			writeJSONError(w, http.StatusBadRequest, "display_name_too_long", "display_name must be at most 128 characters")
+			return
+		}
 		inputs = append(inputs, store.ServiceAdminInput{
 			DiscordUserID: uid,
-			DisplayName:   strings.TrimSpace(a.DisplayName),
+			DisplayName:   displayName,
 		})
 	}
 
@@ -340,12 +350,14 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	state := q.Get("state")
 	cookie, cErr := r.Cookie(oauthStateCookieName)
+	isSecure := strings.HasPrefix(strings.ToLower(s.cfg.PublicBaseURL), "https://") || r.TLS != nil
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthStateCookieName,
 		Value:    "",
 		Path:     "/oauth/vrc-items/callback",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isSecure,
 		SameSite: http.SameSiteLaxMode,
 	})
 	if cErr != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {

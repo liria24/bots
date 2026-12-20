@@ -677,3 +677,49 @@ func TestStoreRestrictivePermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionCorruptSourcesFailClosed(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := s.BotsWriter().ExecContext(ctx,
+		`INSERT INTO vrcitems_subscriptions (guild_id, channel_id, sources_json, image_mode, created_at, updated_at)
+		 VALUES ('g-bad', '111', '{corrupt', 'safe', 1, 1);`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertSubscription(ctx, Subscription{
+		GuildID: "g-all", ChannelID: "222", Sources: []string{}, ImageMode: "safe",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bad, err := s.GetSubscription(ctx, "g-bad")
+	if err != nil || bad == nil {
+		t.Fatalf("GetSubscription g-bad: %+v err=%v", bad, err)
+	}
+	if !bad.SourcesCorrupt || bad.Sources == nil || len(bad.Sources) != 0 {
+		t.Fatalf("expected corrupt subscription flagged with non-nil empty Sources, got %+v", bad)
+	}
+
+	all, err := s.GetSubscription(ctx, "g-all")
+	if err != nil || all == nil {
+		t.Fatalf("GetSubscription g-all: %+v err=%v", all, err)
+	}
+	if all.SourcesCorrupt || len(all.Sources) != 0 {
+		t.Fatalf("expected valid [] subscription not corrupt, got %+v", all)
+	}
+
+	subs, err := s.ListSubscriptions(ctx)
+	if err != nil || len(subs) != 2 {
+		t.Fatalf("ListSubscriptions: %+v err=%v", subs, err)
+	}
+	for _, sub := range subs {
+		if sub.GuildID == "g-bad" && (!sub.SourcesCorrupt || sub.Sources == nil || len(sub.Sources) != 0) {
+			t.Fatalf("ListSubscriptions bad mismatch: %+v", sub)
+		}
+		if sub.GuildID == "g-all" && sub.SourcesCorrupt {
+			t.Fatalf("ListSubscriptions valid mismatch: %+v", sub)
+		}
+	}
+}

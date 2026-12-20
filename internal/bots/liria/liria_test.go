@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -181,12 +182,72 @@ func TestDispatcherRouteResolutionWebhookAndDMFallback(t *testing.T) {
 }
 
 func TestParseDiscordWebhookURL(t *testing.T) {
-	id, tok, err := parseDiscordWebhookURL("https://discord.com/api/webhooks/123456789012345678/abc_DEF-123")
-	if err != nil || id != "123456789012345678" || tok != "abc_DEF-123" {
-		t.Fatalf("unexpected parse result: id=%s tok=%s err=%v", id, tok, err)
+	valid := []struct {
+		url string
+		id  string
+		tok string
+	}{
+		{"https://discord.com/api/webhooks/123456789012345678/abc_DEF-123", "123456789012345678", "abc_DEF-123"},
+		{"https://discord.com/api/v10/webhooks/123456789012345678/tok.en_1-2", "123456789012345678", "tok.en_1-2"},
+		{"https://ptb.discord.com/api/webhooks/123456789012345678/abc_DEF-123", "123456789012345678", "abc_DEF-123"},
+		{"https://canary.discord.com/api/v9/webhooks/123456789012345678/abc_DEF-123", "123456789012345678", "abc_DEF-123"},
 	}
-	if _, _, err := parseDiscordWebhookURL("https://evil.example/api/webhooks/123/abc"); err == nil {
-		t.Fatal("expected non-discord webhook URL rejected")
+	for _, tc := range valid {
+		id, tok, err := parseDiscordWebhookURL(tc.url)
+		if err != nil || id != tc.id || tok != tc.tok {
+			t.Fatalf("url %q: got id=%q tok=%q err=%v", tc.url, id, tok, err)
+		}
+	}
+
+	invalid := []string{
+		"https://evil.example/api/webhooks/123456789012345678/abc",
+		"http://discord.com/api/webhooks/123456789012345678/abc",
+		"https://user:pass@discord.com/api/webhooks/123456789012345678/abc",
+		"https://discord.com:443/api/webhooks/123456789012345678/abc",
+		"https://discord.com/api/webhooks/123456789012345678/abc?wait=true",
+		"https://discord.com/api/webhooks/123456789012345678/abc#frag",
+		"https://discord.com/api/v10/../webhooks/123456789012345678/abc",
+		"https://discord.com/api//webhooks/123456789012345678/abc",
+		"https://discord.com/api/webhooks/123456789012345678/abc/extra",
+		"https://discord.com/api/webhooks/123456789012345678/abc/",
+		"https://discord.com/foo/webhooks/123456789012345678/abc",
+		"https://discord.com/api/vX/webhooks/123456789012345678/abc",
+		"https://discord.com/api/webhooks/not-a-snowflake/abc",
+		"https://discord.com/api/webhooks/123456789012345678/bad%20tok",
+	}
+	for _, raw := range invalid {
+		if _, _, err := parseDiscordWebhookURL(raw); err == nil {
+			t.Fatalf("expected invalid webhook URL rejected: %q", raw)
+		}
+	}
+}
+
+func TestRouteTopicValidationAndStatusDBBeforePresence(t *testing.T) {
+	if !isValidRouteTopic("*") || !isValidRouteTopic("feedback") || !isValidRouteTopic("deploy.v2_ok-1") {
+		t.Fatal("expected valid route topics accepted")
+	}
+	for _, bad := range []string{"", "UPPER", "bad topic", "../x", "-lead", strings.Repeat("a", 65)} {
+		if isValidRouteTopic(bad) {
+			t.Fatalf("expected invalid route topic rejected: %q", bad)
+		}
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close(ctx)
+
+	b := &Bot{store: st, logger: slog.Default()}
+	err = b.saveAndApplyBotStatus(ctx, store.BotStatusEntry{
+		BotName:      "liria",
+		Message:      "hello",
+		ActivityType: int(discord.ActivityTypeGame),
+		SetBy:        "123",
+	})
+	if !errors.Is(err, errStatusSaveFailed) {
+		t.Fatalf("expected DB failure returned before presence update, got %v", err)
 	}
 }
 

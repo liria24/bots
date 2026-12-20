@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -20,12 +21,13 @@ type SourceState struct {
 
 // Subscription represents a guild's vrc-items delivery subscription.
 type Subscription struct {
-	GuildID   string
-	ChannelID string
-	Sources   []string
-	ImageMode string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	GuildID        string
+	ChannelID      string
+	Sources        []string
+	SourcesCorrupt bool
+	ImageMode      string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // BlocklistEntry excludes a shop or item from vrc-items notifications.
@@ -239,7 +241,12 @@ func (s *Store) GetSubscription(ctx context.Context, guildID string) (*Subscript
 		return nil, fmt.Errorf("get subscription: %w", err)
 	}
 	if err := json.Unmarshal([]byte(sourcesRaw), &sub.Sources); err != nil {
-		sub.Sources = nil
+		slog.Error("corrupt sources_json in vrcitems_subscriptions; failing closed",
+			slog.String("guild_id", sub.GuildID),
+			slog.Any("err", err),
+		)
+		sub.Sources = []string{}
+		sub.SourcesCorrupt = true
 	}
 	sub.CreatedAt = time.Unix(createdAt, 0).UTC()
 	sub.UpdatedAt = time.Unix(updatedAt, 0).UTC()
@@ -323,7 +330,12 @@ func (s *Store) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 			return nil, fmt.Errorf("scan subscription: %w", err)
 		}
 		if err := json.Unmarshal([]byte(sourcesRaw), &sub.Sources); err != nil {
-			sub.Sources = nil
+			slog.Error("corrupt sources_json in vrcitems_subscriptions; failing closed",
+				slog.String("guild_id", sub.GuildID),
+				slog.Any("err", err),
+			)
+			sub.Sources = []string{}
+			sub.SourcesCorrupt = true
 		}
 		sub.CreatedAt = time.Unix(createdAt, 0).UTC()
 		sub.UpdatedAt = time.Unix(updatedAt, 0).UTC()

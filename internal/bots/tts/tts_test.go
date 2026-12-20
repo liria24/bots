@@ -931,3 +931,44 @@ func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
 		t.Fatalf("expected concurrent runJoinPrewarm deduplicated to 1 HTTP call, got %d", got)
 	}
 }
+
+func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close(ctx) }()
+
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, guildguard.New(nil, nil), nil)
+	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	guildID := snowflake.ID(500)
+	vcID := snowflake.ID(501)
+	tcID := snowflake.ID(502)
+	inVCUser := snowflake.ID(10)
+	outsideUser := snowflake.ID(20)
+
+	ready := make(chan error, 1)
+	if err := b.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{inVCUser: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+
+	if !b.canControlActiveVC(guildID, inVCUser, nil) {
+		t.Fatal("expected member inside active VC to be allowed")
+	}
+	if b.canControlActiveVC(guildID, outsideUser, nil) {
+		t.Fatal("expected non-manager outside active VC to be denied")
+	}
+	mgr := &discord.ResolvedMember{Permissions: discord.PermissionManageGuild}
+	if !b.canControlActiveVC(guildID, outsideUser, mgr) {
+		t.Fatal("expected ManageGuild member outside active VC to be allowed")
+	}
+	for _, forbidden := range []string{"ManageGuild", "voicevox-go", "$0", "RE2", "%v"} {
+		if strings.Contains(errMsgVCControlRequired, forbidden) {
+			t.Fatalf("errMsgVCControlRequired contains forbidden token %q: %q", forbidden, errMsgVCControlRequired)
+		}
+	}
+}

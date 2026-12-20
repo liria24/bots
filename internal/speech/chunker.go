@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -65,11 +66,15 @@ func SanitizeDiscordText(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+const maxConsecutiveCombiningMarks = 2
+
 func stripEmojiAndSymbols(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 
 	var lastWritten rune
+	hasBase := false
+	combiningCount := 0
 	writeRune := func(r rune) {
 		if (r == '！' || r == '？') && lastWritten == r {
 			return
@@ -81,20 +86,48 @@ func stripEmojiAndSymbols(s string) string {
 	for _, r := range s {
 		switch r {
 		case '❗', '❕', '‼', '⁉':
+			hasBase = true
+			combiningCount = 0
 			writeRune('！')
 			continue
 		case '❓', '❔':
+			hasBase = true
+			combiningCount = 0
 			writeRune('？')
 			continue
 		}
 
-		if isStrippedEmojiOrModifier(r) {
+		if isStrippedEmojiOrModifier(r) || isStrippedControl(r) {
 			continue
 		}
+		if isCombiningMark(r) {
+			if !hasBase || combiningCount >= maxConsecutiveCombiningMarks {
+				continue
+			}
+			combiningCount++
+			b.WriteRune(r)
+			continue
+		}
+		hasBase = true
+		combiningCount = 0
 		writeRune(r)
 	}
 
 	return b.String()
+}
+
+func isStrippedControl(r rune) bool {
+	if unicode.Is(unicode.Cf, r) {
+		return true
+	}
+	if unicode.Is(unicode.Cc, r) && r != '\t' && r != '\n' && r != '\r' {
+		return true
+	}
+	return false
+}
+
+func isCombiningMark(r rune) bool {
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r)
 }
 
 func isStrippedEmojiOrModifier(r rune) bool {

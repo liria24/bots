@@ -1293,3 +1293,39 @@ func TestPipelineJoinLeaveRaceClosesConnOnce(t *testing.T) {
 		t.Fatalf("expected raced voice.Conn closed exactly once, got %d", got)
 	}
 }
+
+func TestDictBoundedExpansionAndSanitizeControlCombining(t *testing.T) {
+	// Literal 1 -> 128 rule on long input must stop strictly at MaxDictResultRunes.
+	repl128 := strings.Repeat("あ", MaxDictReplacementRunes)
+	longIn := strings.Repeat("a", 500)
+	got := ApplyDictRules(longIn, []DictRule{{Pattern: "a", Replacement: repl128}})
+	if n := utf8.RuneCountInString(got); n != MaxDictResultRunes {
+		t.Fatalf("expected literal bounded expansion to %d runes, got %d", MaxDictResultRunes, n)
+	}
+
+	// Regex capture-group expansion must preserve capture semantics and cap at MaxDictResultRunes.
+	compiled, err := ValidateAndCompileDictEntry(store.TTSDictEntry{
+		Pattern:     `(x+)`,
+		Replacement: "${1}" + strings.Repeat("い", 120),
+		IsRegex:     true,
+	})
+	if err != nil {
+		t.Fatalf("compile regex rule: %v", err)
+	}
+	gotRe := ApplyDictRules(strings.Repeat("x ", 100), []DictRule{compiled})
+	if n := utf8.RuneCountInString(gotRe); n > MaxDictResultRunes {
+		t.Fatalf("expected regex bounded expansion <= %d runes, got %d", MaxDictResultRunes, n)
+	}
+	if !strings.HasPrefix(gotRe, "xい") {
+		t.Fatalf("expected capture group preserved at start, got %q", gotRe[:min(len(gotRe), 20)])
+	}
+
+	// Zero-width/BiDi format controls stripped; leading combining marks stripped; consecutive marks capped at 2;
+	// Japanese voiced mark (か + U+3099) preserved.
+	raw := "\u0300\u0301こ\u200bん\uFEFFに\u202Eち\u2066は\u0007 か\u3099 a\u0300\u0301\u0302\u0303\u0304"
+	cleaned := SanitizeDiscordText(raw)
+	want := "こんにちは か\u3099 a\u0300\u0301"
+	if cleaned != want {
+		t.Fatalf("unexpected sanitized output:\ngot:  %q\nwant: %q", cleaned, want)
+	}
+}
