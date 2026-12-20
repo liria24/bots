@@ -39,18 +39,15 @@ func prepareRuntimeDirs(sockPath, cacheDir string, dropPrivileges bool) error {
 			if err := os.MkdirAll(dir, 0o770); err != nil {
 				return fmt.Errorf("mkdir %s: %w", dir, err)
 			}
-			if err := os.Chown(dir, VoicevoxUID, VoicevoxGID); err != nil {
-				return fmt.Errorf("chown %s to %d:%d: %w", dir, VoicevoxUID, VoicevoxGID, err)
-			}
-			if err := os.Chmod(dir, 0o770); err != nil {
-				return fmt.Errorf("chmod %s to 0770: %w", dir, err)
+			if err := secureRuntimeDir(dir, VoicevoxUID, VoicevoxGID, 0o770, true); err != nil {
+				return err
 			}
 		} else {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return fmt.Errorf("mkdir %s: %w", dir, err)
 			}
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return fmt.Errorf("chmod %s to 0700: %w", dir, err)
+			if err := secureRuntimeDir(dir, 0, 0, 0o700, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -58,6 +55,33 @@ func prepareRuntimeDirs(sockPath, cacheDir string, dropPrivileges bool) error {
 		if err := ensureSocketLockOwnership(sockPath+".lock", VoicevoxUID, VoicevoxGID); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// secureRuntimeDir opens dir without following symlinks and applies ownership/permissions on the FD
+// to prevent symlink TOCTOU races between MkdirAll and Chown/Chmod.
+func secureRuntimeDir(dir string, uid, gid int, mode uint32, chown bool) error {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open runtime dir %s safely: %w", dir, err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fstat runtime dir %s: %w", dir, err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("runtime path %s is not a directory", dir)
+	}
+	if chown {
+		if err := syscall.Fchown(fd, uid, gid); err != nil {
+			return fmt.Errorf("fchown runtime dir %s to %d:%d: %w", dir, uid, gid, err)
+		}
+	}
+	if err := syscall.Fchmod(fd, mode); err != nil {
+		return fmt.Errorf("fchmod runtime dir %s to %#o: %w", dir, mode, err)
 	}
 	return nil
 }

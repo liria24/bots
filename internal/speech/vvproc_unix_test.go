@@ -124,3 +124,28 @@ func TestEnsureSocketLockOwnershipSafeAgainstSymlink(t *testing.T) {
 		t.Fatalf("expected regular lock mode 0600, got %#o", perm)
 	}
 }
+
+func TestSecureRuntimeDirRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	linkDir := filepath.Join(dir, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := secureRuntimeDir(linkDir, 0, 0, 0o700, false); err == nil {
+		t.Fatal("expected secureRuntimeDir to reject symlink")
+	}
+	if err := secureRuntimeDir(realDir, 0, 0, 0o700, false); err != nil {
+		t.Fatalf("secureRuntimeDir(realDir): %v", err)
+	}
+	fi, err := os.Stat(realDir)
+	if err != nil {
+		t.Fatalf("stat realDir: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected mode 0700 on realDir, got %#o", perm)
+	}
+}

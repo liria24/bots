@@ -38,14 +38,25 @@ func TestMain(m *testing.M) {
 }
 
 func runFakeOpenJTalkHelper() {
+	if os.Getenv("TEST_FAKE_OPENJTALK_OVERFLOW") == "1" {
+		buf := make([]byte, 64*1024)
+		for i := 0; i < 512; i++ { // 32 MiB
+			if _, err := os.Stdout.Write(buf); err != nil {
+				return
+			}
+		}
+		return
+	}
 	stdinBytes, _ := io.ReadAll(os.Stdin)
 	if logPath := os.Getenv("TEST_FAKE_OPENJTALK_LOG"); logPath != "" {
 		rec := struct {
 			Args  []string `json:"args"`
 			Stdin string   `json:"stdin"`
+			Env   []string `json:"env"`
 		}{
 			Args:  os.Args[1:],
 			Stdin: string(stdinBytes),
+			Env:   os.Environ(),
 		}
 		data, _ := json.Marshal(rec)
 		_ = os.WriteFile(logPath, data, 0o600)
@@ -372,12 +383,20 @@ func TestSpeakersFallbackPrewarmRollbackAndUnloadSleepGuard(t *testing.T) {
 
 func TestOpenJTalkProviderSubprocessArgsAndClampingAndAlphaOmission(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "ojt.json")
-	t.Setenv("TEST_FAKE_OPENJTALK", "1")
-	t.Setenv("TEST_FAKE_OPENJTALK_LOG", logPath)
+	t.Setenv("DISCORD_TOKEN", "secret-token-should-not-leak")
+	t.Setenv("OAUTH_STATE_SECRET", "secret-oauth-should-not-leak")
 
 	enc := &fakeOpusEncoder{}
 	p := NewOpenJTalkProvider(OpenJTalkConfig{
-		BinaryPath: os.Args[0], DicDir: "/dic/path", VoiceDir: "/voices", MaxConcurrency: 2, OpusEncoder: enc,
+		BinaryPath:     os.Args[0],
+		DicDir:         "/dic/path",
+		VoiceDir:       "/voices",
+		MaxConcurrency: 2,
+		OpusEncoder:    enc,
+		testEnv: []string{
+			"TEST_FAKE_OPENJTALK=1",
+			"TEST_FAKE_OPENJTALK_LOG=" + logPath,
+		},
 	}, nil)
 
 	blob, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{
@@ -393,9 +412,14 @@ func TestOpenJTalkProviderSubprocessArgsAndClampingAndAlphaOmission(t *testing.T
 	var rec struct {
 		Args  []string `json:"args"`
 		Stdin string   `json:"stdin"`
+		Env   []string `json:"env"`
 	}
 	raw, _ := os.ReadFile(logPath)
 	_ = json.Unmarshal(raw, &rec)
+	envJoined := strings.Join(rec.Env, "\n")
+	if strings.Contains(envJoined, "DISCORD_TOKEN=") || strings.Contains(envJoined, "OAUTH_STATE_SECRET=") || strings.Contains(envJoined, "secret-token-should-not-leak") {
+		t.Fatalf("parent secrets leaked into open_jtalk env: %s", envJoined)
+	}
 	argsJoined := strings.Join(rec.Args, " ")
 	if !strings.Contains(argsJoined, "-r 2.00") || !strings.Contains(argsJoined, "-fm -12.00") || strings.Contains(argsJoined, " -a ") {
 		t.Fatalf("unexpected args: %q", argsJoined)
@@ -417,6 +441,32 @@ func TestOpenJTalkProviderSubprocessArgsAndClampingAndAlphaOmission(t *testing.T
 	}
 	if _, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "../../etc/passwd", Text: "bad"}); err == nil {
 		t.Fatal("expected traversal voice ID rejected")
+	}
+	if _, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: strings.Repeat("あ", HardMaxChunkRunes+1)}); err == nil {
+		t.Fatal("expected >HardMaxChunkRunes rejected")
+	}
+
+	pOverflow := NewOpenJTalkProvider(OpenJTalkConfig{
+		BinaryPath:     os.Args[0],
+		DicDir:         "/dic/path",
+		VoiceDir:       "/voices",
+		MaxConcurrency: 1,
+		Timeout:        10 * time.Second,
+		OpusEncoder:    enc,
+		testEnv: []string{
+			"TEST_FAKE_OPENJTALK=1",
+			"TEST_FAKE_OPENJTALK_OVERFLOW=1",
+		},
+	}, nil)
+	start := time.Now()
+	_, err = pOverflow.SynthesizeRaw(context.Background(), SynthesisRequest{
+		Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "テスト",
+	})
+	if err == nil || !strings.Contains(err.Error(), "16 MiB") {
+		t.Fatalf("expected 16 MiB overflow error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("expected early abort on overflow, took %v", elapsed)
 	}
 }
 

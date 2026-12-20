@@ -304,6 +304,9 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",
 			"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
+			"VV_CORE_DECODE_CHUNK_FRAMES=250",
+			"VV_CORE_PURGE_ALLOCATOR=true",
+			"GOMEMLIMIT=128MiB",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
 			env = append(env, "VV_VVM_BASE_URL="+baseURL)

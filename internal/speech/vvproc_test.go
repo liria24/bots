@@ -306,6 +306,9 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"VV_CORE_TALK_ONLY=true",
 		"VV_CORE_LAZY_JTALK=true",
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
+		"VV_CORE_DECODE_CHUNK_FRAMES=250",
+		"VV_CORE_PURGE_ALLOCATOR=true",
+		"GOMEMLIMIT=128MiB",
 	} {
 		if !strings.Contains(workerJoined, want) {
 			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)

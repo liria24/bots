@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/liry24/voicevox-go:0.3.0-minimal AS voicevox-dist
+FROM ghcr.io/liry24/voicevox-go:0.4.0-minimal AS voicevox-dist
 
 FROM debian:trixie-slim AS voices-downloader
 
@@ -47,11 +47,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install official Discord libdave C++ shared library & header matching godave/libdave v1.3.0 support.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) LIBDAVE_ARCH="X64" ;; \
-      arm64) LIBDAVE_ARCH="ARM64" ;; \
+      amd64) LIBDAVE_ARCH="X64"; LIBDAVE_SHA256="096e2b4cb64f4c9a5551b954ff717a89db7c5fe94e901860c339dd98d6f2c15d" ;; \
+      arm64) LIBDAVE_ARCH="ARM64"; LIBDAVE_SHA256="024bb556da335c884471256bcb30e4871e19b0a63aaaf9eec9898f83d8e5f81c" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://github.com/discord/libdave/releases/download/${LIBDAVE_VERSION}%2Fcpp/libdave-Linux-${LIBDAVE_ARCH}-boringssl.zip" -o /tmp/libdave.zip; \
+    echo "${LIBDAVE_SHA256}  /tmp/libdave.zip" | sha256sum -c -; \
     mkdir -p /usr/local/include /usr/local/lib/pkgconfig; \
     unzip -j -o /tmp/libdave.zip "include/dave/dave.h" -d /usr/local/include; \
     unzip -j -o /tmp/libdave.zip "lib/libdave.so" -d /usr/local/lib; \

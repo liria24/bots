@@ -62,9 +62,10 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: resolve dataDir: %w", err)
 	}
-	if err := os.MkdirAll(absDir, 0o755); err != nil {
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: mkdir %s: %w", absDir, err)
 	}
+	_ = os.Chmod(absDir, 0o700)
 
 	botsPath := filepath.Join(absDir, "bots.db")
 	ttsCachePath := filepath.Join(absDir, "tts_cache.db")
@@ -129,12 +130,19 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 		_ = writer.Close()
 		return dbPair{}, fmt.Errorf("ping reader: %w", err)
 	}
+	tightenSQLiteFilePerms(dbPath)
 
 	return dbPair{
 		writer: writer,
 		reader: reader,
 		path:   dbPath,
 	}, nil
+}
+
+func tightenSQLiteFilePerms(dbPath string) {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
 }
 
 func buildSQLiteDSN(dbPath string, isWriter bool) string {
@@ -209,6 +217,7 @@ func closePair(ctx context.Context, pair *dbPair) error {
 		if _, err := pair.writer.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);"); err != nil {
 			errs = append(errs, fmt.Errorf("wal_checkpoint: %w", err))
 		}
+		tightenSQLiteFilePerms(pair.path)
 		if err := pair.writer.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close writer: %w", err))
 		}
