@@ -34,6 +34,10 @@ func TestMain(m *testing.M) {
 		runVoicevoxHelperProcess()
 		return
 	}
+	if os.Getenv("TEST_OJT_HELPER") == "1" {
+		runOpenJTalkHelperProcess()
+		return
+	}
 	os.Exit(m.Run())
 }
 

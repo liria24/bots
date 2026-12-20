@@ -3,10 +3,13 @@ package speech
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -25,24 +28,31 @@ const (
 // OpenJTalkConfig configures the built-in local Open JTalk synthesizer.
 type OpenJTalkConfig struct {
 	BinaryPath     string
+	WorkerBin      string
+	SocketPath     string
 	DicDir         string
 	VoiceDir       string
 	MaxConcurrency int
 	Timeout        time.Duration
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
+	LogLevel       slog.Level
 	OpusEncoder    OpusEncoder
 
-	// Unexported test hook (never set in production).
-	testEnv []string
+	// Unexported test hooks (never set in production).
+	supervisor *OpenJTalkSupervisor
+	testEnv    []string
 }
 
-// OpenJTalkProvider synthesizes speech locally using the `open_jtalk` CLI binary
-// (48 kHz 16-bit mono WAV) and encodes directly via libopus without resampling.
+// OpenJTalkProvider synthesizes speech locally using the resident `ojt-worker` UDS subprocess
+// when available, falling back to the `open_jtalk` CLI binary otherwise.
 type OpenJTalkProvider struct {
 	binaryPath string
 	dicDir     string
 	voiceDir   string
 	timeout    time.Duration
 	encoder    OpusEncoder
+	supervisor *OpenJTalkSupervisor
 	logger     *slog.Logger
 	sem        chan struct{}
 	testEnv    []string
@@ -80,15 +90,62 @@ func NewOpenJTalkProvider(cfg OpenJTalkConfig, logger *slog.Logger) *OpenJTalkPr
 	if enc == nil {
 		enc = NewOpusEncoder()
 	}
+	l := logger.With(slog.String("component", "speech-openjtalk"))
+	sup := cfg.supervisor
+	if sup == nil {
+		if wb := strings.TrimSpace(cfg.WorkerBin); wb != "" && !strings.EqualFold(wb, "none") {
+			if fi, err := os.Stat(wb); err == nil && !fi.IsDir() {
+				sup = NewOpenJTalkSupervisor(OpenJTalkSupervisorConfig{
+					BinaryPath: wb,
+					SocketPath: cfg.SocketPath,
+					DicDir:     dic,
+					VoiceDir:   voiceDir,
+					IdleTTL:    cfg.IdleTTL,
+					StopGrace:  cfg.StopGrace,
+					LogLevel:   cfg.LogLevel,
+				}, logger)
+			} else {
+				l.Debug("ojt-worker binary not found; falling back to open_jtalk CLI", slog.String("worker_bin", wb))
+			}
+		}
+	}
 	return &OpenJTalkProvider{
 		binaryPath: bin,
 		dicDir:     dic,
 		voiceDir:   voiceDir,
 		timeout:    timeout,
 		encoder:    enc,
-		logger:     logger.With(slog.String("component", "speech-openjtalk")),
+		supervisor: sup,
+		logger:     l,
 		sem:        make(chan struct{}, conc),
 		testEnv:    append([]string(nil), cfg.testEnv...),
+	}
+}
+
+// UsingWorker reports whether this provider dispatches synthesis to the resident ojt-worker subprocess.
+func (p *OpenJTalkProvider) UsingWorker() bool {
+	return p != nil && p.supervisor != nil
+}
+
+// Supervisor returns the managed OpenJTalkSupervisor (nil when using CLI fallback).
+func (p *OpenJTalkProvider) Supervisor() *OpenJTalkSupervisor {
+	if p == nil {
+		return nil
+	}
+	return p.supervisor
+}
+
+// ScheduleStop schedules graceful shutdown of the resident ojt-worker subprocess after StopGrace.
+func (p *OpenJTalkProvider) ScheduleStop() {
+	if p != nil && p.supervisor != nil {
+		p.supervisor.ScheduleStop()
+	}
+}
+
+// CancelScheduledStop cancels a pending zero-VC stop timer on the resident ojt-worker supervisor.
+func (p *OpenJTalkProvider) CancelScheduledStop() {
+	if p != nil && p.supervisor != nil {
+		p.supervisor.CancelScheduledStop()
 	}
 }
 
@@ -120,6 +177,10 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 		defer func() { <-p.sem }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+
+	if p.supervisor != nil {
+		return p.synthesizeViaWorker(ctx, voice, normalizedText, norm)
 	}
 
 	voicePath := filepath.Join(p.voiceDir, filepath.FromSlash(voice.RelPath))
@@ -187,15 +248,107 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	return opusBlob, nil
 }
 
-// Close releases resources held by the underlying OpusEncoder if it implements io.Closer.
+type ojtWorkerTTSRequest struct {
+	Text         string   `json:"text"`
+	VoiceRelPath string   `json:"voice_rel_path"`
+	SpeedScale   float64  `json:"speed_scale"`
+	PitchScale   float64  `json:"pitch_scale"`
+	AlphaScale   *float64 `json:"alpha_scale,omitempty"`
+	VolumeGain   float64  `json:"volume_gain"`
+}
+
+func (p *OpenJTalkProvider) synthesizeViaWorker(ctx context.Context, voice OpenJTalkVoice, text string, norm SynthesisRequest) ([]byte, error) {
+	runCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	gen, err := p.supervisor.ensureRunningGen(runCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	opusBlob, err := p.postWorkerTTS(runCtx, voice, text, norm)
+	if err != nil && ctx.Err() == nil && isEmbeddedRetryable(err) {
+		if recErr := p.supervisor.RecoverFromError(runCtx, gen); recErr != nil {
+			return nil, recErr
+		}
+		opusBlob, err = p.postWorkerTTS(runCtx, voice, text, norm)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return opusBlob, nil
+}
+
+func (p *OpenJTalkProvider) postWorkerTTS(ctx context.Context, voice OpenJTalkVoice, text string, norm SynthesisRequest) ([]byte, error) {
+	payload := ojtWorkerTTSRequest{
+		Text:         text,
+		VoiceRelPath: voice.RelPath,
+		SpeedScale:   norm.SpeedScale,
+		PitchScale:   norm.PitchScale,
+		AlphaScale:   norm.AlphaScale,
+		VolumeGain:   EffectiveVolumeGain(norm.VolumePercent),
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("openjtalk marshal /v1/tts: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/tts", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-length-prefixed-opus")
+
+	resp, err := p.supervisor.HTTPClient().Do(req)
+	if err != nil {
+		return nil, &voicevoxTransportError{op: "ojt /v1/tts", err: err}
+	}
+	defer drainAndCloseBody(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, &voicevoxHTTPError{
+			op:     "ojt /v1/tts",
+			status: resp.StatusCode,
+			body:   strings.TrimSpace(string(body)),
+		}
+	}
+
+	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
+}
+
+// Shutdown stops the resident ojt-worker subprocess (if any) and closes the OpusEncoder.
+func (p *OpenJTalkProvider) Shutdown(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	if p.supervisor != nil {
+		if err := p.supervisor.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cl, ok := p.encoder.(io.Closer); ok {
+		if err := cl.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Close releases resources held by the resident worker and underlying OpusEncoder.
 func (p *OpenJTalkProvider) Close() error {
 	if p == nil {
 		return nil
 	}
-	if cl, ok := p.encoder.(io.Closer); ok {
-		return cl.Close()
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return p.Shutdown(ctx)
 }
 
 func normalizeOpenJTalkInput(s string) string {

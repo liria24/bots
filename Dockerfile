@@ -99,6 +99,45 @@ RUN set -eux; \
       'Cflags: -I${includedir}' \
       > /out/lib/pkgconfig/chibi_tts.pc
 
+FROM debian:trixie-slim AS openjtalk-builder
+
+ARG OPEN_JTALK_REV="462fc38e7520aa89e4d32b2611749208528c901e"
+ARG OPEN_JTALK_SHA256="c2d9c5e83d8ae7c9f8564f73224523a70bab3e10aa808f60609a6ed59d3f9db3"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ca-certificates \
+    curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && set -eux; \
+     curl -fsSL --retry 3 "https://github.com/r9y9/open_jtalk/archive/${OPEN_JTALK_REV}.tar.gz" -o /tmp/open_jtalk.tar.gz; \
+     echo "${OPEN_JTALK_SHA256}  /tmp/open_jtalk.tar.gz" | sha256sum -c -; \
+     mkdir -p /build/open_jtalk; \
+     tar -xzf /tmp/open_jtalk.tar.gz --strip-components=1 -C /build/open_jtalk; \
+     rm -f /tmp/open_jtalk.tar.gz; \
+     cmake -S /build/open_jtalk/src -B /build/open_jtalk/build \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DBUILD_SHARED_LIBS=OFF \
+       -DBUILD_PROGRAMS=OFF \
+       -DCMAKE_INSTALL_PREFIX=/out; \
+     cmake --build /build/open_jtalk/build --parallel; \
+     cmake --install /build/open_jtalk/build; \
+     test -f /out/lib/libopenjtalk.a; \
+     mkdir -p /out/lib/pkgconfig; \
+     printf '%s\n' \
+       'prefix=/usr/local' \
+       'exec_prefix=${prefix}' \
+       'libdir=${exec_prefix}/lib' \
+       'includedir=${exec_prefix}/include/openjtalk' \
+       '' \
+       'Name: openjtalk' \
+       'Description: Static Open JTalk Japanese text analysis library' \
+       'Version: 1.11' \
+       'Libs: -L${libdir} -lopenjtalk -lHTSEngine -lstdc++ -lm' \
+       'Cflags: -I${includedir}' \
+       > /out/lib/pkgconfig/openjtalk.pc
+
 FROM golang:1.27-trixie AS builder
 
 ARG TARGETARCH
@@ -108,6 +147,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     libopus-dev \
+    libhtsengine-dev \
     curl \
     unzip \
     ca-certificates \
@@ -142,6 +182,9 @@ RUN set -eux; \
 COPY --from=chibi-builder /out/lib/libchibi_tts_c.a /usr/local/lib/libchibi_tts_c.a
 COPY --from=chibi-builder /out/include/chibi_tts.h /usr/local/include/chibi_tts.h
 COPY --from=chibi-builder /out/lib/pkgconfig/chibi_tts.pc /usr/local/lib/pkgconfig/chibi_tts.pc
+COPY --from=openjtalk-builder /out/lib/libopenjtalk.a /usr/local/lib/libopenjtalk.a
+COPY --from=openjtalk-builder /out/include/openjtalk /usr/local/include/openjtalk
+COPY --from=openjtalk-builder /out/lib/pkgconfig/openjtalk.pc /usr/local/lib/pkgconfig/openjtalk.pc
 COPY --from=chibi-models-downloader /out/chibi/ /var/lib/chibi/
 
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
@@ -153,7 +196,8 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/bots ./cmd/bots
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/bots ./cmd/bots \
+ && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ojt-worker ./cmd/ojt-worker
 
 FROM debian:trixie-slim AS runtime
 
@@ -161,6 +205,7 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
   && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libopus0 \
+    libhtsengine1 \
     libstdc++6 \
     libjemalloc2 \
     libgomp1 \
@@ -188,6 +233,7 @@ COPY --from=voicevox-dist /usr/share/licenses/voicevox-go/ /usr/share/licenses/b
 COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/bots/THIRD_PARTY_NOTICES.md
 
 COPY --from=builder /out/bots /usr/local/bin/bots
+COPY --from=builder /out/ojt-worker /usr/local/bin/ojt-worker
 COPY --from=builder /usr/local/lib/libdave.so /usr/local/lib/libdave.so
 
 RUN ldconfig

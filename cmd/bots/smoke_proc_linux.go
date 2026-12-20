@@ -23,6 +23,14 @@ func currentProcEUID() int {
 }
 
 func findVoicevoxProcesses() ([]procInfo, error) {
+	return findProcessesByComm("voicevox-go")
+}
+
+func findOpenJTalkWorkerProcesses() ([]procInfo, error) {
+	return findProcessesByComm("ojt-worker")
+}
+
+func findProcessesByComm(commName string) ([]procInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
@@ -41,7 +49,7 @@ func findVoicevoxProcesses() ([]procInfo, error) {
 		if err != nil {
 			continue
 		}
-		if strings.TrimSpace(string(commBytes)) != "voicevox-go" {
+		if strings.TrimSpace(string(commBytes)) != commName {
 			continue
 		}
 

@@ -6,7 +6,8 @@ This repository and its container image bundle or integrate the following third-
 
 ## Open JTalk / hts_engine API
 
-- Packages: `open-jtalk` (Debian trixie)
+- Packages: `open-jtalk`, `libhtsengine1` (Debian trixie)
+- Resident worker static library: `r9y9/open_jtalk` (`1.11`, commit `462fc38e7520aa89e4d32b2611749208528c901e`, tarball SHA-256: `c2d9c5e83d8ae7c9f8564f73224523a70bab3e10aa808f60609a6ed59d3f9db3`) linked statically into `/usr/local/bin/ojt-worker` alongside dynamically linked `libhtsengine1`
 - License: Modified BSD License (3-Clause)
 - Copyright:
   - Copyright (c) 2008-2018 Nagoya Institute of Technology, Department of Computer Science

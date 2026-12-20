@@ -76,9 +76,13 @@ func runSmokeTTS() error {
 		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
 		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
 		OpenJTalkBin:         cfg.OpenJTalkBin,
+		OpenJTalkWorkerBin:   cfg.OpenJTalkWorkerBin,
+		OpenJTalkUnixSocket:  cfg.OpenJTalkUnixSocket,
 		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
 		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
 		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
+		OpenJTalkIdleTTL:     cfg.OpenJTalkIdleTTL,
+		OpenJTalkStopGrace:   cfg.OpenJTalkStopGrace,
 		ChibiModelsDir:       cfg.ChibiModelsDir,
 		ChibiIdleTTL:         cfg.ChibiIdleTTL,
 		ChibiStopGrace:       cfg.ChibiStopGrace,
@@ -107,7 +111,7 @@ func runSmokeTTS() error {
 	}
 	fmt.Printf("smoke-tts: catalog sync OK (%d styles, 0 running voicevox-go)\n", styleCount)
 
-	// 2. Open JTalk synthesis must NOT spawn voicevox-go.
+	// 2. Open JTalk synthesis uses resident ojt-worker and must NOT spawn voicevox-go.
 	ojtBlob, ojtHit, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
 		Provider:      speech.ProviderOpenJTalk,
 		VoiceID:       speech.DefaultOpenJTalkVoiceID,
@@ -118,6 +122,37 @@ func runSmokeTTS() error {
 	if err != nil || len(ojtBlob) == 0 {
 		return fmt.Errorf("openjtalk synthesize failed: hit=%v len=%d err=%w", ojtHit, len(ojtBlob), err)
 	}
+	if !ttsBot.OpenJTalk().UsingWorker() {
+		return errors.New("expected OpenJTalkProvider to use resident ojt-worker")
+	}
+	ojtProcs, err := findOpenJTalkWorkerProcesses()
+	if err != nil {
+		return fmt.Errorf("scan /proc for ojt-worker: %w", err)
+	}
+	if len(ojtProcs) != 1 {
+		return fmt.Errorf("expected exactly 1 ojt-worker process, found %+v", ojtProcs)
+	}
+	ojtChild := ojtProcs[0]
+	if ojtChild.State == "Z" {
+		return fmt.Errorf("ojt-worker process %d is a zombie", ojtChild.PID)
+	}
+	euid := currentProcEUID()
+	wantUID := euid
+	if euid == 0 {
+		wantUID = speech.VoicevoxUID
+	}
+	if ojtChild.UID != wantUID {
+		return fmt.Errorf("expected ojt-worker UID %d (parent euid=%d), got %d", wantUID, euid, ojtChild.UID)
+	}
+	if ojtChild.EnvironReadable {
+		for _, kv := range ojtChild.Environ {
+			for _, forbidden := range []string{"TTS_DISCORD_TOKEN=", "LIRIA_DISCORD_TOKEN=", "VRCITEMS_DISCORD_TOKEN=", "VRCITEMS_CLIENT_SECRET=", "OAUTH_STATE_SECRET=", "OIDC_SERVICES_JSON="} {
+				if strings.HasPrefix(kv, forbidden) {
+					return fmt.Errorf("secret leaked to ojt-worker environ: %s", forbidden)
+				}
+			}
+		}
+	}
 	if procs, err := findVoicevoxProcesses(); err != nil {
 		return fmt.Errorf("scan /proc after openjtalk: %w", err)
 	} else if len(procs) != 0 {
@@ -126,7 +161,7 @@ func runSmokeTTS() error {
 	if ttsBot.Chibi().IsLoaded() {
 		return errors.New("expected Chibi-TTS unloaded after startup and Open JTalk synthesis")
 	}
-	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob))
+	fmt.Printf("smoke-tts: openjtalk OK (%d opus bytes, pid=%d, uid=%d, 0 running voicevox-go, chibi unloaded)\n", len(ojtBlob), ojtChild.PID, ojtChild.UID)
 
 	// 2.5. Chibi-TTS lazy mmap load, real int8 synthesis (with fraction preprocessing), cache hit, and unload.
 	chibiReq := speech.SynthesisRequest{
@@ -192,11 +227,6 @@ func runSmokeTTS() error {
 		return fmt.Errorf("voicevox-go process %d is a zombie", child.PID)
 	}
 
-	euid := currentProcEUID()
-	wantUID := euid
-	if euid == 0 {
-		wantUID = speech.VoicevoxUID
-	}
 	if child.UID != wantUID {
 		return fmt.Errorf("expected voicevox-go UID %d (parent euid=%d), got %d", wantUID, euid, child.UID)
 	}
@@ -243,22 +273,30 @@ func runSmokeTTS() error {
 	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, env=%s)\n",
 		len(vvBlob), child.PID, child.UID, stResp.Allocator, envCheck)
 
-	// 4. Leave all VCs -> voicevox-go must exit cleanly after VOICEVOX_STOP_GRACE.
+	// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
 	if !ttsBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
 		return errors.New("pipeline leave returned false")
 	}
-	deadline := time.Now().Add(cfg.VoicevoxStopGrace + 10*time.Second)
+	ojtSup := ttsBot.OpenJTalk().Supervisor()
+	waitGrace := max(cfg.VoicevoxStopGrace, cfg.OpenJTalkStopGrace)
+	deadline := time.Now().Add(waitGrace + 10*time.Second)
 	for time.Now().Before(deadline) {
-		p, err := findVoicevoxProcesses()
+		vvP, err := findVoicevoxProcesses()
 		if err != nil {
-			return fmt.Errorf("scan /proc waiting for exit: %w", err)
+			return fmt.Errorf("scan /proc waiting for voicevox exit: %w", err)
 		}
-		if len(p) == 0 && !sup.IsRunning() {
-			fmt.Println("smoke-tts: graceful stop OK (0 running voicevox-go)")
+		ojtP, err := findOpenJTalkWorkerProcesses()
+		if err != nil {
+			return fmt.Errorf("scan /proc waiting for ojt-worker exit: %w", err)
+		}
+		if len(vvP) == 0 && !sup.IsRunning() && len(ojtP) == 0 && (ojtSup == nil || !ojtSup.IsRunning()) {
+			fmt.Println("smoke-tts: graceful stop OK (0 running voicevox-go, 0 running ojt-worker)")
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	remaining, _ := findVoicevoxProcesses()
-	return fmt.Errorf("timed out waiting for voicevox-go to exit after Leave (remaining=%+v, running=%v)", remaining, sup.IsRunning())
+	remainingVV, _ := findVoicevoxProcesses()
+	remainingOJT, _ := findOpenJTalkWorkerProcesses()
+	return fmt.Errorf("timed out waiting for workers to exit after Leave (voicevox=%+v running=%v, ojt=%+v running=%v)",
+		remainingVV, sup.IsRunning(), remainingOJT, ojtSup != nil && ojtSup.IsRunning())
 }

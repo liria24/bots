@@ -19,3 +19,7 @@ func currentProcEUID() int {
 func findVoicevoxProcesses() ([]procInfo, error) {
 	return nil, errors.New("smoke-tts is only supported on Linux containers")
 }
+
+func findOpenJTalkWorkerProcesses() ([]procInfo, error) {
+	return nil, errors.New("smoke-tts is only supported on Linux containers")
+}
