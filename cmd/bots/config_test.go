@@ -17,6 +17,9 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
 	t.Setenv("CHIBI_IDLE_TTL", "")
 	t.Setenv("TTS_SINGLE_ENGINE_MODE", "")
+	t.Setenv("OPEN_JTALK_WORKER_BIN", "")
+	t.Setenv("OPEN_JTALK_IDLE_TTL", "")
+	t.Setenv("OPEN_JTALK_STOP_GRACE", "")
 
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -48,6 +51,12 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	}
 	if !cfg.TTSSingleEngineMode {
 		t.Fatal("expected TTS_SINGLE_ENGINE_MODE default true")
+	}
+	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
+		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
+	}
+	if cfg.OpenJTalkIdleTTL != 45*time.Second || cfg.OpenJTalkStopGrace != 15*time.Second {
+		t.Fatalf("unexpected OpenJTalk TTLs: idle=%s grace=%s", cfg.OpenJTalkIdleTTL, cfg.OpenJTalkStopGrace)
 	}
 
 	// Setting VOICEVOX_URL automatically selects remote mode.

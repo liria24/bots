@@ -40,6 +40,9 @@ jobs:
           docker build -t bots:ci .
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | tee /dev/stderr | grep -q libdave.so"
           docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/bots | grep -q libopus"
+          docker run --rm --entrypoint sh bots:ci -c "! ldd /usr/local/bin/bots | grep -q libHTSEngine"
+          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/ojt-worker | tee /dev/stderr | grep -q libHTSEngine"
+          docker run --rm --entrypoint sh bots:ci -c "ldd /usr/local/bin/ojt-worker | grep -q libopus"
           docker run --rm --entrypoint sh bots:ci -c "
             set -eu
             test -z \"\${LD_PRELOAD:-}\"
@@ -78,8 +81,8 @@ jobs:
             test \"\$HEAD\" = \"RIFF\"
             echo \"Open JTalk WAV smoke test OK: \${SIZE} bytes\"
           "
-          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
-          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
+          docker run --rm -e DATA_DIR=/tmp/smoke-root -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
+          docker run --rm --user 1000:1000 -e DATA_DIR=/tmp/smoke-nonroot -e VOICEVOX_STOP_GRACE=1s -e OPEN_JTALK_STOP_GRACE=1s -e TTS_DISCORD_TOKEN=smoke-secret-token -e OAUTH_STATE_SECRET=smoke-oauth-secret bots:ci smoke-tts
           docker run --rm bots:ci import-booth-kv --help || true
 
   railway-iac:

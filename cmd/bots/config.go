@@ -49,9 +49,13 @@ type AppConfig struct {
 	VoicevoxIdleTTL      time.Duration
 	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
+	OpenJTalkWorkerBin   string
+	OpenJTalkUnixSocket  string
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
 	OpenJTalkConcurrency int
+	OpenJTalkIdleTTL     time.Duration
+	OpenJTalkStopGrace   time.Duration
 	ChibiModelsDir       string
 	ChibiIdleTTL         time.Duration
 	ChibiStopGrace       time.Duration
@@ -152,6 +156,15 @@ func LoadConfig() (AppConfig, error) {
 		return AppConfig{}, err
 	}
 
+	ojtIdleTTL, err := parseDurationEnv("OPEN_JTALK_IDLE_TTL", speech.DefaultOpenJTalkIdleTTL)
+	if err != nil {
+		return AppConfig{}, err
+	}
+	ojtStopGrace, err := parseDurationEnv("OPEN_JTALK_STOP_GRACE", speech.DefaultOpenJTalkStopGrace)
+	if err != nil {
+		return AppConfig{}, err
+	}
+
 	chibiIdleTTL, err := parseDurationEnv("CHIBI_IDLE_TTL", speech.DefaultChibiIdleTTL)
 	if err != nil {
 		return AppConfig{}, err
@@ -202,9 +215,13 @@ func LoadConfig() (AppConfig, error) {
 		VoicevoxIdleTTL:      vvIdleTTL,
 		VoicevoxStopGrace:    vvStopGrace,
 		OpenJTalkBin:         envOr("OPEN_JTALK_BIN", "open_jtalk"),
+		OpenJTalkWorkerBin:   envOr("OPEN_JTALK_WORKER_BIN", speech.DefaultOpenJTalkWorkerBin),
+		OpenJTalkUnixSocket:  strings.TrimSpace(os.Getenv("OPEN_JTALK_UNIX_SOCKET")),
 		OpenJTalkDicDir:      envOr("OPEN_JTALK_DIC_DIR", "/var/lib/mecab/dic/open-jtalk/naist-jdic"),
 		OpenJTalkVoiceDir:    envOr("OPEN_JTALK_VOICE_DIR", "/usr/share/hts-voice"),
 		OpenJTalkConcurrency: ojtConcurrency,
+		OpenJTalkIdleTTL:     ojtIdleTTL,
+		OpenJTalkStopGrace:   ojtStopGrace,
 		ChibiModelsDir:       envOr("CHIBI_MODELS_DIR", speech.DefaultChibiModelsDir),
 		ChibiIdleTTL:         chibiIdleTTL,
 		ChibiStopGrace:       chibiStopGrace,

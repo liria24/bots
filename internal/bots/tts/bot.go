@@ -47,9 +47,13 @@ type Config struct {
 	VoicevoxIdleTTL      time.Duration
 	VoicevoxStopGrace    time.Duration
 	OpenJTalkBin         string
+	OpenJTalkWorkerBin   string
+	OpenJTalkUnixSocket  string
 	OpenJTalkDicDir      string
 	OpenJTalkVoiceDir    string
 	OpenJTalkConcurrency int
+	OpenJTalkIdleTTL     time.Duration
+	OpenJTalkStopGrace   time.Duration
 	ChibiModelsDir       string
 	ChibiIdleTTL         time.Duration
 	ChibiStopGrace       time.Duration
@@ -268,9 +272,14 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	sharedEnc := speech.NewOpusEncoder()
 	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
 		BinaryPath:     cfg.OpenJTalkBin,
+		WorkerBin:      cfg.OpenJTalkWorkerBin,
+		SocketPath:     cfg.OpenJTalkUnixSocket,
 		DicDir:         cfg.OpenJTalkDicDir,
 		VoiceDir:       cfg.OpenJTalkVoiceDir,
 		MaxConcurrency: cfg.OpenJTalkConcurrency,
+		IdleTTL:        cfg.OpenJTalkIdleTTL,
+		StopGrace:      cfg.OpenJTalkStopGrace,
+		LogLevel:       cfg.LogLevel,
 		OpusEncoder:    sharedEnc,
 	}, l)
 	chibiCfg := speech.ChibiConfig{
@@ -319,19 +328,23 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	if vvSup != nil {
 		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
 			vvSup.CancelScheduledStop()
+			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
 		})
 		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
 			b.cancelAllPrewarms()
 			vvSup.ScheduleStop()
+			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
 		})
 	} else {
 		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
 		})
 		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 			b.cancelAllPrewarms()
+			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
 			if err := b.voicevox.UnloadAll(ctx); err != nil {
 				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
@@ -367,6 +380,9 @@ func (b *Bot) VoicevoxSupervisor() *speech.VoicevoxSupervisor { return b.vvSuper
 
 // Chibi returns the lazy-loaded Chibi-TTS provider managed by this Bot.
 func (b *Bot) Chibi() *speech.ChibiProvider { return b.chibi }
+
+// OpenJTalk returns the local Open JTalk provider managed by this Bot.
+func (b *Bot) OpenJTalk() *speech.OpenJTalkProvider { return b.openjtalk }
 
 // SyncEmbeddedCatalogOnStartup runs `voicevox-go --dump-speakers` (zero ONNX RAM) only when
 // the catalog is empty or the (vvm_tier, binary fingerprint) changed since the last sync.
@@ -555,7 +571,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 	b.router.Shutdown(ctx)
 	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.
 	_ = b.chibi.Close()
-	_ = b.openjtalk.Close()
+	if err := b.openjtalk.Shutdown(ctx); err != nil {
+		b.logger.Warn("openjtalk shutdown incomplete", slog.Any("err", err))
+	}
 
 	if b.vvSupervisor != nil {
 		if err := b.vvSupervisor.Shutdown(ctx); err != nil {
