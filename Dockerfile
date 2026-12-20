@@ -30,6 +30,75 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
      cp /tmp/mmd/MMDAgent_Example-1.8/Voice/takumi/COPYRIGHT.txt /tmp/mmd/MMDAgent_Example-1.8/Voice/takumi/README.txt /out/licenses/takumi/; \
      rm -rf /tmp/mmdagent.zip /tmp/mmd
 
+FROM debian:trixie-slim AS chibi-models-downloader
+
+ARG CHIBI_TTS_REV="f1d97065f3bd87586e2af41aef24e9acc8569c95"
+ARG CHIBI_TTS_INT8_SHA256="38b778d93e4defa6567f4ecf976be129b7e39ae456b16996d4a2fe670a248b66"
+ARG CHIBI_YOMI_REV="d76d99c3c193db5bdd3086cb1723e80fb70749fd"
+ARG CHIBI_YOMI_INT8_SHA256="340682bf27f951d72f36e963c93589c1267a05eaee698f82f9c539dc345feebc"
+ARG CHIBI_WORDS_SHA256="81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e"
+ARG CHIBI_RUNTIME_REV="2f92f5b1e471a8f871525d7263858e7fcabace5b"
+ARG CHIBI_LICENSE_SHA256="36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && set -eux; \
+     mkdir -p /out/chibi /out/licenses/chibi; \
+     curl -fsSL --retry 3 "https://huggingface.co/simulacra-inc/chibi-tts/resolve/${CHIBI_TTS_REV}/chibi-runtime/chibi-tts-int8.gguf" -o /out/chibi/chibi-tts-int8.gguf; \
+     echo "${CHIBI_TTS_INT8_SHA256}  /out/chibi/chibi-tts-int8.gguf" | sha256sum -c -; \
+     curl -fsSL --retry 3 "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/${CHIBI_YOMI_REV}/chibi-runtime/chibi-yomi-int8.gguf" -o /out/chibi/chibi-yomi-int8.gguf; \
+     echo "${CHIBI_YOMI_INT8_SHA256}  /out/chibi/chibi-yomi-int8.gguf" | sha256sum -c -; \
+     curl -fsSL --retry 3 "https://huggingface.co/simulacra-inc/chibi-yomi/resolve/${CHIBI_YOMI_REV}/words.tsv" -o /out/chibi/words.tsv; \
+     echo "${CHIBI_WORDS_SHA256}  /out/chibi/words.tsv" | sha256sum -c -; \
+     curl -fsSL --retry 3 "https://raw.githubusercontent.com/simulacra-inc/chibi-runtime/${CHIBI_RUNTIME_REV}/LICENSE" -o /out/licenses/chibi/LICENSE; \
+     echo "${CHIBI_LICENSE_SHA256}  /out/licenses/chibi/LICENSE" | sha256sum -c -
+
+FROM rust:1-slim-trixie AS chibi-builder
+
+ARG TARGETARCH
+ARG CHIBI_AMD64_CPU="x86-64-v3"
+ARG CHIBI_RUNTIME_REV="2f92f5b1e471a8f871525d7263858e7fcabace5b"
+ARG CHIBI_RUNTIME_SHA256="447c8a5f1daa5958c73895bd03e1a0fb967efac45539ed5e0e5bf13246d8dd2c"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && set -eux; \
+     curl -fsSL --retry 3 "https://github.com/simulacra-inc/chibi-runtime/archive/${CHIBI_RUNTIME_REV}.tar.gz" -o /tmp/chibi-runtime.tar.gz; \
+     echo "${CHIBI_RUNTIME_SHA256}  /tmp/chibi-runtime.tar.gz" | sha256sum -c -; \
+     mkdir -p /build/chibi-runtime; \
+     tar -xzf /tmp/chibi-runtime.tar.gz --strip-components=1 -C /build/chibi-runtime; \
+     rm -f /tmp/chibi-runtime.tar.gz
+
+COPY csrc/chibi-capi /build/chibi-runtime/crates/capi
+
+RUN set -eux; \
+    cd /build/chibi-runtime; \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+      export RUSTFLAGS="-C target-cpu=${CHIBI_AMD64_CPU}"; \
+    fi; \
+    cargo test -p chibi-capi; \
+    cargo build --release -p chibi-capi; \
+    mkdir -p /out/lib/pkgconfig /out/include; \
+    cp target/release/libchibi_tts_c.a /out/lib/libchibi_tts_c.a; \
+    cp crates/capi/include/chibi_tts.h /out/include/chibi_tts.h; \
+    printf '%s\n' \
+      'prefix=/usr/local' \
+      'exec_prefix=${prefix}' \
+      'libdir=${exec_prefix}/lib' \
+      'includedir=${prefix}/include' \
+      '' \
+      'Name: chibi_tts' \
+      'Description: Static C ABI bridge for chibi-tts and chibi-yomi' \
+      'Version: 0.2.0' \
+      'Libs: -L${libdir} -lchibi_tts_c -lm -ldl -lpthread' \
+      'Cflags: -I${includedir}' \
+      > /out/lib/pkgconfig/chibi_tts.pc
+
 FROM golang:1.27-trixie AS builder
 
 ARG TARGETARCH
@@ -70,6 +139,11 @@ RUN set -eux; \
       'Cflags: -I${includedir}' \
       > /usr/local/lib/pkgconfig/dave.pc
 
+COPY --from=chibi-builder /out/lib/libchibi_tts_c.a /usr/local/lib/libchibi_tts_c.a
+COPY --from=chibi-builder /out/include/chibi_tts.h /usr/local/include/chibi_tts.h
+COPY --from=chibi-builder /out/lib/pkgconfig/chibi_tts.pc /usr/local/lib/pkgconfig/chibi_tts.pc
+COPY --from=chibi-models-downloader /out/chibi/ /var/lib/chibi/
+
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 
 WORKDIR /src
@@ -104,6 +178,8 @@ RUN sed -i -E 's/^Components: main([[:space:]]*)$/Components: main contrib\1/' /
 COPY --from=voices-downloader /out/voices/mei/ /usr/share/hts-voice/mei/
 COPY --from=voices-downloader /out/voices/takumi/ /usr/share/hts-voice/takumi/
 COPY --from=voices-downloader /out/licenses/ /usr/share/licenses/bots/
+COPY --from=chibi-models-downloader /out/chibi/ /var/lib/chibi/
+COPY --from=chibi-models-downloader /out/licenses/chibi/ /usr/share/licenses/bots/chibi/
 COPY --from=voicevox-dist /usr/local/bin/voicevox-go /usr/local/bin/voicevox-go
 COPY --from=voicevox-dist /usr/local/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
 COPY --from=voicevox-dist /usr/local/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
