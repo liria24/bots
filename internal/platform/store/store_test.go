@@ -247,6 +247,28 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if cacheVersion != 3 {
 		t.Fatalf("expected tts_cache.db schema_migrations version 3, got %d", cacheVersion)
 	}
+	if got := s.BotsReader().Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("expected BotsReader MaxOpenConnections=4, got %d", got)
+	}
+	if got := s.TTSCacheReader().Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("expected TTSCacheReader MaxOpenConnections=4, got %d", got)
+	}
+	errCh := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		go func() {
+			var v int
+			errCh <- s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&v)
+		}()
+		go func() {
+			var v int
+			errCh <- s.TTSCacheReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&v)
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if qErr := <-errCh; qErr != nil {
+			t.Fatalf("concurrent reader query failed: %v", qErr)
+		}
+	}
 
 	def, err := s.GetTTSGuildSettings(ctx, "guild-new")
 	if err != nil {
@@ -814,16 +836,17 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 	ctx := context.Background()
 
 	pools := []struct {
-		name string
-		db   interface {
+		name    string
+		wantMax int
+		db      interface {
 			QueryRowContext(context.Context, string, ...any) *sql.Row
 			Stats() sql.DBStats
 		}
 	}{
-		{"bots writer", s.BotsWriter()},
-		{"bots reader", s.BotsReader()},
-		{"tts_cache writer", s.TTSCacheWriter()},
-		{"tts_cache reader", s.TTSCacheReader()},
+		{"bots writer", 1, s.BotsWriter()},
+		{"bots reader", 4, s.BotsReader()},
+		{"tts_cache writer", 1, s.TTSCacheWriter()},
+		{"tts_cache reader", 4, s.TTSCacheReader()},
 	}
 	for _, p := range pools {
 		var cacheSize int
@@ -833,8 +856,8 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 		if cacheSize != -1000 {
 			t.Fatalf("%s cache_size = %d, want -1000", p.name, cacheSize)
 		}
-		if got := p.db.Stats().MaxOpenConnections; got != 1 {
-			t.Fatalf("%s MaxOpenConnections = %d, want 1", p.name, got)
+		if got := p.db.Stats().MaxOpenConnections; got != p.wantMax {
+			t.Fatalf("%s MaxOpenConnections = %d, want %d", p.name, got, p.wantMax)
 		}
 	}
 }

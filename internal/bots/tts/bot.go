@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"log/slog"
@@ -103,17 +104,61 @@ type userPrefCacheKey struct {
 	userID  string
 }
 
+const (
+	maxGuildSettingsCache = 256
+	maxUserPrefsCache     = 1024
+)
+
+type guildCacheEntry struct {
+	key   string
+	value store.TTSGuildSettings
+}
+
+type userPrefCacheEntry struct {
+	key   userPrefCacheKey
+	value *store.TTSUserPref
+}
+
 type ttsSettingsCache struct {
-	mu            sync.RWMutex
-	version       atomic.Uint64
-	guildSettings map[string]store.TTSGuildSettings
-	userPrefs     map[userPrefCacheKey]*store.TTSUserPref
+	mu                 sync.Mutex
+	maxGuilds          int
+	maxUsers           int
+	guildLRU           *list.List
+	guildMap           map[string]*list.Element
+	guildInFlight      map[string]int
+	guildGen           map[string]uint64
+	userLRU            *list.List
+	userMap            map[userPrefCacheKey]*list.Element
+	userKeyInFlight    map[userPrefCacheKey]int
+	userKeyGen         map[userPrefCacheKey]uint64
+	userGlobalInFlight map[string]int
+	userGlobalGen      map[string]uint64
 }
 
 func newTTSSettingsCache() *ttsSettingsCache {
+	return newTTSSettingsCacheWithLimits(maxGuildSettingsCache, maxUserPrefsCache)
+}
+
+func newTTSSettingsCacheWithLimits(maxGuilds, maxUsers int) *ttsSettingsCache {
+	if maxGuilds <= 0 {
+		maxGuilds = maxGuildSettingsCache
+	}
+	if maxUsers <= 0 {
+		maxUsers = maxUserPrefsCache
+	}
 	return &ttsSettingsCache{
-		guildSettings: make(map[string]store.TTSGuildSettings),
-		userPrefs:     make(map[userPrefCacheKey]*store.TTSUserPref),
+		maxGuilds:          maxGuilds,
+		maxUsers:           maxUsers,
+		guildLRU:           list.New(),
+		guildMap:           make(map[string]*list.Element),
+		guildInFlight:      make(map[string]int),
+		guildGen:           make(map[string]uint64),
+		userLRU:            list.New(),
+		userMap:            make(map[userPrefCacheKey]*list.Element),
+		userKeyInFlight:    make(map[userPrefCacheKey]int),
+		userKeyGen:         make(map[userPrefCacheKey]uint64),
+		userGlobalInFlight: make(map[string]int),
+		userGlobalGen:      make(map[string]uint64),
 	}
 }
 
@@ -133,23 +178,46 @@ func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st *store.Store
 	if c == nil || st == nil {
 		return st.GetTTSGuildSettings(ctx, guildID)
 	}
-	c.mu.RLock()
-	cfg, ok := c.guildSettings[guildID]
-	c.mu.RUnlock()
-	if ok {
-		return cfg, nil
-	}
-	loadVer := c.version.Load()
-	loaded, err := st.GetTTSGuildSettings(ctx, guildID)
-	if err != nil {
-		return loaded, err
-	}
 	c.mu.Lock()
-	if c.version.Load() == loadVer {
-		c.guildSettings[guildID] = loaded
+	if elem, ok := c.guildMap[guildID]; ok {
+		c.guildLRU.MoveToFront(elem)
+		val := elem.Value.(*guildCacheEntry).value
+		c.mu.Unlock()
+		return val, nil
+	}
+	c.guildInFlight[guildID]++
+	gen := c.guildGen[guildID]
+	c.mu.Unlock()
+
+	loaded, err := st.GetTTSGuildSettings(ctx, guildID)
+
+	c.mu.Lock()
+	unchanged := c.guildGen[guildID] == gen
+	if n := c.guildInFlight[guildID] - 1; n <= 0 {
+		delete(c.guildInFlight, guildID)
+		delete(c.guildGen, guildID)
+	} else {
+		c.guildInFlight[guildID] = n
+	}
+	if err == nil && unchanged {
+		if elem, ok := c.guildMap[guildID]; ok {
+			elem.Value.(*guildCacheEntry).value = loaded
+			c.guildLRU.MoveToFront(elem)
+		} else {
+			elem := c.guildLRU.PushFront(&guildCacheEntry{key: guildID, value: loaded})
+			c.guildMap[guildID] = elem
+			for c.guildLRU.Len() > c.maxGuilds {
+				oldest := c.guildLRU.Back()
+				if oldest == nil {
+					break
+				}
+				c.guildLRU.Remove(oldest)
+				delete(c.guildMap, oldest.Value.(*guildCacheEntry).key)
+			}
+		}
 	}
 	c.mu.Unlock()
-	return loaded, nil
+	return loaded, err
 }
 
 func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st *store.Store, guildID, userID string) (*store.TTSUserPref, error) {
@@ -157,32 +225,69 @@ func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st *store.Store,
 		return st.ResolveTTSUserPref(ctx, guildID, userID)
 	}
 	key := userPrefCacheKey{guildID: guildID, userID: userID}
-	c.mu.RLock()
-	cached, ok := c.userPrefs[key]
-	c.mu.RUnlock()
-	if ok {
-		return cloneTTSUserPref(cached), nil
-	}
-	loadVer := c.version.Load()
-	loaded, err := st.ResolveTTSUserPref(ctx, guildID, userID)
-	if err != nil {
-		return nil, err
-	}
 	c.mu.Lock()
-	if c.version.Load() == loadVer {
-		c.userPrefs[key] = cloneTTSUserPref(loaded)
+	if elem, ok := c.userMap[key]; ok {
+		c.userLRU.MoveToFront(elem)
+		val := cloneTTSUserPref(elem.Value.(*userPrefCacheEntry).value)
+		c.mu.Unlock()
+		return val, nil
+	}
+	c.userKeyInFlight[key]++
+	keyGen := c.userKeyGen[key]
+	c.userGlobalInFlight[userID]++
+	globalGen := c.userGlobalGen[userID]
+	c.mu.Unlock()
+
+	loaded, err := st.ResolveTTSUserPref(ctx, guildID, userID)
+
+	c.mu.Lock()
+	unchanged := c.userKeyGen[key] == keyGen && c.userGlobalGen[userID] == globalGen
+	if n := c.userKeyInFlight[key] - 1; n <= 0 {
+		delete(c.userKeyInFlight, key)
+		delete(c.userKeyGen, key)
+	} else {
+		c.userKeyInFlight[key] = n
+	}
+	if n := c.userGlobalInFlight[userID] - 1; n <= 0 {
+		delete(c.userGlobalInFlight, userID)
+		delete(c.userGlobalGen, userID)
+	} else {
+		c.userGlobalInFlight[userID] = n
+	}
+	if err == nil && unchanged {
+		cp := cloneTTSUserPref(loaded)
+		if elem, ok := c.userMap[key]; ok {
+			elem.Value.(*userPrefCacheEntry).value = cp
+			c.userLRU.MoveToFront(elem)
+		} else {
+			elem := c.userLRU.PushFront(&userPrefCacheEntry{key: key, value: cp})
+			c.userMap[key] = elem
+			for c.userLRU.Len() > c.maxUsers {
+				oldest := c.userLRU.Back()
+				if oldest == nil {
+					break
+				}
+				c.userLRU.Remove(oldest)
+				delete(c.userMap, oldest.Value.(*userPrefCacheEntry).key)
+			}
+		}
 	}
 	c.mu.Unlock()
-	return loaded, nil
+	return loaded, err
 }
 
 func (c *ttsSettingsCache) InvalidateGuild(guildID string) {
 	if c == nil {
 		return
 	}
-	c.version.Add(1)
 	c.mu.Lock()
-	delete(c.guildSettings, guildID)
+	if elem, ok := c.guildMap[guildID]; ok {
+		c.guildLRU.Remove(elem)
+		delete(c.guildMap, guildID)
+	}
+	if c.guildInFlight[guildID] > 0 {
+		c.guildGen[guildID]++
+	}
 	c.mu.Unlock()
 }
 
@@ -190,16 +295,26 @@ func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
 	if c == nil {
 		return
 	}
-	c.version.Add(1)
 	c.mu.Lock()
 	if guildID == "" {
-		for k := range c.userPrefs {
+		for k, elem := range c.userMap {
 			if k.userID == userID {
-				delete(c.userPrefs, k)
+				c.userLRU.Remove(elem)
+				delete(c.userMap, k)
 			}
 		}
+		if c.userGlobalInFlight[userID] > 0 {
+			c.userGlobalGen[userID]++
+		}
 	} else {
-		delete(c.userPrefs, userPrefCacheKey{guildID: guildID, userID: userID})
+		key := userPrefCacheKey{guildID: guildID, userID: userID}
+		if elem, ok := c.userMap[key]; ok {
+			c.userLRU.Remove(elem)
+			delete(c.userMap, key)
+		}
+		if c.userKeyInFlight[key] > 0 {
+			c.userKeyGen[key]++
+		}
 	}
 	c.mu.Unlock()
 }

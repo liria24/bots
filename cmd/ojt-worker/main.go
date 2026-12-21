@@ -27,7 +27,7 @@ const (
 	defaultVoiceDir   = "/usr/share/hts-voice"
 	defaultSocketMode = os.FileMode(0o600)
 	defaultIdleTTL    = 45 * time.Second
-	defaultLRUVoices  = 2
+	defaultLRUVoices  = 3
 
 	maxRequestBodyBytes = 8 * 1024
 	maxTextRunes        = 100
@@ -110,8 +110,8 @@ func loadWorkerConfig() (workerConfig, error) {
 		if n < 1 {
 			n = 1
 		}
-		if n > 2 {
-			n = 2
+		if n > 3 {
+			n = 3
 		}
 		lruVoices = n
 	}
