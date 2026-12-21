@@ -782,6 +782,28 @@ func (p *Pipeline) EnqueueText(
 	return len(chunks), nil
 }
 
+// SkipCurrent aborts only the currently playing/synthesizing message for guildID while leaving queued messages intact.
+func (p *Pipeline) SkipCurrent(guildID snowflake.ID) bool {
+	p.mu.Lock()
+	sess, ok := p.sessions[guildID]
+	p.mu.Unlock()
+	if !ok {
+		return false
+	}
+	sess.skipGen.Add(1)
+	sess.mu.Lock()
+	cancelSynth := sess.synthCancel
+	stream := sess.stream
+	sess.mu.Unlock()
+	if cancelSynth != nil {
+		cancelSynth()
+	}
+	if stream != nil {
+		stream.SkipCurrent()
+	}
+	return true
+}
+
 // Skip aborts any in-flight synthesis or Opus playback and clears pending queue entries for guildID.
 func (p *Pipeline) Skip(guildID snowflake.ID) bool {
 	p.mu.Lock()

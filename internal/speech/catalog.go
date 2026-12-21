@@ -332,6 +332,71 @@ func (c *SpeakerCatalog) Lookup(styleID int) (Style, bool) {
 	return st, ok
 }
 
+// SpeakerGroup bundles all styles belonging to a single VOICEVOX speaker.
+type SpeakerGroup struct {
+	SpeakerName string
+	SpeakerUUID string
+	Styles      []Style
+}
+
+// PreferredStyle returns the speaker's "ノーマル" style if present, otherwise its first style.
+func (g SpeakerGroup) PreferredStyle() Style {
+	for _, st := range g.Styles {
+		if st.StyleName == "ノーマル" {
+			return st
+		}
+	}
+	if len(g.Styles) > 0 {
+		return g.Styles[0]
+	}
+	return Style{}
+}
+
+// Speakers returns cached VOICEVOX styles grouped by speaker name, preserving first-seen order
+// based on style ID ascending.
+func (c *SpeakerCatalog) Speakers() []SpeakerGroup {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	groups := make([]SpeakerGroup, 0)
+	indexByName := make(map[string]int)
+	for _, st := range c.styles {
+		key := st.SpeakerName
+		if key == "" {
+			key = st.DisplayName()
+		}
+		if idx, ok := indexByName[key]; ok {
+			groups[idx].Styles = append(groups[idx].Styles, st)
+			continue
+		}
+		indexByName[key] = len(groups)
+		groups = append(groups, SpeakerGroup{
+			SpeakerName: key,
+			SpeakerUUID: st.SpeakerUUID,
+			Styles:      []Style{st},
+		})
+	}
+	return groups
+}
+
+// StylesForSpeaker returns all styles matching speakerName ordered by ID ascending.
+func (c *SpeakerCatalog) StylesForSpeaker(speakerName string) []Style {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	var out []Style
+	for _, st := range c.styles {
+		key := st.SpeakerName
+		if key == "" {
+			key = st.DisplayName()
+		}
+		if key == speakerName {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
 // All returns a copy of all cached styles ordered by ID ascending.
 func (c *SpeakerCatalog) All() []Style {
 	c.mu.RLock()

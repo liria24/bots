@@ -6,6 +6,7 @@ require (
 	github.com/disgoorg/disgo v0.20.1-0.20261218023534-554c89d1ec0e
 	github.com/disgoorg/godave v0.3.0
 	github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca
+	github.com/disgoorg/omit v1.0.0
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/net v0.65.0
@@ -18,7 +19,6 @@ require (
 require (
 	github.com/disgoorg/godave/libdave v0.3.1-0.20261121145628-b817bbd1f6ca // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect
-	github.com/disgoorg/omit v1.0.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
@@ -43,20 +45,20 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		t.Fatalf("unexpected default status message: %q", defaultStatusMessage)
 	}
 
-	cmds := buildSlashCommands()
-	if len(cmds) != 9 {
-		t.Fatalf("expected 9 top-level commands, got %d", len(cmds))
+	cmds := buildSlashCommands(false)
+	if len(cmds) != 7 {
+		t.Fatalf("expected 7 global top-level commands (owner guild mode), got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
-		"join": false, "leave": false, "skip": false, "speed": false, "volume": false,
+		"join": false, "leave": false, "skip": false,
 		"voice": false, "dict": false, "settings": false, "help": false,
 	}
 	subCmds := make(map[string]map[string]bool)
 	for _, cmd := range cmds {
 		sc := cmd.(discord.SlashCommandCreate)
-		if sc.Name == "tts" {
-			t.Fatalf("bot-name prefix top-level command /%s is forbidden", sc.Name)
+		if sc.Name == "tts" || sc.Name == "speed" || sc.Name == "volume" {
+			t.Fatalf("forbidden/removed top-level command /%s must not exist", sc.Name)
 		}
 		if _, ok := expectedNames[sc.Name]; !ok {
 			t.Fatalf("unexpected top-level command %q", sc.Name)
@@ -67,6 +69,29 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		}
 		if len(sc.Contexts) != 1 || sc.Contexts[0] != discord.InteractionContextTypeGuild {
 			t.Fatalf("%s must force Guild context only", sc.Name)
+		}
+		if sc.Name == "settings" {
+			if !sc.DefaultMemberPermissions.OK || sc.DefaultMemberPermissions.Value == nil || *sc.DefaultMemberPermissions.Value != discord.PermissionManageGuild {
+				t.Fatalf("/settings must set DefaultMemberPermissions=PermissionManageGuild, got %+v", sc.DefaultMemberPermissions)
+			}
+		}
+		if sc.Name == "voice" {
+			for _, opt := range sc.Options {
+				if _, isSub := opt.(discord.ApplicationCommandOptionSubCommand); isSub {
+					t.Fatal("/voice must be flattened without subcommands")
+				}
+			}
+		}
+		if sc.Name == "skip" {
+			var foundAll bool
+			for _, opt := range sc.Options {
+				if bOpt, ok := opt.(discord.ApplicationCommandOptionBool); ok && bOpt.Name == "all" {
+					foundAll = true
+				}
+			}
+			if !foundAll {
+				t.Fatal("/skip must expose optional bool option 'all'")
+			}
 		}
 		for _, opt := range sc.Options {
 			if sub, ok := opt.(discord.ApplicationCommandOptionSubCommand); ok {
@@ -82,18 +107,35 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 			t.Fatalf("missing expected command %q", name)
 		}
 	}
-	for _, s := range []string{"set", "reset", "show"} {
-		if !subCmds["voice"][s] {
-			t.Fatalf("/voice missing subcommand %q", s)
-		}
-	}
 	for _, s := range []string{"add", "remove", "list"} {
 		if !subCmds["dict"][s] {
 			t.Fatalf("/dict missing subcommand %q", s)
 		}
 	}
 
-	msg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	globalWithTel := buildSlashCommands(true)
+	if len(globalWithTel) != 8 {
+		t.Fatalf("expected 8 global commands when telemetry fallback is enabled, got %d", len(globalWithTel))
+	}
+	ownerCmds := buildOwnerSlashCommands()
+	if len(ownerCmds) != 1 {
+		t.Fatalf("expected 1 owner guild command, got %d", len(ownerCmds))
+	}
+	telSC := ownerCmds[0].(discord.SlashCommandCreate)
+	if telSC.Name != "telemetry" {
+		t.Fatalf("expected owner guild command /telemetry, got %q", telSC.Name)
+	}
+	if !telSC.DefaultMemberPermissions.OK || telSC.DefaultMemberPermissions.Value == nil || *telSC.DefaultMemberPermissions.Value != discord.PermissionManageGuild {
+		t.Fatalf("/telemetry must set DefaultMemberPermissions=PermissionManageGuild, got %+v", telSC.DefaultMemberPermissions)
+	}
+	if len(telSC.IntegrationTypes) != 1 || telSC.IntegrationTypes[0] != discord.ApplicationIntegrationTypeGuildInstall {
+		t.Fatalf("/telemetry must force GuildInstall only")
+	}
+	if len(telSC.Contexts) != 1 || telSC.Contexts[0] != discord.InteractionContextTypeGuild {
+		t.Fatalf("/telemetry must force Guild context only")
+	}
+
+	msg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
 	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
 		t.Fatal("help message must set MessageFlagIsComponentsV2")
 	}
@@ -112,14 +154,15 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		`"type":24`, `"type":11`, `"size":4`,
 		"CC BY 3.0", "Modified BSD", "MMDAgent Project Team",
 		"Nagoya Institute of Technology", "Nara Institute of Science and Technology",
+		"/skip [all]", "/voice [voice] [speed]",
 	} {
 		if !strings.Contains(text, must) {
 			t.Fatalf("help components missing %q", must)
 		}
 	}
-	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2"} {
+	for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "/telemetry", "/speed", "/volume"} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("help components must not expose internal text %q", forbidden)
+			t.Fatalf("non-owner help components must not expose %q", forbidden)
 		}
 	}
 	count, overflowMax := inspectComponents(t, msg.Components)
@@ -128,6 +171,18 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 	if overflowMax > 8 {
 		t.Fatalf("help overflow menu items exceed 8 limit: %d", overflowMax)
+	}
+
+	ownerHelpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", true)
+	ownerRaw, err := json.Marshal(ownerHelpMsg.Components)
+	if err != nil {
+		t.Fatalf("marshal owner help components: %v", err)
+	}
+	if !strings.Contains(string(ownerRaw), "/telemetry") {
+		t.Fatal("owner help components must include /telemetry")
+	}
+	if oc, om := inspectComponents(t, ownerHelpMsg.Components); oc > 40 || om > 8 {
+		t.Fatalf("owner help exceeds limits: count=%d overflow=%d", oc, om)
 	}
 }
 
@@ -224,54 +279,92 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		{
 			name:      "join panel with avatar",
 			comps:     buildJoinPanelComponents(200, 300, cfg, avatar),
-			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`},
+			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, customIDJoinOpenVoice, customIDJoinSkipAll},
 		},
 		{
 			name:      "join panel without avatar omits Section",
 			comps:     buildJoinPanelComponents(200, 300, cfg, ""),
-			wantTypes: []string{`"type":25`, `"type":26`},
+			wantTypes: []string{`"type":25`, `"type":26`, customIDJoinOpenVoice},
 			noSection: true,
 		},
 		{
 			name:      "voice card with avatar",
-			comps:     buildVoiceCardComponents(req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts),
+			comps:     buildVoiceCardComponents(req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
 		},
 		{
 			name:      "voice card without avatar omits Section",
-			comps:     buildVoiceCardComponents(req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts),
+			comps:     buildVoiceCardComponents(req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 			noSection: true,
 		},
 		{
-			name:      "dict list empty",
-			comps:     buildDictListComponents(nil, 0, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
+			name: "voice card voicevox 2-step >25 speakers",
+			comps: buildVoiceCardComponents(
+				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
+				cfg, "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
+				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
+				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ずんだもん", "3").WithDefault(true)},
+				30,
+			),
+			wantTypes: []string{customIDVoiceSelectSpeaker, customIDVoiceSelect, "/voice voice:"},
 		},
 		{
-			name:      "dict list 1 page",
-			comps:     buildDictListComponents(manyEntries[:5], 0, false, ""),
+			name:      "dict list empty admin",
+			comps:     buildDictListComponents(nil, 0, true, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, customIDDictAddPrefix},
+		},
+		{
+			name:      "dict list member allowed",
+			comps:     buildDictListComponents(manyEntries[:5], 0, false, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, customIDDictAddPrefix},
+		},
+		{
+			name:      "dict list member readonly",
+			comps:     buildDictListComponents(manyEntries[:5], 0, false, false, ""),
 			wantTypes: []string{`"type":24`},
 		},
 		{
 			name:      "dict list 25 entries page 1",
-			comps:     buildDictListComponents(manyEntries, 1, true, ""),
+			comps:     buildDictListComponents(manyEntries, 1, true, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 		},
 		{
 			name:      "settings card admin",
-			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts),
+			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0),
 			wantTypes: []string{`"type":11`, `"size":4`},
 		},
 		{
 			name:      "settings card readonly no avatar",
-			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", "", false, "", voiceOpts),
+			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0),
 			noSection: true,
 		},
 		{
 			name:      "disconnected panel",
 			comps:     buildDisconnectedPanelComponents(avatar),
 			wantTypes: []string{`"type":11`},
+		},
+		{
+			name: "telemetry card current with avatar",
+			comps: buildTelemetryCardComponents(speech.TelemetryResponse{
+				Timestamp: "2026-12-21T00:00:00Z",
+				Runtime: speech.TelemetryRuntimeSnapshot{
+					Residency:   speech.ResidencySnapshot{ActiveVCs: 1, Tier: "eco", RecentVVMs: 2, SingleEngineActive: true, Policy: speech.VoicevoxPoolPolicy{MaxSlots: 2, MaxRSSMB: 440}},
+					ParentRSSMB: 85.2,
+				},
+			}, telemetryWindowCurrent, avatar),
+			wantTypes: []string{`"type":24`, `"type":11`, customIDTelemetryWindowCurrent, customIDTelemetryRefreshPrefix + telemetryWindowCurrent},
+		},
+		{
+			name:      "telemetry card 24h without avatar",
+			comps:     buildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, telemetryWindow24h, ""),
+			wantTypes: []string{`"type":24`, customIDTelemetryWindow24h},
+			noSection: true,
+		},
+		{
+			name:      "telemetry card 7d with avatar",
+			comps:     buildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, telemetryWindow7d, avatar),
+			wantTypes: []string{`"type":24`, `"type":11`, customIDTelemetryWindow7d},
 		},
 	}
 
@@ -297,6 +390,11 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 			if tc.noSection && strings.Contains(s, `"type":9`) {
 				t.Fatalf("expected no Section component when avatar is empty, got %s", s)
 			}
+			for _, forbidden := range []string{"/usr/share/licenses/", "$0", "voicevox-go", "ManageGuild", "RE2", "%v"} {
+				if strings.Contains(s, forbidden) {
+					t.Fatalf("component JSON contains forbidden token %q: %s", forbidden, s)
+				}
+			}
 		})
 	}
 
@@ -304,7 +402,8 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 		buildVoiceEditModal(req, "global"),
 		buildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild"),
 		buildSettingsEditModal(cfg),
-		buildDictAddModal(0),
+		buildDictAddModal(0, true),
+		buildDictAddModal(0, false),
 		buildDictRemoveModal(0),
 	}
 	for _, m := range modals {
@@ -376,7 +475,7 @@ func TestParseVoiceSelectionAndValidationAndAutocomplete(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{}, st, nil, guildguard.New(nil, nil), nil)
 
 	// PR7-H2: Unsynced catalog allows numeric fallback; synced catalog rejects unknown IDs.
 	if _, id, _, err := b.parseVoiceSelection(speech.ProviderVoicevox, "99999"); err != nil || id != 99999 {
@@ -468,7 +567,7 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxURL: srv.URL}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
 	guildID := snowflake.ID(100)
@@ -563,7 +662,7 @@ func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Unix(1750000000, 0).UTC()
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, guildguard.New(nil, nil), nil)
 	b.nowFn = func() time.Time { return now }
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
@@ -635,7 +734,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	defer st.Close(ctx)
 
 	now := time.Unix(1750000000, 0).UTC()
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, nil, guildguard.New(nil, nil), nil)
 	b.nowFn = func() time.Time { return now }
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
@@ -655,7 +754,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	}
 
 	// Fresh Bot simulates restart; auto-reconnect skips if VC is empty and consumes row atomically.
-	b2 := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, guildguard.New(nil, nil), nil)
+	b2 := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, nil, guildguard.New(nil, nil), nil)
 	b2.nowFn = func() time.Time { return now.Add(30 * time.Second) }
 	b2.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
@@ -728,7 +827,7 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 		VoicevoxBin:       os.Args[0],
 		VoicevoxVVMTier:   "commercial",
 		VoicevoxStopGrace: 100 * time.Millisecond,
-	}, st, guildguard.New(nil, nil), nil)
+	}, st, nil, guildguard.New(nil, nil), nil)
 
 	fp, err := b.VoicevoxSupervisor().BinaryFingerprint()
 	if err != nil {
@@ -792,7 +891,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -899,7 +998,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1002,7 +1101,7 @@ func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
 	}
 	defer func() { _ = st.Close(context.Background()) }()
 
-	b := NewBot(Config{VoicevoxURL: srv.URL}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxURL: srv.URL}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	ready := make(chan error, 1)
 	if err := b.pipeline.Join(context.Background(), 100, 200, 300, map[snowflake.ID]struct{}{1: {}}, func(err error) { ready <- err }); err != nil {
@@ -1032,7 +1131,7 @@ func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
 	}
 	defer func() { _ = st.Close(ctx) }()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1109,7 +1208,7 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, guildguard.New(nil, nil), nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	voiceID, styleID, label, err := b.parseVoiceSelection(speech.ProviderChibi, "mio")
@@ -1175,7 +1274,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, guildguard.New(nil, nil), nil)
+	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, guildguard.New(nil, nil), nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	voiceOpts := b.buildVoiceSelectOptions(speech.ProviderChibi, "yamato", 0)
@@ -1192,7 +1291,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
 	}
 
-	helpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png")
+	helpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
 	helpRaw, err := json.Marshal(helpMsg.Components)
 	if err != nil {
 		t.Fatalf("marshal help: %v", err)
@@ -1233,17 +1332,17 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}{
 		{
 			name:  "voice card chibi",
-			comps: buildVoiceCardComponents(req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts),
+			comps: buildVoiceCardComponents(req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0),
 			must:  []string{"Chibi-TTS", customIDVoiceSelectProvider, customIDVoiceSelect},
 		},
 		{
 			name:  "settings card chibi admin",
-			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts),
+			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0),
 			must:  []string{"Chibi-TTS", customIDSettingsSelectProvider, customIDSettingsSelectVoice},
 		},
 		{
 			name:  "settings card chibi readonly",
-			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts),
+			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0),
 			must:  []string{"Chibi-TTS"},
 		},
 	}
@@ -1279,8 +1378,8 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal voice modal: %v", err)
 	}
-	if !strings.Contains(string(voiceModalRaw), "-6.0〜+6.0") {
-		t.Fatalf("expected Chibi pitch hint in voice modal: %s", string(voiceModalRaw))
+	if !strings.Contains(string(voiceModalRaw), "-5.0〜+5.0") {
+		t.Fatalf("expected unified pitch hint in voice modal: %s", string(voiceModalRaw))
 	}
 	if strings.Contains(string(voiceModalRaw), `"custom_id":"alpha"`) {
 		t.Fatalf("Chibi voice modal must not include alpha field: %s", string(voiceModalRaw))
@@ -1347,7 +1446,7 @@ func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
 		VoicevoxURL:    srv.URL,
 		ChibiModelsDir: t.TempDir(),
 		ChibiStopGrace: 50 * time.Millisecond,
-	}, st, guildguard.New(nil, nil), nil)
+	}, st, nil, guildguard.New(nil, nil), nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1488,7 +1587,7 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 		ChibiModelsDir:       t.TempDir(),
 		SingleEngineMode:     true,
 		SingleEngineCooldown: 50 * time.Millisecond,
-	}, st, guildguard.New(nil, nil), nil)
+	}, st, nil, guildguard.New(nil, nil), nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	if err := b.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
@@ -1514,7 +1613,7 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 		ChibiModelsDir:       t.TempDir(),
 		SingleEngineMode:     false,
 		SingleEngineCooldown: 10 * time.Millisecond,
-	}, st, guildguard.New(nil, nil), nil)
+	}, st, nil, guildguard.New(nil, nil), nil)
 	defer func() { _ = bOff.Shutdown(ctx) }()
 
 	if err := bOff.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
@@ -1696,7 +1795,7 @@ func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
 		ChibiModelsDir:       t.TempDir(),
 		SingleEngineMode:     true,
 		SingleEngineCooldown: 10 * time.Millisecond,
-	}, st, guildguard.New(nil, nil), nil)
+	}, st, nil, guildguard.New(nil, nil), nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	if err := b.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
@@ -1724,5 +1823,224 @@ func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
 	b.Pipeline().Leave(ctx, snowflake.ID(2))
 	if !b.Residency().ShouldEnforceSingleEngine() {
 		t.Fatal("expected single-engine re-enabled after dropping back to 1 guild via Leave")
+	}
+}
+
+func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	// Empty query returns balanced mix across all 3 engines capped at 25.
+	emptyChoices := b.searchCrossEngineVoices("", 25)
+	if len(emptyChoices) == 0 || len(emptyChoices) > 25 {
+		t.Fatalf("unexpected empty choice count: %d", len(emptyChoices))
+	}
+	var sawOJT, sawChibi, sawVV bool
+	for _, c := range emptyChoices {
+		cs := c.(discord.AutocompleteChoiceString)
+		switch {
+		case strings.HasPrefix(cs.Value, "openjtalk:"):
+			sawOJT = true
+		case strings.HasPrefix(cs.Value, "chibi:"):
+			sawChibi = true
+		case strings.HasPrefix(cs.Value, "voicevox:"):
+			sawVV = true
+		}
+	}
+	if !sawOJT || !sawChibi || !sawVV {
+		t.Fatalf("expected all 3 engines in empty autocomplete choices: ojt=%v chibi=%v vv=%v", sawOJT, sawChibi, sawVV)
+	}
+
+	// Query matching across engines.
+	vvChoices := b.searchCrossEngineVoices("ずんだもん", 25)
+	if len(vvChoices) == 0 {
+		t.Fatal("expected zundamon matches")
+	}
+	if !strings.HasPrefix(vvChoices[0].(discord.AutocompleteChoiceString).Value, "voicevox:") {
+		t.Fatalf("unexpected first zundamon match: %+v", vvChoices[0])
+	}
+
+	// Parse prefixed, display-name, and speaker-name inputs.
+	prov, vID, sID, _, err := b.parseCrossEngineVoiceSelection("chibi:yamato")
+	if err != nil || prov != speech.ProviderChibi || vID != "yamato" {
+		t.Fatalf("parse chibi:yamato failed: prov=%s vID=%s err=%v", prov, vID, err)
+	}
+	prov, _, sID, _, err = b.parseCrossEngineVoiceSelection("ずんだもん")
+	if err != nil || prov != speech.ProviderVoicevox || sID != 3 {
+		t.Fatalf("parse speaker name failed: prov=%s sID=%d err=%v", prov, sID, err)
+	}
+
+	// Patch preserves speed & converts pitch across engines.
+	alpha := 0.52
+	if err := st.UpsertTTSUserPref(ctx, store.TTSUserPref{
+		GuildID: "", UserID: "u-patch", Provider: speech.ProviderOpenJTalk,
+		VoiceID: "mei_normal", SpeedScale: 1.35, PitchScale: 6.0, AlphaScale: &alpha,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newVoice := "chibi:yamato"
+	updated, _, src, notice, err := b.patchUserVoice(ctx, "g-patch", "u-patch", &newVoice, nil)
+	if err != nil {
+		t.Fatalf("patchUserVoice voice only: %v", err)
+	}
+	if updated.Provider != speech.ProviderChibi || updated.VoiceID != "yamato" || updated.SpeedScale != 1.35 || updated.PitchScale != 3.0 || updated.AlphaScale != nil {
+		t.Fatalf("unexpected patched request: %+v src=%s notice=%s", updated, src, notice)
+	}
+
+	// Patch speed only preserves voice and pitch.
+	newSpeed := 1.55
+	updated2, _, _, _, err := b.patchUserVoice(ctx, "g-patch", "u-patch", nil, &newSpeed)
+	if err != nil {
+		t.Fatalf("patchUserVoice speed only: %v", err)
+	}
+	if updated2.Provider != speech.ProviderChibi || updated2.VoiceID != "yamato" || updated2.SpeedScale != 1.55 || updated2.PitchScale != 3.0 {
+		t.Fatalf("unexpected speed-only patched request: %+v", updated2)
+	}
+}
+
+func TestDictMemberPermissionsAndAutocomplete(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{}, st, nil, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	plain, err := b.saveDictEntry(ctx, "g-dict", "u1", "VRChat", "ブイアールチャット", false, 100)
+	if err != nil {
+		t.Fatalf("save plain dict entry: %v", err)
+	}
+	regexEnt, err := b.saveDictEntry(ctx, "g-dict", "admin", `w{3,}`, "わらわら", true, 200)
+	if err != nil {
+		t.Fatalf("save regex dict entry: %v", err)
+	}
+	entries, err := st.ListTTSDictEntries(ctx, "g-dict")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular member can remove plain word by name or ID.
+	if got, errMsg := b.resolveDictRemovalTarget(entries, "VRChat", false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
+		t.Fatalf("member remove plain by word failed: got=%+v errMsg=%q", got, errMsg)
+	}
+	if got, errMsg := b.resolveDictRemovalTarget(entries, fmt.Sprintf("#%d", plain.EntryID), false); errMsg != "" || got == nil || got.EntryID != plain.EntryID {
+		t.Fatalf("member remove plain by #id failed: got=%+v errMsg=%q", got, errMsg)
+	}
+	// Regular member CANNOT remove regex rule.
+	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, false); got != nil || errMsg != errMsgDictRegexPerm {
+		t.Fatalf("expected member regex delete rejected, got=%+v errMsg=%q", got, errMsg)
+	}
+	if got, errMsg := b.resolveDictRemovalTarget(entries, strconv.FormatInt(regexEnt.EntryID, 10), false); got != nil || errMsg != errMsgDictRegexPerm {
+		t.Fatalf("expected member regex delete by ID rejected, got=%+v errMsg=%q", got, errMsg)
+	}
+	// Admin CAN remove regex rule.
+	if got, errMsg := b.resolveDictRemovalTarget(entries, regexEnt.Pattern, true); errMsg != "" || got == nil || got.EntryID != regexEnt.EntryID {
+		t.Fatalf("expected admin regex delete allowed, got=%+v errMsg=%q", got, errMsg)
+	}
+}
+
+func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
+	for _, ignored := range []string{"", "   ", "/join", ";muted note", "；全角ミュート"} {
+		if !shouldIgnoreTTSMessage(ignored) {
+			t.Fatalf("expected %q to be ignored", ignored)
+		}
+	}
+	for _, spoken := range []string{"こんにちは", "1+1=2"} {
+		if shouldIgnoreTTSMessage(spoken) {
+			t.Fatalf("expected %q to be spoken", spoken)
+		}
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	guildID := snowflake.ID(800)
+	vcID := snowflake.ID(801)
+	tcID := snowflake.ID(802)
+	inVCUser := snowflake.ID(10)
+	outsideUser := snowflake.ID(20)
+
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, guildguard.New([]snowflake.ID{guildID}, nil), nil)
+	b.Pipeline().SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID: guildID.String(), DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
+		SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true, ReadVCMembersOnly: true, AllowMemberDict: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan error, 1)
+	if err := b.Pipeline().Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{inVCUser: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatal(err)
+	}
+	<-ready
+
+	if b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, ";secret") {
+		t.Fatal("expected semicolon-prefixed message ignored")
+	}
+	if b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, "；全角") {
+		t.Fatal("expected fullwidth semicolon-prefixed message ignored")
+	}
+	if b.handleIncomingGuildMessage(guildID, tcID, outsideUser, false, false, "hello") {
+		t.Fatal("expected non-VC member message skipped when ReadVCMembersOnly is true")
+	}
+	if !b.handleIncomingGuildMessage(guildID, tcID, inVCUser, false, false, "hello") {
+		t.Fatal("expected VC member message accepted")
+	}
+}
+
+func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	az := authz.NewAuthorizer(st, []snowflake.ID{100}, nil)
+	az.SyncApplication(&discord.Application{
+		Owner: &discord.User{ID: 101},
+	})
+
+	b := NewBot(Config{
+		OwnerGuildID:      1129636085207683092,
+		VoicevoxMode:      speech.VoicevoxModeEmbedded,
+		VoicevoxBin:       "/nonexistent/voicevox-go",
+		VoicevoxStopGrace: 50 * time.Millisecond,
+	}, st, az, guildguard.New([]snowflake.ID{1129636085207683092}, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	if !b.isOwner(100) || !b.isOwner(101) {
+		t.Fatal("expected static and synced application owners to pass isOwner")
+	}
+	if b.isOwner(999) {
+		t.Fatal("expected non-owner rejected by isOwner")
+	}
+
+	snap, err := b.SampleAndTelemetrySnapshot(ctx)
+	if err != nil {
+		t.Fatalf("SampleAndTelemetrySnapshot failed: %v", err)
+	}
+	if snap.Runtime.VoicevoxRunning || snap.Runtime.OJTRunning {
+		t.Fatalf("telemetry sampling must never wake sleeping workers: %+v", snap.Runtime)
+	}
+	if snap.Runtime.Residency.Tier != speech.TierSleep.String() {
+		t.Fatalf("expected sleep tier, got %q", snap.Runtime.Residency.Tier)
 	}
 }

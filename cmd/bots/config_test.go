@@ -124,3 +124,34 @@ func TestLoadConfigVoicevoxValidationErrors(t *testing.T) {
 		t.Fatal("expected non-positive VOICEVOX_MAX_RSS_MB error")
 	}
 }
+
+func TestLoadConfigOwnerGuildID(t *testing.T) {
+	t.Setenv("VOICEVOX_MODE", "embedded")
+	t.Setenv("VOICEVOX_VVM_TIER", "commercial")
+	t.Setenv("VOICEVOX_IDLE_TTL", "")
+	t.Setenv("VOICEVOX_STOP_GRACE", "")
+	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
+
+	t.Setenv("OWNER_GUILD_ID", "")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig empty OWNER_GUILD_ID: %v", err)
+	}
+	if cfg.OwnerGuildID != 0 {
+		t.Fatalf("expected OwnerGuildID=0 when unset, got %d", cfg.OwnerGuildID)
+	}
+
+	t.Setenv("OWNER_GUILD_ID", "1129636085207683092")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig valid OWNER_GUILD_ID: %v", err)
+	}
+	if cfg.OwnerGuildID.String() != "1129636085207683092" {
+		t.Fatalf("unexpected OwnerGuildID: %s", cfg.OwnerGuildID.String())
+	}
+
+	t.Setenv("OWNER_GUILD_ID", "not-a-snowflake")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected invalid OWNER_GUILD_ID error")
+	}
+}

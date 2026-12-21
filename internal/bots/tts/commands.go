@@ -11,6 +11,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
@@ -21,11 +22,15 @@ import (
 const (
 	errMsgGuildOnly         = "このボットは許可されたサーバー内でのみ利用できます。"
 	errMsgManageRequired    = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
+	errMsgOwnerOnly         = "⛔ このコマンドはアプリケーションオーナー専用です。"
+	errMsgOwnerGuildOnly    = "⛔ このコマンドは管理サーバー専用です。"
 	errMsgDictPerm          = "⛔ 辞書の編集には「サーバー管理」権限が必要です。"
+	errMsgDictRegexPerm     = "⛔ 正規表現ルールの削除には「サーバー管理」権限が必要です。"
 	errMsgGenericLoad       = "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericSave       = "❌ 設定の保存に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericDelete     = "❌ 削除に失敗しました。時間をおいて再度お試しください。"
 	errMsgGenericList       = "❌ 一覧の取得に失敗しました。時間をおいて再度お試しください。"
+	errMsgGenericTelemetry  = "❌ 稼働状況の取得に失敗しました。時間をおいて再度お試しください。"
 	errMsgNotConnected      = "現在ボイスチャンネルに接続していません。"
 	errMsgVCControlRequired = "⛔ この操作は同じボイスチャンネルに参加しているメンバー、またはサーバー管理権限を持つメンバーのみ実行できます。"
 )
@@ -34,18 +39,37 @@ func (b *Bot) canControlActiveVC(guildID, userID snowflake.ID, member *discord.R
 	return hasManageGuild(member) || b.pipeline.IsMemberInVC(guildID, userID)
 }
 
-func buildSlashCommands() []discord.ApplicationCommandCreate {
+func buildTelemetryCommand() discord.SlashCommandCreate {
+	return discord.SlashCommandCreate{
+		Name:                     "telemetry",
+		Description:              "TTS の稼働状況・メモリ・集計統計を表示（オーナー専用）",
+		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageGuild),
+		Options: []discord.ApplicationCommandOption{
+			discord.ApplicationCommandOptionString{
+				Name:        "window",
+				Description: "表示する集計期間（既定: 現在ウィンドウ）",
+				Required:    false,
+				Choices: []discord.ApplicationCommandOptionChoiceString{
+					{Name: "現在ウィンドウ", Value: telemetryWindowCurrent},
+					{Name: "過去24時間", Value: telemetryWindow24h},
+					{Name: "過去7日間", Value: telemetryWindow7d},
+				},
+			},
+		},
+	}
+}
+
+func buildOwnerSlashCommands() []discord.ApplicationCommandCreate {
+	return guildguard.EnforceGuildOnlyCommands([]discord.ApplicationCommandCreate{
+		buildTelemetryCommand(),
+	})
+}
+
+func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreate {
 	minSpeed := speech.MinSpeedScale
 	maxSpeed := speech.MaxSpeedScale
-	minPitch := speech.MinOpenJTalkPitch
-	maxPitch := speech.MaxOpenJTalkPitch
-	minAlpha := speech.MinOpenJTalkAlpha
-	maxAlpha := speech.MaxOpenJTalkAlpha
 	minVolume := speech.MinVolumePercent
 	maxVolume := speech.MaxVolumePercent
-	minPriority := 0
-	maxPriority := 1000
-	minDictID := 1
 
 	providerChoices := []discord.ApplicationCommandOptionChoiceString{
 		{Name: "Open JTalk", Value: speech.ProviderOpenJTalk},
@@ -72,105 +96,31 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 		},
 		discord.SlashCommandCreate{
 			Name:        "skip",
-			Description: "現在再生中・待機中の読み上げをスキップ",
-		},
-		discord.SlashCommandCreate{
-			Name:        "speed",
-			Description: "サーバー既定の読み上げ速度を変更（0.50〜2.00）",
+			Description: "読み上げをスキップ（既定: 現在の1件のみ）",
 			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionFloat{
-					Name:        "rate",
-					Description: "読み上げ速度（0.50〜2.00、標準: 1.00）",
-					Required:    true,
-					MinValue:    &minSpeed,
-					MaxValue:    &maxSpeed,
-				},
-			},
-		},
-		discord.SlashCommandCreate{
-			Name:        "volume",
-			Description: "読み上げ音量を変更",
-			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionInt{
-					Name:        "percent",
-					Description: "音量（10〜200%、標準: 100%）",
-					Required:    true,
-					MinValue:    &minVolume,
-					MaxValue:    &maxVolume,
+				discord.ApplicationCommandOptionBool{
+					Name:        "all",
+					Description: "待機中の読み上げもすべて消去する（既定: オフ）",
+					Required:    false,
 				},
 			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "voice",
-			Description: "自分の読み上げボイス設定を管理",
+			Description: "自分の声・速度を確認・変更（引数なしで設定カードを表示）",
 			Options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "set",
-					Description: "自分の声を設定",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{
-							Name:        "provider",
-							Description: "読み上げエンジン",
-							Required:    true,
-							Choices:     providerChoices,
-						},
-						discord.ApplicationCommandOptionString{
-							Name:         "voice",
-							Description:  "声種 / スタイル",
-							Required:     true,
-							Autocomplete: true,
-						},
-						discord.ApplicationCommandOptionFloat{
-							Name:        "speed",
-							Description: "読み上げ速度（0.50〜2.00、標準: 1.00）",
-							Required:    false,
-							MinValue:    &minSpeed,
-							MaxValue:    &maxSpeed,
-						},
-						discord.ApplicationCommandOptionFloat{
-							Name:        "pitch",
-							Description: "声の高さ（Open JTalk: -12〜+12 / Chibi-TTS: -6〜+6 / VOICEVOX: -0.15〜+0.15）",
-							Required:    false,
-							MinValue:    &minPitch,
-							MaxValue:    &maxPitch,
-						},
-						discord.ApplicationCommandOptionFloat{
-							Name:        "alpha",
-							Description: "声質・声の太さ（Open JTalk 専用: 0.40〜0.70）",
-							Required:    false,
-							MinValue:    &minAlpha,
-							MaxValue:    &maxAlpha,
-						},
-						discord.ApplicationCommandOptionString{
-							Name:        "scope",
-							Description: "設定の適用範囲（既定: 全サーバー共通）",
-							Required:    false,
-							Choices: []discord.ApplicationCommandOptionChoiceString{
-								{Name: "全サーバー共通", Value: "global"},
-								{Name: "このサーバー限定", Value: "guild"},
-							},
-						},
-					},
+				discord.ApplicationCommandOptionString{
+					Name:         "voice",
+					Description:  "声・キャラクターを検索して変更（全エンジン横断検索）",
+					Required:     false,
+					Autocomplete: true,
 				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "reset",
-					Description: "自分のボイス設定をサーバー既定に戻す",
-					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionString{
-							Name:        "scope",
-							Description: "リセット対象（既定: すべて）",
-							Required:    false,
-							Choices: []discord.ApplicationCommandOptionChoiceString{
-								{Name: "すべて（サーバー限定＋全サーバー共通）", Value: "all"},
-								{Name: "このサーバー限定のみ", Value: "guild"},
-								{Name: "全サーバー共通のみ", Value: "global"},
-							},
-						},
-					},
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "show",
-					Description: "自分のボイス設定を確認・編集",
+				discord.ApplicationCommandOptionFloat{
+					Name:        "speed",
+					Description: "自分の読み上げ速度（0.50〜2.00、標準: 1.00）",
+					Required:    false,
+					MinValue:    &minSpeed,
+					MaxValue:    &maxSpeed,
 				},
 			},
 		},
@@ -179,54 +129,43 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 			Description: "サーバー別の読み替え辞書を管理",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
+					Name:        "list",
+					Description: "このサーバーの読み替え辞書一覧を表示",
+				},
+				discord.ApplicationCommandOptionSubCommand{
 					Name:        "add",
-					Description: "読み替えルールを追加・更新（サーバー管理権限が必要）",
+					Description: "単語の読み方を追加・更新",
 					Options: []discord.ApplicationCommandOption{
 						discord.ApplicationCommandOptionString{
-							Name:        "pattern",
-							Description: "読み替え前の単語（または正規表現）",
+							Name:        "word",
+							Description: "読み替え前の単語",
 							Required:    true,
 						},
 						discord.ApplicationCommandOptionString{
-							Name:        "replacement",
+							Name:        "reading",
 							Description: "読み方（ひらがな・カタカナ推奨）",
 							Required:    true,
-						},
-						discord.ApplicationCommandOptionBool{
-							Name:        "is_regex",
-							Description: "正規表現として扱う（既定: オフ）",
-							Required:    false,
-						},
-						discord.ApplicationCommandOptionInt{
-							Name:        "priority",
-							Description: "優先度（大きいほど先に適用、0〜1000、既定: 100）",
-							Required:    false,
-							MinValue:    &minPriority,
-							MaxValue:    &maxPriority,
 						},
 					},
 				},
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "remove",
-					Description: "辞書エントリを ID 指定で削除（サーバー管理権限が必要）",
+					Description: "登録済みの単語を辞書から削除",
 					Options: []discord.ApplicationCommandOption{
-						discord.ApplicationCommandOptionInt{
-							Name:        "id",
-							Description: "削除するエントリ ID（/dict list で確認）",
-							Required:    true,
-							MinValue:    &minDictID,
+						discord.ApplicationCommandOptionString{
+							Name:         "word",
+							Description:  "削除する単語を選択（検索可能）",
+							Required:     true,
+							Autocomplete: true,
 						},
 					},
-				},
-				discord.ApplicationCommandOptionSubCommand{
-					Name:        "list",
-					Description: "このサーバーの読み替え辞書一覧を表示",
 				},
 			},
 		},
 		discord.SlashCommandCreate{
-			Name:        "settings",
-			Description: "サーバーの既定設定を確認・変更（サーバー管理権限が必要）",
+			Name:                     "settings",
+			Description:              "サーバーの既定設定を確認・変更（サーバー管理権限が必要）",
+			DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageGuild),
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
 					Name:        "provider",
@@ -264,12 +203,25 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 					Description: "別チャンネル指定時も VC 内チャットを併読する",
 					Required:    false,
 				},
+				discord.ApplicationCommandOptionBool{
+					Name:        "vc_members_only",
+					Description: "ボイスチャンネル参加中のメンバーの発言のみ読み上げる",
+					Required:    false,
+				},
+				discord.ApplicationCommandOptionBool{
+					Name:        "allow_member_dict",
+					Description: "一般メンバーにも通常単語の辞書追加・削除を許可する",
+					Required:    false,
+				},
 			},
 		},
 		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "使い方・コマンド一覧・ライセンス表記を表示",
 		},
+	}
+	if includeTelemetry {
+		cmds = append(cmds, buildTelemetryCommand())
 	}
 	return guildguard.EnforceGuildOnlyCommands(cmds)
 }
@@ -287,7 +239,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	switch data.CommandName() {
 	case "join":
 		b.handleJoinCommand(e, data)
-	case "leave", "skip", "speed", "volume":
+	case "leave", "skip":
 		b.handleSimpleCommand(e, data, data.CommandName())
 	case "voice":
 		b.handleVoiceCommand(e, data)
@@ -295,8 +247,10 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		b.handleDictCommand(e, data)
 	case "settings":
 		b.handleSettingsCommand(e, data)
+	case "telemetry":
+		b.handleTelemetryCommand(e, data)
 	case "help":
-		_ = e.CreateMessage(buildHelpMessage(botAvatarURL(e.Client())))
+		_ = e.CreateMessage(buildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
 	}
 }
 
@@ -399,61 +353,20 @@ func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate,
 			b.editDeferred(e, errMsgVCControlRequired)
 			return
 		}
-		if !b.pipeline.Skip(guildID) {
+		skipAll, _ := data.OptBool("all")
+		if skipAll {
+			if !b.pipeline.Skip(guildID) {
+				b.editDeferred(e, errMsgNotConnected)
+				return
+			}
+			b.editDeferred(e, "⏭️ 現在の読み上げと待機キューをすべてスキップしました。")
+			return
+		}
+		if !b.pipeline.SkipCurrent(guildID) {
 			b.editDeferred(e, errMsgNotConnected)
 			return
 		}
-		b.editDeferred(e, "⏭️ 現在の読み上げと待機キューをスキップしました。")
-
-	case "speed":
-		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, errMsgManageRequired)
-			return
-		}
-		rate := data.Float("rate")
-		if rate < speech.MinSpeedScale || rate > speech.MaxSpeedScale {
-			b.editDeferred(e, fmt.Sprintf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale))
-			return
-		}
-		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
-		if err != nil {
-			b.logger.Error("failed to get guild settings for /speed", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericLoad)
-			return
-		}
-		cfg.SpeedScale = rate
-		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
-			b.logger.Error("failed to save guild settings for /speed", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericSave)
-			return
-		}
-		b.invalidateGuildSettings(guildID.String())
-		b.editDeferred(e, fmt.Sprintf("✅ サーバー既定の読み上げ速度を `%.2fx` に設定しました（個人ボイス設定があるユーザーはそちらが優先されます）。", rate))
-
-	case "volume":
-		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, errMsgManageRequired)
-			return
-		}
-		percent := data.Int("percent")
-		if percent < speech.MinVolumePercent || percent > speech.MaxVolumePercent {
-			b.editDeferred(e, fmt.Sprintf("⚠️ 音量は `%d` 〜 `%d`%% の範囲で指定してください。", speech.MinVolumePercent, speech.MaxVolumePercent))
-			return
-		}
-		cfg, err := b.store.GetTTSGuildSettings(ctx, guildID.String())
-		if err != nil {
-			b.logger.Error("failed to get guild settings for /volume", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericLoad)
-			return
-		}
-		cfg.VolumePercent = percent
-		if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
-			b.logger.Error("failed to save guild settings for /volume", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericSave)
-			return
-		}
-		b.invalidateGuildSettings(guildID.String())
-		b.editDeferred(e, fmt.Sprintf("🔊 このサーバーの読み上げ音量を `%d%%` に設定しました（標準: 100%%）。", percent))
+		b.editDeferred(e, "⏭️ 現在再生中の読み上げをスキップしました。")
 	}
 }
 
@@ -475,7 +388,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinVoicevoxPitch || *pitchOpt > speech.MaxVoicevoxPitch {
-				return 0, nil, fmt.Errorf("VOICEVOX の声の高さ（`pitch`）は `%.2f` 〜 `+%.2f` の範囲で指定してください（指定値: `%.2f`）。",
+				return 0, nil, fmt.Errorf("VOICEVOX の声の高さは `%.2f` 〜 `+%.2f` の範囲で指定してください（指定値: `%.2f`）。",
 					speech.MinVoicevoxPitch, speech.MaxVoicevoxPitch, *pitchOpt)
 			}
 			pitch = *pitchOpt
@@ -487,7 +400,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 		}
 		if pitchOpt != nil {
 			if *pitchOpt < speech.MinChibiPitch || *pitchOpt > speech.MaxChibiPitch {
-				return 0, nil, fmt.Errorf("Chibi-TTS の声の高さ（`pitch`）は `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
+				return 0, nil, fmt.Errorf("Chibi-TTS の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
 					speech.MinChibiPitch, speech.MaxChibiPitch, *pitchOpt)
 			}
 			pitch = *pitchOpt
@@ -497,7 +410,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 
 	if pitchOpt != nil {
 		if *pitchOpt < speech.MinOpenJTalkPitch || *pitchOpt > speech.MaxOpenJTalkPitch {
-			return 0, nil, fmt.Errorf("Open JTalk の声の高さ（`pitch`）は `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
+			return 0, nil, fmt.Errorf("Open JTalk の声の高さは `%.1f` 〜 `+%.1f` の範囲で指定してください（指定値: `%.2f`）。",
 				speech.MinOpenJTalkPitch, speech.MaxOpenJTalkPitch, *pitchOpt)
 		}
 		pitch = *pitchOpt
@@ -505,7 +418,7 @@ func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float6
 	var alphaPtr *float64
 	if alphaOpt != nil {
 		if *alphaOpt < speech.MinOpenJTalkAlpha || *alphaOpt > speech.MaxOpenJTalkAlpha {
-			return 0, nil, fmt.Errorf("Open JTalk の声質・声の太さ（`alpha`）は `%.2f` 〜 `%.2f` の範囲で指定してください（指定値: `%.3f`）。",
+			return 0, nil, fmt.Errorf("Open JTalk の声質・声の太さは `%.2f` 〜 `%.2f` の範囲で指定してください（指定値: `%.3f`）。",
 				speech.MinOpenJTalkAlpha, speech.MaxOpenJTalkAlpha, *alphaOpt)
 		}
 		v := *alphaOpt
@@ -521,110 +434,22 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	sub := ""
-	if data.SubCommandName != nil {
-		sub = *data.SubCommandName
-	}
 	guildID := e.GuildID().String()
 	userID := e.User().ID.String()
 	avatarURL := e.User().EffectiveAvatarURL()
 
-	switch sub {
-	case "set":
-		provider := data.String("provider")
-		if !isValidProvider(provider) {
-			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk / Chibi-TTS / VOICEVOX から選択してください）。")
-			return
-		}
-		voiceInput := strings.TrimSpace(data.String("voice"))
-		voiceID, styleID, voiceLabel, err := b.parseVoiceSelection(provider, voiceInput)
-		if err != nil {
-			b.editDeferred(e, "⚠️ "+err.Error())
-			return
-		}
+	var voiceOpt *string
+	if v, ok := data.OptString("voice"); ok && strings.TrimSpace(v) != "" {
+		tv := strings.TrimSpace(v)
+		voiceOpt = &tv
+	}
+	var speedOpt *float64
+	if s, ok := data.OptFloat("speed"); ok {
+		sv := s
+		speedOpt = &sv
+	}
 
-		speed := 1.0
-		if s, ok := data.OptFloat("speed"); ok {
-			if s < speech.MinSpeedScale || s > speech.MaxSpeedScale {
-				b.editDeferred(e, fmt.Sprintf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale))
-				return
-			}
-			speed = s
-		}
-		var pitchOpt, alphaOpt *float64
-		if p, ok := data.OptFloat("pitch"); ok {
-			pitchOpt = &p
-		}
-		if a, ok := data.OptFloat("alpha"); ok {
-			alphaOpt = &a
-		}
-		pitch, alphaPtr, err := validateVoiceSetParams(provider, pitchOpt, alphaOpt)
-		if err != nil {
-			b.editDeferred(e, "⚠️ "+err.Error())
-			return
-		}
-
-		scope := "global"
-		if sc, ok := data.OptString("scope"); ok && sc == "guild" {
-			scope = "guild"
-		}
-		prefGuildID := ""
-		scopeLabel := "全サーバー共通"
-		if scope == "guild" {
-			prefGuildID = guildID
-			scopeLabel = "このサーバー限定"
-		}
-
-		if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
-			GuildID:    prefGuildID,
-			UserID:     userID,
-			Provider:   provider,
-			VoiceID:    voiceID,
-			StyleID:    styleID,
-			SpeedScale: speed,
-			PitchScale: pitch,
-			AlphaScale: alphaPtr,
-		}); err != nil {
-			b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericSave)
-			return
-		}
-		b.invalidateUserPref(prefGuildID, userID)
-
-		req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
-		if err != nil {
-			b.logger.Warn("failed to reload user voice pref after save", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
-			alphaText := "既定"
-			if alphaPtr != nil {
-				alphaText = fmt.Sprintf("%.3f", *alphaPtr)
-			}
-			extra := ""
-			if provider == speech.ProviderOpenJTalk {
-				extra = fmt.Sprintf(" / 声質: `%s`", alphaText)
-			}
-			b.editDeferred(e, fmt.Sprintf(
-				"✅ ボイス設定を保存しました（%s）\nエンジン: `%s` / 声: **%s** / 速度: `%.2fx` / 声の高さ: `%.2f`%s",
-				scopeLabel, formatProviderName(provider), voiceLabel, speed, pitch, extra,
-			))
-			return
-		}
-		notice := fmt.Sprintf("✅ ボイス設定を保存しました（%s）", scopeLabel)
-		b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, notice))
-
-	case "reset":
-		scope := "all"
-		if sc, ok := data.OptString("scope"); ok && (sc == "guild" || sc == "global" || sc == "all") {
-			scope = sc
-		}
-		notice, err := b.resetUserVoicePref(ctx, guildID, userID, scope)
-		if err != nil {
-			b.logger.Error("failed to reset user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.String("scope", scope), slog.Any("err", err))
-			b.editDeferred(e, errMsgGenericDelete)
-			return
-		}
-		b.editDeferred(e, notice)
-
-	case "show":
+	if voiceOpt == nil && speedOpt == nil {
 		req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
 		if err != nil {
 			b.logger.Error("failed to load user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
@@ -632,10 +457,91 @@ func (b *Bot) handleVoiceCommand(e *events.ApplicationCommandInteractionCreate, 
 			return
 		}
 		b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, ""))
-
-	default:
-		b.editDeferred(e, "⚠️ 未対応のサブコマンドです。")
+		return
 	}
+
+	req, guildCfg, source, notice, err := b.patchUserVoice(ctx, guildID, userID, voiceOpt, speedOpt)
+	if err != nil {
+		b.editDeferred(e, err.Error())
+		return
+	}
+	b.editDeferredV2(e, b.buildVoiceCardForRequest(req, guildCfg, source, avatarURL, notice))
+}
+
+func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceOpt *string, speedOpt *float64) (speech.SynthesisRequest, store.TTSGuildSettings, string, string, error) {
+	req, origCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
+	if err != nil {
+		b.logger.Error("failed to load user voice pref for patch", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericLoad)
+	}
+
+	prefGuildID := ""
+	scopeLabel := "全サーバー共通"
+	if source == "guild_override" {
+		prefGuildID = guildID
+		scopeLabel = "このサーバー限定"
+	}
+
+	next := store.TTSUserPref{
+		GuildID:    prefGuildID,
+		UserID:     userID,
+		Provider:   req.Provider,
+		VoiceID:    req.VoiceID,
+		StyleID:    req.StyleID,
+		SpeedScale: req.SpeedScale,
+		PitchScale: req.PitchScale,
+		AlphaScale: req.AlphaScale,
+	}
+
+	var parts []string
+	if voiceOpt != nil {
+		provider, voiceID, styleID, label, parseErr := b.parseCrossEngineVoiceSelection(*voiceOpt)
+		if parseErr != nil {
+			return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("⚠️ %s", parseErr.Error())
+		}
+		if provider != req.Provider {
+			normPitch := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
+			next.PitchScale = speech.DenormalizePitchFromScale(provider, normPitch)
+			if provider != speech.ProviderOpenJTalk {
+				next.AlphaScale = nil
+			}
+		}
+		next.Provider = provider
+		next.VoiceID = voiceID
+		next.StyleID = styleID
+		parts = append(parts, fmt.Sprintf("声: **%s**（`%s`）", label, formatProviderName(provider)))
+	}
+	if speedOpt != nil {
+		if *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
+			return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale)
+		}
+		next.SpeedScale = *speedOpt
+		parts = append(parts, fmt.Sprintf("速度: `%.2fx`", next.SpeedScale))
+	}
+
+	if err := b.store.UpsertTTSUserPref(ctx, next); err != nil {
+		b.logger.Error("failed to save user voice pref", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("%s", errMsgGenericSave)
+	}
+	b.invalidateUserPref(prefGuildID, userID)
+
+	updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
+	if err != nil {
+		b.logger.Warn("failed to reload user voice pref after patch", slog.String("guild_id", guildID), slog.String("user_id", userID), slog.Any("err", err))
+		guildCfg = origCfg
+		updatedReq = speech.NormalizeRequest(speech.SynthesisRequest{
+			Provider:      next.Provider,
+			VoiceID:       next.VoiceID,
+			StyleID:       next.StyleID,
+			SpeedScale:    next.SpeedScale,
+			PitchScale:    next.PitchScale,
+			AlphaScale:    next.AlphaScale,
+			VolumePercent: origCfg.VolumePercent,
+		})
+		newSource = source
+	}
+	notice := fmt.Sprintf("✅ ボイス設定を更新しました（%s）: %s", scopeLabel, strings.Join(parts, " / "))
+	return updatedReq, guildCfg, newSource, notice, nil
 }
 
 func (b *Bot) resetUserVoicePref(ctx context.Context, guildID, userID, scope string) (string, error) {
@@ -689,7 +595,9 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 	volOpt, hasVol := data.OptInt("volume")
 	autoAssignOpt, hasAutoAssign := data.OptBool("auto_assign")
 	autoReadOpt, hasAutoRead := data.OptBool("auto_read_text_in_voice")
-	hasAnyUpdate := hasProv || hasVoice || hasSpeed || hasVol || hasAutoAssign || hasAutoRead
+	vcOnlyOpt, hasVCOnly := data.OptBool("vc_members_only")
+	allowMemberDictOpt, hasAllowMemberDict := data.OptBool("allow_member_dict")
+	hasAnyUpdate := hasProv || hasVoice || hasSpeed || hasVol || hasAutoAssign || hasAutoRead || hasVCOnly || hasAllowMemberDict
 
 	if hasAnyUpdate && !canManage {
 		b.editDeferred(e, errMsgManageRequired)
@@ -757,6 +665,12 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 	if hasAutoRead {
 		cfg.AutoReadTextInVoice = autoReadOpt
 	}
+	if hasVCOnly {
+		cfg.ReadVCMembersOnly = vcOnlyOpt
+	}
+	if hasAllowMemberDict {
+		cfg.AllowMemberDict = allowMemberDictOpt
+	}
 
 	if err := b.store.UpsertTTSGuildSettings(ctx, cfg); err != nil {
 		b.logger.Error("failed to save guild settings", slog.String("guild_id", guildID), slog.Any("err", err))
@@ -786,60 +700,82 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 	userID := e.User().ID.String()
 	canManage := hasManageGuild(e.Member())
 
+	guildCfg := b.defaultGuildSettings(guildID)
+	if b.store != nil {
+		if loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID); err == nil {
+			guildCfg = loaded
+		} else {
+			b.logger.Error("failed to load guild settings for /dict", slog.String("guild_id", guildID), slog.Any("err", err))
+			b.editDeferred(e, errMsgGenericLoad)
+			return
+		}
+	}
+	canEditDict := canManage || guildCfg.AllowMemberDict
+
 	switch sub {
 	case "add":
-		if !canManage {
+		if !canEditDict {
 			b.editDeferred(e, errMsgDictPerm)
 			return
 		}
-		pattern := data.String("pattern")
-		replacement := data.String("replacement")
-		isRegex, _ := data.OptBool("is_regex")
+		word := strings.TrimSpace(data.String("word"))
+		reading := data.String("reading")
 		priority := 100
-		if p, ok := data.OptInt("priority"); ok {
-			priority = p
-		}
-		if priority < 0 || priority > 1000 {
-			b.editDeferred(e, "⚠️ 優先度は `0` 〜 `1000` の範囲で指定してください。")
-			return
+		if existing, err := b.store.ListTTSDictEntries(ctx, guildID); err == nil {
+			for _, ent := range existing {
+				if !ent.IsRegex && ent.Pattern == word {
+					priority = ent.Priority
+					break
+				}
+			}
 		}
 
-		saved, err := b.saveDictEntry(ctx, guildID, userID, pattern, replacement, isRegex, priority)
+		saved, err := b.saveDictEntry(ctx, guildID, userID, word, reading, false, priority)
 		if err != nil {
 			b.editDeferred(e, err.Error())
 			return
 		}
-
-		kind := "単語"
-		if saved.IsRegex {
-			kind = "正規表現"
-		}
 		b.editDeferred(e, fmt.Sprintf(
-			"✅ 辞書に登録しました（ID: `#%d` / %s / 優先度 `%d`）\n`%s` → `%s`",
-			saved.EntryID, kind, saved.Priority, saved.Pattern, saved.Replacement,
+			"✅ 辞書に登録しました（ID: `#%d`）\n`%s` → `%s`",
+			saved.EntryID, saved.Pattern, saved.Replacement,
 		))
 
 	case "remove":
-		if !canManage {
+		if !canEditDict {
 			b.editDeferred(e, errMsgDictPerm)
 			return
 		}
-		id := int64(data.Int("id"))
-		removed, found, err := b.removeDictEntry(ctx, guildID, id)
+		rawTarget := strings.TrimSpace(data.String("word"))
+		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
 		if err != nil {
-			b.logger.Error("failed to delete dict entry", slog.String("guild_id", guildID), slog.Int64("entry_id", id), slog.Any("err", err))
+			b.logger.Error("failed to list dict entries for remove", slog.String("guild_id", guildID), slog.Any("err", err))
+			b.editDeferred(e, errMsgGenericList)
+			return
+		}
+		target, errMsg := b.resolveDictRemovalTarget(entries, rawTarget, canManage)
+		if errMsg != "" {
+			b.editDeferred(e, errMsg)
+			return
+		}
+		if target == nil {
+			b.editDeferred(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
+			return
+		}
+		removed, found, err := b.removeDictEntry(ctx, guildID, target.EntryID)
+		if err != nil {
+			b.logger.Error("failed to delete dict entry", slog.String("guild_id", guildID), slog.Int64("entry_id", target.EntryID), slog.Any("err", err))
 			b.editDeferred(e, errMsgGenericDelete)
 			return
 		}
 		if !found {
-			b.editDeferred(e, fmt.Sprintf("⚠️ ID `%d` の辞書エントリは見つかりませんでした。", id))
+			b.editDeferred(e, fmt.Sprintf("⚠️ 該当する辞書エントリが見つかりませんでした: `%s`", rawTarget))
 			return
 		}
 		if removed != nil {
 			b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d`（`%s` → `%s`）を削除しました。", removed.EntryID, removed.Pattern, removed.Replacement))
 			return
 		}
-		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d` を削除しました。", id))
+		b.editDeferred(e, fmt.Sprintf("🗑️ 辞書エントリ `#%d` を削除しました。", target.EntryID))
 
 	case "list":
 		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
@@ -848,11 +784,82 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, errMsgGenericList)
 			return
 		}
-		b.editDeferredV2(e, buildDictListComponents(entries, 0, canManage, ""))
+		b.editDeferredV2(e, buildDictListComponents(entries, 0, canManage, guildCfg.AllowMemberDict, ""))
 
 	default:
 		b.editDeferred(e, "⚠️ 未対応のサブコマンドです。")
 	}
+}
+
+func (b *Bot) resolveDictRemovalTarget(entries []store.TTSDictEntry, raw string, canManage bool) (*store.TTSDictEntry, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "⚠️ 削除する単語または ID を指定してください。"
+	}
+	idCandidate := strings.TrimPrefix(trimmed, "#")
+	if id, err := strconv.ParseInt(idCandidate, 10, 64); err == nil && id >= 1 {
+		for i := range entries {
+			if entries[i].EntryID == id {
+				if entries[i].IsRegex && !canManage {
+					return nil, errMsgDictRegexPerm
+				}
+				cp := entries[i]
+				return &cp, ""
+			}
+		}
+	}
+
+	var plainMatch *store.TTSDictEntry
+	var regexMatch *store.TTSDictEntry
+	for i := range entries {
+		if entries[i].Pattern == trimmed {
+			if !entries[i].IsRegex && plainMatch == nil {
+				cp := entries[i]
+				plainMatch = &cp
+			} else if entries[i].IsRegex && regexMatch == nil {
+				cp := entries[i]
+				regexMatch = &cp
+			}
+		}
+	}
+	if plainMatch != nil {
+		return plainMatch, ""
+	}
+	if regexMatch != nil {
+		if !canManage {
+			return nil, errMsgDictRegexPerm
+		}
+		return regexMatch, ""
+	}
+	return nil, ""
+}
+
+func (b *Bot) handleTelemetryCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
+	if !b.isOwner(e.User().ID) {
+		b.replyEphemeral(e, errMsgOwnerOnly)
+		return
+	}
+	if b.cfg.OwnerGuildID != 0 && *e.GuildID() != b.cfg.OwnerGuildID {
+		b.replyEphemeral(e, errMsgOwnerGuildOnly)
+		return
+	}
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	window := telemetryWindowCurrent
+	if w, ok := data.OptString("window"); ok {
+		window = normalizeTelemetryWindow(w)
+	}
+	snap, err := b.SampleAndTelemetrySnapshot(ctx)
+	if err != nil {
+		b.logger.Error("failed to load telemetry snapshot", slog.Any("err", err))
+		b.editDeferred(e, errMsgGenericTelemetry)
+		return
+	}
+	b.editDeferredV2(e, buildTelemetryCardComponents(snap, window, botAvatarURL(e.Client())))
 }
 
 func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.TTSDictEntry, error) {
@@ -936,61 +943,277 @@ func (b *Bot) resolveAutocompleteProvider(ctx context.Context, guildID, userID, 
 	return speech.ProviderOpenJTalk
 }
 
+func encodeCrossEngineVoiceValue(provider, voiceID string, styleID int) string {
+	if provider == speech.ProviderVoicevox {
+		return fmt.Sprintf("%s:%d", speech.ProviderVoicevox, styleID)
+	}
+	return fmt.Sprintf("%s:%s", provider, voiceID)
+}
+
+func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.AutocompleteChoice {
+	if limit <= 0 || limit > 25 {
+		limit = 25
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	type scoredChoice struct {
+		score  int
+		choice discord.AutocompleteChoiceString
+	}
+
+	if q == "" {
+		out := make([]discord.AutocompleteChoice, 0, limit)
+		groups := b.catalog.Speakers()
+		vvLimit := min(13, len(groups))
+		for i := 0; i < vvLimit && len(out) < limit; i++ {
+			st := groups[i].PreferredStyle()
+			out = append(out, discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", st.DisplayName(), formatProviderName(speech.ProviderVoicevox))),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
+			})
+		}
+		for _, v := range speech.ChibiVoices() {
+			if len(out) >= limit {
+				break
+			}
+			out = append(out, discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, formatProviderName(speech.ProviderChibi))),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
+			})
+		}
+		for _, v := range speech.OpenJTalkVoices() {
+			if len(out) >= limit {
+				break
+			}
+			out = append(out, discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, formatProviderName(speech.ProviderOpenJTalk))),
+				Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
+			})
+		}
+		return out
+	}
+
+	var prefixMatches []scoredChoice
+	var otherMatches []scoredChoice
+
+	addMatch := func(displayName, idStr, provider, value string) {
+		provLabel := formatProviderName(provider)
+		hayName := strings.ToLower(displayName)
+		hayID := strings.ToLower(idStr)
+		hayProv := strings.ToLower(provLabel)
+		hayProvRaw := strings.ToLower(provider)
+		if !strings.Contains(hayName, q) && !strings.Contains(hayID, q) && !strings.Contains(hayProv, q) && !strings.Contains(hayProvRaw, q) {
+			return
+		}
+		item := scoredChoice{
+			choice: discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", displayName, provLabel)),
+				Value: value,
+			},
+		}
+		if strings.HasPrefix(hayName, q) || strings.HasPrefix(hayID, q) {
+			prefixMatches = append(prefixMatches, item)
+		} else {
+			otherMatches = append(otherMatches, item)
+		}
+	}
+
+	for _, st := range b.catalog.All() {
+		addMatch(st.DisplayName(), strconv.Itoa(st.ID), speech.ProviderVoicevox, encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID))
+	}
+	for _, v := range speech.ChibiVoices() {
+		addMatch(v.Name, v.ID, speech.ProviderChibi, encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0))
+	}
+	for _, v := range speech.OpenJTalkVoices() {
+		addMatch(v.Name, v.ID, speech.ProviderOpenJTalk, encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0))
+	}
+
+	out := make([]discord.AutocompleteChoice, 0, min(limit, len(prefixMatches)+len(otherMatches)))
+	for _, sc := range prefixMatches {
+		if len(out) >= limit {
+			return out
+		}
+		out = append(out, sc.choice)
+	}
+	for _, sc := range otherMatches {
+		if len(out) >= limit {
+			return out
+		}
+		out = append(out, sc.choice)
+	}
+	return out
+}
+
+func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID string, styleID int, label string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", 0, "", fmt.Errorf("声またはスタイルを入力してください。")
+	}
+
+	// 1. Explicit "<provider>:<id>" value produced by cross-engine autocomplete.
+	if idx := strings.IndexByte(trimmed, ':'); idx > 0 {
+		prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+		rest := strings.TrimSpace(trimmed[idx+1:])
+		if isValidProvider(prefix) {
+			vID, sID, lbl, parseErr := b.parseVoiceSelection(prefix, rest)
+			if parseErr != nil {
+				return "", "", 0, "", parseErr
+			}
+			return prefix, vID, sID, lbl, nil
+		}
+	}
+
+	// 2. Strip optional " — <Provider>" suffix if pasted verbatim.
+	clean := trimmed
+	if sepIdx := strings.Index(clean, " — "); sepIdx > 0 {
+		clean = strings.TrimSpace(clean[:sepIdx])
+	}
+
+	// 3. Exact Chibi-TTS / Open JTalk ID or display name.
+	if v, ok := speech.LookupChibiVoice(clean); ok {
+		return speech.ProviderChibi, v.ID, speech.DefaultStyleID, v.Name, nil
+	}
+	if v, ok := speech.LookupOpenJTalkVoice(clean); ok {
+		return speech.ProviderOpenJTalk, v.ID, speech.DefaultStyleID, v.Name, nil
+	}
+	for _, v := range speech.ChibiVoices() {
+		if strings.EqualFold(v.Name, clean) {
+			return speech.ProviderChibi, v.ID, speech.DefaultStyleID, v.Name, nil
+		}
+	}
+	for _, v := range speech.OpenJTalkVoices() {
+		if strings.EqualFold(v.Name, clean) {
+			return speech.ProviderOpenJTalk, v.ID, speech.DefaultStyleID, v.Name, nil
+		}
+	}
+
+	// 4. VOICEVOX exact display name, speaker name (preferred style), or numeric style ID.
+	for _, st := range b.catalog.All() {
+		if strings.EqualFold(st.DisplayName(), clean) {
+			return speech.ProviderVoicevox, "", st.ID, st.DisplayName(), nil
+		}
+	}
+	for _, grp := range b.catalog.Speakers() {
+		if strings.EqualFold(grp.SpeakerName, clean) {
+			st := grp.PreferredStyle()
+			return speech.ProviderVoicevox, "", st.ID, st.DisplayName(), nil
+		}
+	}
+	if id, convErr := strconv.Atoi(clean); convErr == nil && id >= 0 {
+		_, sID, lbl, parseErr := b.parseVoiceSelection(speech.ProviderVoicevox, clean)
+		if parseErr != nil {
+			return "", "", 0, "", parseErr
+		}
+		return speech.ProviderVoicevox, "", sID, lbl, nil
+	}
+
+	return "", "", 0, "", fmt.Errorf("一致する声が見つかりませんでした: %q（表示される候補から選択してください）", trimmed)
+}
+
 func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
 	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
 		return
 	}
 	data := e.Data
-	switch data.CommandName {
-	case "voice":
-		if data.SubCommandName == nil || *data.SubCommandName != "set" {
-			return
-		}
-	case "settings":
-	default:
-		return
-	}
 	focused := data.Focused()
-	if focused.Name != "voice" {
-		return
-	}
 	query := strings.TrimSpace(focused.String())
 
-	optProvider, _ := data.OptString("provider")
-	guildID := ""
-	if e.GuildID() != nil {
-		guildID = e.GuildID().String()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	provider := b.resolveAutocompleteProvider(ctx, guildID, e.User().ID.String(), data.CommandName, optProvider)
-	cancel()
+	switch data.CommandName {
+	case "voice":
+		if focused.Name != "voice" {
+			return
+		}
+		_ = e.AutocompleteResult(b.searchCrossEngineVoices(query, 25))
 
-	var choices []discord.AutocompleteChoice
-	switch provider {
-	case speech.ProviderVoicevox:
-		for _, st := range b.catalog.Search(query, 25) {
-			name := clampChoiceName(fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID))
-			choices = append(choices, discord.AutocompleteChoiceString{
-				Name:  name,
-				Value: strconv.Itoa(st.ID),
-			})
+	case "settings":
+		if focused.Name != "voice" {
+			return
 		}
-	case speech.ProviderChibi:
-		for _, v := range speech.SearchChibiVoices(query, 25) {
-			choices = append(choices, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(v.Name),
-				Value: v.ID,
-			})
+		optProvider, _ := data.OptString("provider")
+		guildID := ""
+		if e.GuildID() != nil {
+			guildID = e.GuildID().String()
 		}
-	default:
-		for _, v := range speech.SearchOpenJTalkVoices(query, 25) {
-			choices = append(choices, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(v.Name),
-				Value: v.ID,
-			})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		provider := b.resolveAutocompleteProvider(ctx, guildID, e.User().ID.String(), data.CommandName, optProvider)
+		cancel()
+
+		var choices []discord.AutocompleteChoice
+		switch provider {
+		case speech.ProviderVoicevox:
+			for _, st := range b.catalog.Search(query, 25) {
+				name := clampChoiceName(fmt.Sprintf("%s (ID: %d)", st.DisplayName(), st.ID))
+				choices = append(choices, discord.AutocompleteChoiceString{
+					Name:  name,
+					Value: strconv.Itoa(st.ID),
+				})
+			}
+		case speech.ProviderChibi:
+			for _, v := range speech.SearchChibiVoices(query, 25) {
+				choices = append(choices, discord.AutocompleteChoiceString{
+					Name:  clampChoiceName(v.Name),
+					Value: v.ID,
+				})
+			}
+		default:
+			for _, v := range speech.SearchOpenJTalkVoices(query, 25) {
+				choices = append(choices, discord.AutocompleteChoiceString{
+					Name:  clampChoiceName(v.Name),
+					Value: v.ID,
+				})
+			}
 		}
+		_ = e.AutocompleteResult(choices)
+
+	case "dict":
+		if data.SubCommandName == nil || *data.SubCommandName != "remove" || focused.Name != "word" {
+			return
+		}
+		if e.GuildID() == nil || b.store == nil {
+			return
+		}
+		guildID := e.GuildID().String()
+		canManage := hasManageGuild(e.Member())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		cfg, cfgErr := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
+		if cfgErr == nil && !canManage && !cfg.AllowMemberDict {
+			cancel()
+			_ = e.AutocompleteResult(nil)
+			return
+		}
+		entries, err := b.store.ListTTSDictEntries(ctx, guildID)
+		cancel()
+		if err != nil {
+			_ = e.AutocompleteResult(nil)
+			return
+		}
+		q := strings.ToLower(query)
+		choices := make([]discord.AutocompleteChoice, 0, min(25, len(entries)))
+		for _, ent := range entries {
+			if ent.IsRegex && !canManage {
+				continue
+			}
+			idStr := "#" + strconv.FormatInt(ent.EntryID, 10)
+			if q != "" &&
+				!strings.Contains(strings.ToLower(ent.Pattern), q) &&
+				!strings.Contains(strings.ToLower(ent.Replacement), q) &&
+				!strings.Contains(idStr, q) {
+				continue
+			}
+			prefix := ""
+			if ent.IsRegex {
+				prefix = "[正規表現] "
+			}
+			choices = append(choices, discord.AutocompleteChoiceString{
+				Name:  clampChoiceName(prefix + fmt.Sprintf("%s → %s (%s)", ent.Pattern, ent.Replacement, idStr)),
+				Value: strconv.FormatInt(ent.EntryID, 10),
+			})
+			if len(choices) >= 25 {
+				break
+			}
+		}
+		_ = e.AutocompleteResult(choices)
 	}
-	_ = e.AutocompleteResult(choices)
 }
 
 func (b *Bot) parseVoiceSelection(provider, raw string) (voiceID string, styleID int, label string, err error) {

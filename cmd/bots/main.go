@@ -79,6 +79,7 @@ func runServer() error {
 
 	verifier := oidc.NewVerifier(registry, cfg.OIDCAudience, oidc.WithLogger(logger))
 	az := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
+	ttsAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	guard := guildguard.New(cfg.AllowedGuildIDs, logger)
 
 	liriaBot := liria.NewBot(cfg.LiriaToken, st, registry, az, guard, logger)
@@ -118,6 +119,7 @@ func runServer() error {
 
 	ttsBot := tts.NewBot(tts.Config{
 		Token:                cfg.TTSToken,
+		OwnerGuildID:         cfg.OwnerGuildID,
 		VoicevoxMode:         cfg.VoicevoxMode,
 		VoicevoxURL:          cfg.VoicevoxURL,
 		VoicevoxAPIKey:       cfg.VoicevoxAPIKey,
@@ -145,7 +147,7 @@ func runServer() error {
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
-	}, st, guard, logger)
+	}, st, ttsAz, guard, logger)
 
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(
