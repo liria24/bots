@@ -181,7 +181,7 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 		"OJT_IDLE_EXIT_TTL="+s.cfg.IdleTTL.String(),
 		"OJT_DIC_DIR="+s.cfg.DicDir,
 		"OJT_VOICE_DIR="+s.cfg.VoiceDir,
-		"OJT_LRU_VOICES=2",
+		"OJT_LRU_VOICES=3",
 		"OJT_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
 		"GOMEMLIMIT=32MiB",
 	)

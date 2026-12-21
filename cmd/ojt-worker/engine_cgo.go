@@ -361,8 +361,8 @@ func openNativeEngine(dicDir string, maxVoices int) (synthEngine, error) {
 	if maxVoices < 1 {
 		maxVoices = 1
 	}
-	if maxVoices > 2 {
-		maxVoices = 2
+	if maxVoices > 3 {
+		maxVoices = 3
 	}
 
 	cDic := C.CString(dicDir)

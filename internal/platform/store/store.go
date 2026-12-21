@@ -33,15 +33,15 @@ type pendingCacheTouch struct {
 }
 
 const (
-	botsCacheSizeKB        = -1000 // ~1 MiB per conn (writer + 1 reader = ~2 MiB max)
-	botsReaderMaxConns     = 1
-	ttsCacheSizeKB         = -1000 // ~1 MiB per conn (writer + 1 reader = ~2 MiB max; 4 MiB total)
-	ttsCacheReaderMaxConns = 1
+	botsCacheSizeKB        = -1000 // ~1 MiB per conn
+	botsReaderMaxConns     = 4
+	ttsCacheSizeKB         = -1000 // ~1 MiB per conn
+	ttsCacheReaderMaxConns = 4
 )
 
 // Store manages two separated SQLite databases (bots.db and tts_cache.db),
 // each split into a single-connection immediate-locking writer pool and a
-// single-connection query_only reader pool.
+// bounded query_only reader pool (up to 4 concurrent readers, 2 idle).
 type Store struct {
 	dataDir  string
 	bots     dbPair
@@ -152,7 +152,7 @@ func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context
 		return dbPair{}, fmt.Errorf("open reader: %w", err)
 	}
 	reader.SetMaxOpenConns(readerMaxConns)
-	reader.SetMaxIdleConns(readerMaxConns)
+	reader.SetMaxIdleConns(min(readerMaxConns, 2))
 
 	if err := reader.PingContext(ctx); err != nil {
 		_ = reader.Close()

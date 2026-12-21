@@ -198,7 +198,7 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 		"OJT_UNIX_SOCKET_MODE=0660",
 		"OJT_WATCH_STDIN=true",
 		"OJT_IDLE_EXIT_TTL=45s",
-		"OJT_LRU_VOICES=2",
+		"OJT_LRU_VOICES=3",
 		"GOMEMLIMIT=32MiB",
 	} {
 		if !strings.Contains(envJoined, want) {

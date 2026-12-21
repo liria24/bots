@@ -178,3 +178,31 @@ func TestWorkerServerEndpointsValidationAndIdleExit(t *testing.T) {
 		t.Fatalf("expected 503 on /v1/tts while draining, got %d", rec.Code)
 	}
 }
+
+func TestLoadWorkerConfigLRUVoices(t *testing.T) {
+	t.Setenv("OJT_UNIX_SOCKET", "/tmp/ojt-test.sock")
+
+	t.Setenv("OJT_LRU_VOICES", "")
+	cfg, err := loadWorkerConfig()
+	if err != nil || cfg.LRUVoices != 3 {
+		t.Fatalf("default LRUVoices = %d (err=%v), want 3", cfg.LRUVoices, err)
+	}
+
+	t.Setenv("OJT_LRU_VOICES", "0")
+	cfg, err = loadWorkerConfig()
+	if err != nil || cfg.LRUVoices != 1 {
+		t.Fatalf("clamped low LRUVoices = %d (err=%v), want 1", cfg.LRUVoices, err)
+	}
+
+	t.Setenv("OJT_LRU_VOICES", "2")
+	cfg, err = loadWorkerConfig()
+	if err != nil || cfg.LRUVoices != 2 {
+		t.Fatalf("LRUVoices=2 got %d (err=%v), want 2", cfg.LRUVoices, err)
+	}
+
+	t.Setenv("OJT_LRU_VOICES", "5")
+	cfg, err = loadWorkerConfig()
+	if err != nil || cfg.LRUVoices != 3 {
+		t.Fatalf("clamped high LRUVoices = %d (err=%v), want 3", cfg.LRUVoices, err)
+	}
+}

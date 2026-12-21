@@ -1526,3 +1526,137 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 		t.Fatalf("expected 0 unloads when SingleEngineMode is disabled, got %d", got)
 	}
 }
+
+func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	cache := newTTSSettingsCacheWithLimits(2, 2)
+
+	// 1. Seed guilds A and B; invalidating A leaves B cached.
+	defA, err := st.GetTTSGuildSettings(ctx, "guild-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defA.MaxChars = 60
+	if err := st.UpsertTTSGuildSettings(ctx, defA); err != nil {
+		t.Fatal(err)
+	}
+	defB, err := st.GetTTSGuildSettings(ctx, "guild-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defB.MaxChars = 70
+	if err := st.UpsertTTSGuildSettings(ctx, defB); err != nil {
+		t.Fatal(err)
+	}
+
+	gotA, err := cache.GetGuildSettings(ctx, st, "guild-a")
+	if err != nil || gotA.MaxChars != 60 {
+		t.Fatalf("guild-a got %+v err=%v", gotA, err)
+	}
+	gotB, err := cache.GetGuildSettings(ctx, st, "guild-b")
+	if err != nil || gotB.MaxChars != 70 {
+		t.Fatalf("guild-b got %+v err=%v", gotB, err)
+	}
+
+	// Update A and B in DB, invalidate ONLY A -> A refreshes, B stays cached at 70.
+	defA.MaxChars = 80
+	_ = st.UpsertTTSGuildSettings(ctx, defA)
+	defB.MaxChars = 90
+	_ = st.UpsertTTSGuildSettings(ctx, defB)
+	cache.InvalidateGuild("guild-a")
+
+	gotA2, _ := cache.GetGuildSettings(ctx, st, "guild-a")
+	gotB2, _ := cache.GetGuildSettings(ctx, st, "guild-b")
+	if gotA2.MaxChars != 80 {
+		t.Fatalf("expected guild-a refreshed to 80, got %d", gotA2.MaxChars)
+	}
+	if gotB2.MaxChars != 70 {
+		t.Fatalf("expected guild-b to remain cached at 70, got %d", gotB2.MaxChars)
+	}
+
+	// 2. LRU cap=2: accessing guild-a keeps guild-a, so inserting guild-c evicts guild-b (oldest).
+	_, _ = cache.GetGuildSettings(ctx, st, "guild-a")
+	_, _ = cache.GetGuildSettings(ctx, st, "guild-c")
+	cache.mu.Lock()
+	_, hasA := cache.guildMap["guild-a"]
+	_, hasB := cache.guildMap["guild-b"]
+	_, hasC := cache.guildMap["guild-c"]
+	guildLen := cache.guildLRU.Len()
+	guildInFlightLen := len(cache.guildInFlight)
+	guildGenLen := len(cache.guildGen)
+	cache.mu.Unlock()
+	if guildLen != 2 || !hasA || hasB || !hasC {
+		t.Fatalf("unexpected guild LRU state len=%d hasA=%v hasB=%v hasC=%v", guildLen, hasA, hasB, hasC)
+	}
+	if guildInFlightLen != 0 || guildGenLen != 0 {
+		t.Fatalf("expected epoch maps cleaned up, inFlight=%d gen=%d", guildInFlightLen, guildGenLen)
+	}
+
+	// 3. Key-scoped and global user pref invalidation.
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0})
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_normal", SpeedScale: 1.0})
+
+	p1, err := cache.ResolveUserPref(ctx, st, "g1", "u1")
+	if err != nil || p1 == nil || p1.VoiceID != "mei_normal" {
+		t.Fatalf("u1 initial got %+v err=%v", p1, err)
+	}
+	p2, err := cache.ResolveUserPref(ctx, st, "g2", "u2")
+	if err != nil || p2 == nil || p2.VoiceID != "takumi_normal" {
+		t.Fatalf("u2 initial got %+v err=%v", p2, err)
+	}
+
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g1", UserID: "u1", Provider: speech.ProviderOpenJTalk, VoiceID: "mei_happy", SpeedScale: 1.0})
+	_ = st.UpsertTTSUserPref(ctx, store.TTSUserPref{GuildID: "g2", UserID: "u2", Provider: speech.ProviderOpenJTalk, VoiceID: "takumi_happy", SpeedScale: 1.0})
+	cache.InvalidateUser("g1", "u1")
+
+	p1After, _ := cache.ResolveUserPref(ctx, st, "g1", "u1")
+	p2After, _ := cache.ResolveUserPref(ctx, st, "g2", "u2")
+	if p1After == nil || p1After.VoiceID != "mei_happy" {
+		t.Fatalf("expected u1 refreshed to mei_happy, got %+v", p1After)
+	}
+	if p2After == nil || p2After.VoiceID != "takumi_normal" {
+		t.Fatalf("expected u2 to stay cached at takumi_normal, got %+v", p2After)
+	}
+
+	// Global invalidation for u2 refreshes u2 across all guilds.
+	cache.InvalidateUser("", "u2")
+	p2Global, _ := cache.ResolveUserPref(ctx, st, "g2", "u2")
+	if p2Global == nil || p2Global.VoiceID != "takumi_happy" {
+		t.Fatalf("expected u2 refreshed globally to takumi_happy, got %+v", p2Global)
+	}
+
+	// 4. Concurrent reads/invalidations leave epoch maps empty and stay race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if j%3 == 0 {
+					cache.InvalidateGuild("guild-a")
+					cache.InvalidateUser("g1", "u1")
+				} else if j%5 == 0 {
+					cache.InvalidateUser("", "u2")
+				}
+				_, _ = cache.GetGuildSettings(ctx, st, "guild-a")
+				_, _ = cache.GetGuildSettings(ctx, st, "guild-b")
+				_, _ = cache.ResolveUserPref(ctx, st, "g1", "u1")
+				_, _ = cache.ResolveUserPref(ctx, st, "g2", "u2")
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	cache.mu.Lock()
+	leaks := len(cache.guildInFlight) + len(cache.guildGen) + len(cache.userKeyInFlight) + len(cache.userKeyGen) + len(cache.userGlobalInFlight) + len(cache.userGlobalGen)
+	cache.mu.Unlock()
+	if leaks != 0 {
+		t.Fatalf("expected zero leaked epoch map entries, got %d", leaks)
+	}
+}
