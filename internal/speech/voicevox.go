@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -473,12 +474,53 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 	if err != nil {
 		return nil, "", err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	modelID := resp.Header.Get("X-VV-Model-Id")
+	if modelID == "" {
+		modelID = resp.Trailer.Get("X-VV-Model-Id")
+	}
+	if sink := metricsSinkFromContext(ctx); sink != nil {
+		populateVoicevoxMetrics(sink, resp.Header, resp.Trailer)
+	}
 
 	opusBlob, err := normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
 	if err != nil {
 		return nil, "", err
 	}
-	return opusBlob, resp.Header.Get("X-VV-Model-Id"), nil
+	return opusBlob, modelID, nil
+}
+
+func headerOrTrailer(h, tr http.Header, key string) string {
+	if v := h.Get(key); v != "" {
+		return v
+	}
+	return tr.Get(key)
+}
+
+func parseHeaderInt64(h, tr http.Header, key string) int64 {
+	raw := strings.TrimSpace(headerOrTrailer(h, tr, key))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func populateVoicevoxMetrics(sink *SynthesisMetrics, h, tr http.Header) {
+	sink.LoadMs = parseHeaderInt64(h, tr, "X-VV-Load-Ms")
+	sink.QueryMs = parseHeaderInt64(h, tr, "X-VV-Query-Ms")
+	sink.SynthMs = parseHeaderInt64(h, tr, "X-VV-Synth-Ms")
+	sink.OpusMs = parseHeaderInt64(h, tr, "X-VV-Opus-Ms")
+	sink.AudioMs = parseHeaderInt64(h, tr, "X-VV-Audio-Ms")
+	if hit := strings.TrimSpace(headerOrTrailer(h, tr, "X-VV-Slot-Hit")); hit == "1" || hit == "0" {
+		sink.SlotHit = hit == "1"
+		sink.SlotHitKnown = true
+	}
+	sink.ModelID = strings.TrimSpace(headerOrTrailer(h, tr, "X-VV-Model-Id"))
 }
 
 const (

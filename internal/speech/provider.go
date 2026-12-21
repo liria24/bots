@@ -239,6 +239,7 @@ type Router struct {
 	maxCache        int64
 	logger          *slog.Logger
 	nowFn           func() time.Time
+	telemetry       *TelemetryCollector
 	syncCacheWrites bool
 
 	inFlightMu     sync.RWMutex
@@ -276,6 +277,13 @@ func WithRouterClock(now func() time.Time) RouterOption {
 		if now != nil {
 			r.nowFn = now
 		}
+	}
+}
+
+// WithRouterTelemetry attaches a lock-free TelemetryCollector to record synthesis metrics.
+func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
+	return func(r *Router) {
+		r.telemetry = c
 	}
 }
 
@@ -368,19 +376,22 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 	}
 
 	cacheKey, textHash := CacheKeyV3(norm)
-	now := r.nowFn().UTC()
+	start := r.nowFn()
+	now := start.UTC()
 
 	if r.cacheWriteCh != nil {
 		r.inFlightMu.RLock()
 		pending, ok := r.inFlightWrites[cacheKey]
 		r.inFlightMu.RUnlock()
 		if ok && len(pending.blob) > 0 {
+			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, pending.blob)
 			return pending.blob, true, nil
 		}
 	}
 
 	if r.store != nil {
 		if hit, err := r.store.GetAudioCache(ctx, cacheKey, now); err == nil && hit != nil && len(hit.OpusBlob) > 0 {
+			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, hit.OpusBlob)
 			return hit.OpusBlob, true, nil
 		}
 	}
@@ -391,7 +402,14 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
 	}
 
-	opusBlob, err := provider.SynthesizeRaw(ctx, synthReq)
+	var sink *SynthesisMetrics
+	synthCtx := ctx
+	if r.telemetry != nil {
+		sink = &SynthesisMetrics{}
+		synthCtx = withMetricsSink(ctx, sink)
+	}
+	opusBlob, err := provider.SynthesizeRaw(synthCtx, synthReq)
+	r.telemetry.Record(norm.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
 	if err != nil {
 		return nil, false, err
 	}

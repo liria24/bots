@@ -236,8 +236,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("expected bots.db schema_migrations version 6, got %d", version)
+	if version != 7 {
+		t.Fatalf("expected bots.db schema_migrations version 7, got %d", version)
 	}
 
 	var cacheVersion int
@@ -859,5 +859,84 @@ func TestSQLitePageCacheAndReaderPoolLimits(t *testing.T) {
 		if got := p.db.Stats().MaxOpenConnections; got != p.wantMax {
 			t.Fatalf("%s MaxOpenConnections = %d, want %d", p.name, got, p.wantMax)
 		}
+	}
+}
+
+func TestTTSTelemetryRollupUpsertQueryAndPrune(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1750003200, 0).UTC()
+	old := now.Add(-100 * 24 * time.Hour)
+
+	if err := s.InsertTTSTelemetryRollup(ctx, []TTSTelemetryRollupRow{
+		{
+			WindowStart:       old.Unix(),
+			WindowSeconds:     3600,
+			Provider:          "openjtalk",
+			Requests:          5,
+			PeakActiveVCs:     1,
+			PeakParentRSSMB:   50.5,
+			PeakVoicevoxRSSMB: 0,
+		},
+		{
+			WindowStart:       now.Unix(),
+			WindowSeconds:     1800,
+			Provider:          "voicevox",
+			Requests:          10,
+			CacheHits:         4,
+			Errors:            1,
+			SynthMsSum:        1200,
+			AudioMsSum:        2400,
+			LoadMsSum:         300,
+			VVMLoads:          1,
+			VVMEvictions:      2,
+			P50Ms:             150,
+			P95Ms:             400,
+			PeakActiveVCs:     2,
+			PeakParentRSSMB:   64.0,
+			PeakVoicevoxRSSMB: 310.0,
+		},
+	}); err != nil {
+		t.Fatalf("InsertTTSTelemetryRollup initial: %v", err)
+	}
+
+	// Second flush in same window accumulates counters and takes max peaks/percentiles.
+	if err := s.InsertTTSTelemetryRollup(ctx, []TTSTelemetryRollupRow{
+		{
+			WindowStart:       now.Unix(),
+			WindowSeconds:     3600,
+			Provider:          "voicevox",
+			Requests:          6,
+			CacheHits:         2,
+			SynthMsSum:        800,
+			AudioMsSum:        1600,
+			VVMEvictions:      1,
+			P50Ms:             120,
+			P95Ms:             600,
+			PeakActiveVCs:     3,
+			PeakParentRSSMB:   72.5,
+			PeakVoicevoxRSSMB: 280.0,
+		},
+	}); err != nil {
+		t.Fatalf("InsertTTSTelemetryRollup upsert: %v", err)
+	}
+
+	rows, err := s.QueryTTSTelemetryRollup(ctx, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("QueryTTSTelemetryRollup: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 recent row, got %+v", rows)
+	}
+	r := rows[0]
+	if r.Requests != 16 || r.CacheHits != 6 || r.Errors != 1 || r.VVMEvictions != 3 ||
+		r.WindowSeconds != 3600 || r.P50Ms != 150 || r.P95Ms != 600 ||
+		r.PeakActiveVCs != 3 || r.PeakParentRSSMB != 72.5 || r.PeakVoicevoxRSSMB != 310.0 {
+		t.Fatalf("unexpected accumulated row: %+v", r)
+	}
+
+	deleted, err := s.PruneTTSTelemetryRollup(ctx, now.Add(-90*24*time.Hour))
+	if err != nil || deleted != 1 {
+		t.Fatalf("PruneTTSTelemetryRollup = (%d, %v), want (1, nil)", deleted, err)
 	}
 }

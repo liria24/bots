@@ -293,6 +293,20 @@ func runSmokeTTS() error {
 	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",
 		len(vvBlob), child.PID, child.UID, stResp.Allocator, stResp.MaxSlots, stResp.BaseIdleTTLSeconds, envCheck)
 
+	telSnap, err := ttsBot.TelemetrySnapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("telemetry snapshot: %w", err)
+	}
+	vvTel := telSnap.CurrentWindow.Providers[speech.ProviderVoicevox]
+	if vvTel.Requests < 1 || vvTel.AudioMsSum <= 0 || vvTel.VVMLoads < 1 {
+		return fmt.Errorf("unexpected voicevox telemetry after synthesis: %+v", vvTel)
+	}
+	if !telSnap.Runtime.VoicevoxRunning {
+		return errors.New("expected telemetry runtime voicevox_running=true while active")
+	}
+	fmt.Printf("smoke-tts: telemetry OK (vv_requests=%d, vv_audio_ms=%d, vv_vvm_loads=%d, vv_rtf=%.3f)\n",
+		vvTel.Requests, vvTel.AudioMsSum, vvTel.VVMLoads, vvTel.RTF)
+
 	// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
 	if !ttsBot.Pipeline().Leave(ctx, snowflake.ID(1)) {
 		return errors.New("pipeline leave returned false")

@@ -150,8 +150,9 @@ func runServer() error {
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(
 		httpserver.Config{
-			Addr:          cfg.HTTPAddr,
-			PublicBaseURL: cfg.PublicBaseURL,
+			Addr:                 cfg.HTTPAddr,
+			PublicBaseURL:        cfg.PublicBaseURL,
+			TelemetryBearerToken: cfg.TelemetryBearerToken,
 		},
 		verifier,
 		az,
@@ -165,6 +166,9 @@ func runServer() error {
 		},
 		logger,
 	)
+	httpMod.SetTelemetryProvider(func(ctx context.Context) (any, error) {
+		return ttsBot.TelemetrySnapshot(ctx)
+	})
 
 	sup = platform.NewSupervisor(
 		logger,

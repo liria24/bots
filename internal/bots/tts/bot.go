@@ -78,6 +78,7 @@ type Bot struct {
 	chibi         *speech.ChibiProvider
 	openjtalk     *speech.OpenJTalkProvider
 	residency     *speech.ResidencyController
+	telemetry     *speech.TelemetryCollector
 	router        *speech.Router
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
@@ -435,7 +436,14 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		}
 	}
 	chibi = speech.NewChibiProvider(chibiCfg, l)
-	router := speech.NewRouter(st, l, nil, ojt, chibi, vv)
+	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
+		Store:               st,
+		Residency:           residency,
+		VoicevoxSupervisor:  vvSup,
+		OpenJTalkSupervisor: ojt.Supervisor(),
+		Logger:              l,
+	})
+	router := speech.NewRouter(st, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
 	dictCache := speech.NewDictCache(st, l)
 	pipeline := speech.NewPipeline(router, l)
 
@@ -451,6 +459,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		chibi:             chibi,
 		openjtalk:         ojt,
 		residency:         residency,
+		telemetry:         telemetry,
 		router:            router,
 		dictCache:         dictCache,
 		settingsCache:     newTTSSettingsCache(),
@@ -466,11 +475,14 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 			vvSup.CancelScheduledStop()
 			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
-			residency.OnSessionsChanged(pipeline.ActiveSessionCount())
+			active := pipeline.ActiveSessionCount()
+			residency.OnSessionsChanged(active)
+			telemetry.ObserveActiveVCs(active)
 		})
 		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
 			b.cancelAllPrewarms()
 			residency.OnSessionsChanged(0)
+			telemetry.ObserveActiveVCs(0)
 			vvSup.ScheduleStop()
 			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
@@ -479,11 +491,14 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
 			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
-			residency.OnSessionsChanged(pipeline.ActiveSessionCount())
+			active := pipeline.ActiveSessionCount()
+			residency.OnSessionsChanged(active)
+			telemetry.ObserveActiveVCs(active)
 		})
 		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 			b.cancelAllPrewarms()
 			residency.OnSessionsChanged(0)
+			telemetry.ObserveActiveVCs(0)
 			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
 			if err := b.voicevox.UnloadAll(ctx); err != nil {
@@ -493,7 +508,9 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	}
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
-		residency.OnSessionsChanged(pipeline.ActiveSessionCount())
+		active := pipeline.ActiveSessionCount()
+		residency.OnSessionsChanged(active)
+		telemetry.ObserveActiveVCs(active)
 		if b.store == nil {
 			return
 		}
@@ -527,6 +544,11 @@ func (b *Bot) OpenJTalk() *speech.OpenJTalkProvider { return b.openjtalk }
 
 // Residency returns the dynamic RAM ResidencyController managed by this Bot.
 func (b *Bot) Residency() *speech.ResidencyController { return b.residency }
+
+// TelemetrySnapshot returns sleep-safe live runtime metrics plus 24h/7d SQLite rollups.
+func (b *Bot) TelemetrySnapshot(ctx context.Context) (speech.TelemetryResponse, error) {
+	return b.telemetry.Snapshot(ctx)
+}
 
 // SyncEmbeddedCatalogOnStartup runs `voicevox-go --dump-speakers` (zero ONNX RAM) only when
 // the catalog is empty or the (vvm_tier, binary fingerprint) changed since the last sync.
@@ -594,6 +616,10 @@ func (b *Bot) Start(ctx context.Context) error {
 		}
 		syncCancel()
 	}
+
+	telCtx, telCancel := context.WithCancel(ctx)
+	defer telCancel()
+	go b.telemetry.Run(telCtx)
 
 	if b.cfg.Token == "" {
 		b.logger.Warn("TTS_DISCORD_TOKEN not set; tts Discord client disabled")
@@ -712,6 +738,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.pipeline.Shutdown(ctx)
 	b.cancelAllPrewarms()
+	if err := b.telemetry.FlushWindow(ctx); err != nil {
+		b.logger.Warn("tts telemetry flush on shutdown failed", slog.Any("err", err))
+	}
 	b.residency.Close()
 	b.router.Shutdown(ctx)
 	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.

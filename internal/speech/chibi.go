@@ -210,10 +210,14 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 		return nil, fmt.Errorf("chibi: unexpected sample rate %d (expected %d)", sr, chibiExpectedRate)
 	}
 	gain := EffectiveVolumeGain(norm.VolumePercent)
+	synthStart := p.nowFn()
 	if opusEng, ok := eng.(chibiOpusSynthesizer); ok {
 		opusBlob, err := opusEng.SynthesizeToOpus(text, voiceIdx, float32(norm.SpeedScale), pitchShift, defaultChibiPitchRange, 0, gain, p.encoder)
 		if err != nil {
 			return nil, fmt.Errorf("chibi synthesize: %w", err)
+		}
+		if sink := metricsSinkFromContext(ctx); sink != nil {
+			sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
 		}
 		return opusBlob, nil
 	}
@@ -228,6 +232,9 @@ func (p *ChibiProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest)
 	opusBlob, err := p.encoder.EncodeFloat32_24kMono(samples, gain)
 	if err != nil {
 		return nil, fmt.Errorf("chibi opus encode: %w", err)
+	}
+	if sink := metricsSinkFromContext(ctx); sink != nil {
+		sink.SynthMs = p.nowFn().Sub(synthStart).Milliseconds()
 	}
 	return opusBlob, nil
 }
