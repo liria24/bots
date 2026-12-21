@@ -24,7 +24,6 @@ type AppConfig struct {
 	OIDCServicesFile     string
 	TelemetryBearerToken string
 	OAuthStateSecret     string
-	AllowedGuildIDs      []snowflake.ID
 	OwnerGuildID         snowflake.ID
 	LiriaToken           string
 	LiriaOwnerUserIDs    []snowflake.ID
@@ -72,11 +71,10 @@ func LoadConfig() (AppConfig, error) {
 		port = ":" + port
 	}
 
-	allowedGuilds, err := parseSnowflakeList(os.Getenv("ALLOWED_GUILD_IDS"))
-	if err != nil {
-		return AppConfig{}, fmt.Errorf("ALLOWED_GUILD_IDS: %w", err)
-	}
-	var ownerGuildID snowflake.ID
+	var (
+		ownerGuildID snowflake.ID
+		err          error
+	)
 	if raw := strings.TrimSpace(os.Getenv("OWNER_GUILD_ID")); raw != "" {
 		ownerGuildID, err = snowflake.Parse(raw)
 		if err != nil {
@@ -199,7 +197,6 @@ func LoadConfig() (AppConfig, error) {
 		OIDCServicesFile:     strings.TrimSpace(os.Getenv("OIDC_SERVICES_FILE")),
 		TelemetryBearerToken: strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OAuthStateSecret:     os.Getenv("OAUTH_STATE_SECRET"),
-		AllowedGuildIDs:      allowedGuilds,
 		OwnerGuildID:         ownerGuildID,
 		LiriaToken:           strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),
 		LiriaOwnerUserIDs:    ownerUsers,

@@ -159,7 +159,7 @@ func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.Appli
 }
 
 func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
-	if e.GuildID() == nil || *e.GuildID() == 0 {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このコマンドはサーバー内でのみ実行できます。").WithEphemeral(true))
 		return
 	}
@@ -417,7 +417,7 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
-	if e.GuildID() == nil || *e.GuildID() == 0 {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		return
 	}
 	if !hasManageGuild(e.Member()) {
@@ -532,7 +532,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
-	if e.GuildID() == nil || *e.GuildID() == 0 {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		return
 	}
 	if e.Data.CustomID != guildprofile.CustomIDModal(vrcItemsProfilePrefix) {

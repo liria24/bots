@@ -23,7 +23,7 @@ import (
 const ttsProfilePrefix = "tts"
 
 const (
-	errMsgGuildOnly         = "このボットは許可されたサーバー内でのみ利用できます。"
+	errMsgGuildOnly         = "このコマンドはサーバー内でのみ利用できます。"
 	errMsgManageRequired    = "⛔ サーバー既定設定の変更には「サーバー管理」権限が必要です。"
 	errMsgOwnerOnly         = "⛔ このコマンドはアプリケーションオーナー専用です。"
 	errMsgOwnerGuildOnly    = "⛔ このコマンドは管理サーバー専用です。"
@@ -231,7 +231,7 @@ func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreat
 }
 
 func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
@@ -1132,7 +1132,7 @@ func (b *Bot) parseCrossEngineVoiceSelection(raw string) (provider, voiceID stri
 }
 
 func (b *Bot) onAutocomplete(e *events.AutocompleteInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		return
 	}
 	data := e.Data

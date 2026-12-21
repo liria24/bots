@@ -163,8 +163,8 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 }
 
 func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
-		b.replyEphemeral(e, "このボットは許可されたサーバー内でのみ利用できます。")
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		b.replyEphemeral(e, "このコマンドはサーバー内でのみ利用できます。")
 		return
 	}
 
@@ -217,8 +217,8 @@ func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このボットは許可されたサーバー内でのみ利用できます。").WithEphemeral(true))
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このコマンドはサーバー内でのみ利用できます。").WithEphemeral(true))
 		return
 	}
 	member := e.Member()
@@ -260,8 +260,8 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このボットは許可されたサーバー内でのみ利用できます。").WithEphemeral(true))
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このコマンドはサーバー内でのみ利用できます。").WithEphemeral(true))
 		return
 	}
 	if e.Data.CustomID != guildprofile.CustomIDModal(liriaProfilePrefix) {
