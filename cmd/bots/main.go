@@ -14,7 +14,6 @@ import (
 	vrcitemsbot "github.com/liria24/bots/internal/bots/vrcitems"
 	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/authz"
-	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/httpserver"
 	"github.com/liria24/bots/internal/platform/oidc"
 	"github.com/liria24/bots/internal/platform/store"
@@ -80,9 +79,8 @@ func runServer() error {
 	verifier := oidc.NewVerifier(registry, cfg.OIDCAudience, oidc.WithLogger(logger))
 	az := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	ttsAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
-	guard := guildguard.New(cfg.AllowedGuildIDs, logger)
 
-	liriaBot := liria.NewBot(cfg.LiriaToken, st, registry, az, guard, logger)
+	liriaBot := liria.NewBot(cfg.LiriaToken, st, registry, az, logger)
 
 	redirectURI := ""
 	if cfg.PublicBaseURL != "" {
@@ -147,7 +145,7 @@ func runServer() error {
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
-	}, st, ttsAz, guard, logger)
+	}, st, ttsAz, logger)
 
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(

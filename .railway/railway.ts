@@ -58,7 +58,6 @@ export default defineRailway(() => {
             OIDC_SERVICES_JSON: preserve(),
             OIDC_SERVICES_FILE: preserve(),
             TELEMETRY_BEARER_TOKEN: preserve(),
-            ALLOWED_GUILD_IDS: preserve(),
             LOG_LEVEL: preserve(),
             VRCITEMS_BLOCKED_SHOPS: preserve(),
             VRCITEMS_BLOCKED_ITEMS: preserve(),

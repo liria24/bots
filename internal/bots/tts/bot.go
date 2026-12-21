@@ -22,7 +22,6 @@ import (
 	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/appemoji"
 	"github.com/liria24/bots/internal/platform/authz"
-	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
@@ -73,7 +72,6 @@ type Bot struct {
 	cfg           Config
 	store         *store.Store
 	authz         *authz.Authorizer
-	guard         *guildguard.Guard
 	emojis        *appemoji.Registry
 	catalog       *speech.SpeakerCatalog
 	prewarm       *speech.PrewarmTracker
@@ -328,7 +326,7 @@ func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
 // smart prewarm/unload, guild dictionary caching, and bounded audio caching.
-func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, guard *guildguard.Guard, logger *slog.Logger) *Bot {
+func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logger) *Bot {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -456,7 +454,6 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, guard *guildguard
 		cfg:               cfg,
 		store:             st,
 		authz:             az,
-		guard:             guard,
 		emojis:            appemoji.NewRegistry(l),
 		catalog:           catalog,
 		prewarm:           prewarm,
@@ -678,8 +675,6 @@ func (b *Bot) Start(ctx context.Context) error {
 		),
 		bot.WithEventListenerFunc(b.onReady),
 		bot.WithEventListenerFunc(b.onGuildReady),
-		bot.WithEventListenerFunc(b.onGuildAvailable),
-		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
 		bot.WithEventListenerFunc(b.handleComponent),
 		bot.WithEventListenerFunc(b.handleModalSubmit),
@@ -812,13 +807,10 @@ func (b *Bot) onReady(e *events.Ready) {
 			b.authz.SyncApplication(app)
 		}
 	}()
-
-	b.enforceReadyGuilds(client, e.Guilds)
 }
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
-	b.enforceGuildAsync(e.Client(), e.Guild.ID)
-	if b.guard != nil && !b.guard.IsAllowed(e.Guild.ID) {
+	if e.Guild.ID == 0 {
 		return
 	}
 	client := e.Client()
@@ -916,46 +908,8 @@ func (b *Bot) autoReconnectGuild(
 	return true, nil
 }
 
-func (b *Bot) onGuildAvailable(e *events.GuildAvailable) {
-	b.enforceGuildAsync(e.Client(), e.Guild.ID)
-}
-
-func (b *Bot) onGuildJoin(e *events.GuildJoin) {
-	b.enforceGuildAsync(e.Client(), e.Guild.ID)
-}
-
-func (b *Bot) enforceReadyGuilds(client *bot.Client, readyGuilds []discord.UnavailableGuild) {
-	if client == nil || b.guard == nil {
-		return
-	}
-	guilds := make([]discord.UnavailableGuild, 0, len(readyGuilds))
-	guilds = append(guilds, readyGuilds...)
-	for g := range client.Caches.Guilds() {
-		guilds = append(guilds, discord.UnavailableGuild{ID: g.ID})
-	}
-	if len(guilds) == 0 {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		b.guard.EnforceUnavailableGuilds(ctx, client.Rest, guilds)
-	}()
-}
-
-func (b *Bot) enforceGuildAsync(client *bot.Client, guildID snowflake.ID) {
-	if client == nil || b.guard == nil || b.guard.IsAllowed(guildID) {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		b.guard.EnforceGuildMembership(ctx, client.Rest, guildID)
-	}()
-}
-
 func (b *Bot) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
-	if !b.guard.IsAllowed(e.VoiceState.GuildID) {
+	if e.VoiceState.GuildID == 0 {
 		return
 	}
 	b.pipeline.HandleVoiceStateUpdate(e.VoiceState, e.Member.User.Bot)
@@ -981,10 +935,7 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 }
 
 func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.ID, isBot, isSystem bool, rawContent string) bool {
-	if isBot || isSystem {
-		return false
-	}
-	if !b.guard.IsAllowed(guildID) {
+	if isBot || isSystem || guildID == 0 {
 		return false
 	}
 	content := strings.TrimSpace(rawContent)
@@ -1040,7 +991,7 @@ func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.
 }
 
 func (b *Bot) onGuildMemberTypingStart(e *events.GuildMemberTypingStart) {
-	if !b.guard.IsAllowed(e.GuildID) {
+	if e.GuildID == 0 {
 		return
 	}
 	if e.UserID == e.Client().ID() {

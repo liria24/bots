@@ -108,6 +108,7 @@ jobs:
             assert.ok(bots, "missing service:bots");
             assert.equal("VOICEVOX_URL" in bots.variables, false, "VOICEVOX_URL must be removed");
             assert.equal("VOICEVOX_API_KEY" in bots.variables, false, "VOICEVOX_API_KEY must be removed");
+            assert.equal("ALLOWED_GUILD_IDS" in bots.variables, false, "ALLOWED_GUILD_IDS must be removed");
             assert.deepEqual(bots.variables.VOICEVOX_VVM_TIER, { type: "literal", value: "commercial" }, "VOICEVOX_VVM_TIER must be commercial");
             assert.deepEqual(bots.variables.OWNER_GUILD_ID, { type: "literal", value: "1129636085207683092" }, "OWNER_GUILD_ID must be 1129636085207683092");
           '

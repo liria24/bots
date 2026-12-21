@@ -15,7 +15,6 @@ import (
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/bots/tts"
-	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
@@ -89,7 +88,7 @@ func runSmokeTTS() error {
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
-	}, st, nil, guildguard.New(nil, logger), logger)
+	}, st, nil, logger)
 	defer func() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer sCancel()

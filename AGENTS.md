@@ -16,10 +16,10 @@
     2. `/help` 表示テキスト・コマンド説明文・応答メッセージ内のコマンド参照（例: `/dict list`）
     3. 各 Bot のユニットテスト（Bot 名トップレベルコマンドが存在しないことの検証を含む）
 
-## プライベート Bot 規約
+## サーバー専用コマンド規約
 
-- `tts` および `liria` のスラッシュコマンド定義は必ず `guildguard.EnforceGuildOnlyCommands(cmds)` でラップしてください。
-- `tts` および `liria` の全インタラクションハンドラ（Slash Command / Autocomplete / Component / Modal Submit）の先頭で必ず `b.guard.CheckInteraction(e.GuildID())` を検証してください。
+- 全 Bot（`tts` / `liria` / `vrc-items`）のスラッシュコマンド定義は必ず `guildguard.EnforceGuildOnlyCommands(cmds)` でラップしてください。
+- 全 Bot の全インタラクションハンドラ（Slash Command / Autocomplete / Component / Modal Submit）の先頭で必ず `guildguard.RequireGuild(e.GuildID())` を検証してください（DM / グループ DM での実行拒否のみを行い、サーバー ID の許可リストや自動退出ガードは設けません）。
 
 ## UX・文言・Components V2 規約
 

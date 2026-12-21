@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/appemoji"
+	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
@@ -1056,7 +1057,7 @@ func buildDictRemoveModal(page int) discord.ModalCreate {
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
@@ -1614,7 +1615,7 @@ func (b *Bot) handleComponentSelect(ctx context.Context, e *events.ComponentInte
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
-	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(errMsgGuildOnly).WithEphemeral(true))
 		return
 	}
