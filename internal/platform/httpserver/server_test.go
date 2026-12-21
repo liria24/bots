@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -358,5 +359,76 @@ func TestHTTPServerHardeningLimitsSecureCookieAndReplay(t *testing.T) {
 	handler.ServeHTTP(recCB2, reqCB2)
 	if recCB2.Code != http.StatusBadRequest {
 		t.Fatalf("expected replayed state rejected with 400, got %d", recCB2.Code)
+	}
+}
+
+func TestTelemetryEndpointAuthAndIsolation(t *testing.T) {
+	jwksSrv, key := newTestOIDCServer(t)
+	reg, err := services.NewRegistry([]services.ServiceProfile{
+		{
+			ServiceID:   "avatio",
+			DisplayName: "Avatio",
+			Issuer:      jwksSrv.URL,
+			Subject:     "worker:avatio-1",
+		},
+	}, services.WithAllowLocalhostHTTP(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := oidc.NewVerifier(reg, oidc.DefaultAudience)
+
+	// 1. Neither bearer token nor OIDC configured -> 503 auth_unavailable; /health remains 200 public.
+	srvUnconf := NewServer(Config{}, nil, nil, nil, nil, nil, nil)
+	hUnconf := srvUnconf.Handler()
+	recHealth := httptest.NewRecorder()
+	hUnconf.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Fatalf("expected public /health 200, got %d", recHealth.Code)
+	}
+	rec503 := httptest.NewRecorder()
+	hUnconf.ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when auth unconfigured, got %d", rec503.Code)
+	}
+
+	// 2. Configured bearer token + OIDC verifier.
+	srv := NewServer(Config{TelemetryBearerToken: "tel-secret"}, verifier, nil, nil, nil, nil, nil)
+	srv.SetTelemetryProvider(func(_ context.Context) (any, error) {
+		return map[string]any{"ok": true, "tier": "eco"}, nil
+	})
+	h := srv.Handler()
+
+	// Missing auth -> 401.
+	recNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", recNoAuth.Code)
+	}
+
+	// Wrong token -> 401.
+	reqBad := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
+	reqBad.Header.Set("Authorization", "Bearer wrong")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong token, got %d", recBad.Code)
+	}
+
+	// Valid static bearer token -> 200.
+	reqTok := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
+	reqTok.Header.Set("Authorization", "Bearer tel-secret")
+	recTok := httptest.NewRecorder()
+	h.ServeHTTP(recTok, reqTok)
+	if recTok.Code != http.StatusOK || !strings.Contains(recTok.Body.String(), `"tier":"eco"`) {
+		t.Fatalf("expected 200 with bearer token, got %d (%s)", recTok.Code, recTok.Body.String())
+	}
+
+	// Valid OIDC token -> 200.
+	reqOIDC := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
+	reqOIDC.Header.Set("Authorization", signBearer(t, key, jwksSrv.URL, "jti-tel-1"))
+	recOIDC := httptest.NewRecorder()
+	h.ServeHTTP(recOIDC, reqOIDC)
+	if recOIDC.Code != http.StatusOK || !strings.Contains(recOIDC.Body.String(), `"ok":true`) {
+		t.Fatalf("expected 200 with OIDC token, got %d (%s)", recOIDC.Code, recOIDC.Body.String())
 	}
 }

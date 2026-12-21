@@ -190,6 +190,32 @@ var botsMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_tts_user_prefs_user_guild ON tts_user_prefs (user_id, guild_id);`,
 		},
 	},
+	{
+		version: 7,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tts_telemetry_rollup (
+				window_start INTEGER NOT NULL,
+				window_seconds INTEGER NOT NULL,
+				provider TEXT NOT NULL,
+				requests INTEGER NOT NULL DEFAULT 0,
+				cache_hits INTEGER NOT NULL DEFAULT 0,
+				errors INTEGER NOT NULL DEFAULT 0,
+				synth_ms_sum INTEGER NOT NULL DEFAULT 0,
+				audio_ms_sum INTEGER NOT NULL DEFAULT 0,
+				load_ms_sum INTEGER NOT NULL DEFAULT 0,
+				vvm_loads INTEGER NOT NULL DEFAULT 0,
+				vvm_evictions INTEGER NOT NULL DEFAULT 0,
+				p50_ms INTEGER NOT NULL DEFAULT 0,
+				p95_ms INTEGER NOT NULL DEFAULT 0,
+				peak_active_vcs INTEGER NOT NULL DEFAULT 0,
+				peak_parent_rss_mb REAL NOT NULL DEFAULT 0,
+				peak_voicevox_rss_mb REAL NOT NULL DEFAULT 0,
+				peak_ojt_rss_mb REAL NOT NULL DEFAULT 0,
+				PRIMARY KEY (window_start, provider)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_telemetry_rollup_window ON tts_telemetry_rollup (window_start DESC);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{

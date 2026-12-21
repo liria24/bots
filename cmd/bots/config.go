@@ -22,6 +22,7 @@ type AppConfig struct {
 	OIDCAudience         string
 	OIDCServicesJSON     string
 	OIDCServicesFile     string
+	TelemetryBearerToken string
 	OAuthStateSecret     string
 	AllowedGuildIDs      []snowflake.ID
 	LiriaToken           string
@@ -188,6 +189,7 @@ func LoadConfig() (AppConfig, error) {
 		OIDCAudience:         envOr("OIDC_AUDIENCE", oidc.DefaultAudience),
 		OIDCServicesJSON:     strings.TrimSpace(os.Getenv("OIDC_SERVICES_JSON")),
 		OIDCServicesFile:     strings.TrimSpace(os.Getenv("OIDC_SERVICES_FILE")),
+		TelemetryBearerToken: strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OAuthStateSecret:     os.Getenv("OAUTH_STATE_SECRET"),
 		AllowedGuildIDs:      allowedGuilds,
 		LiriaToken:           strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),

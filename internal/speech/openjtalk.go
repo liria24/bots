@@ -180,8 +180,16 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	}
 
 	if p.supervisor != nil {
-		return p.synthesizeViaWorker(ctx, voice, normalizedText, norm)
+		start := time.Now()
+		blob, err := p.synthesizeViaWorker(ctx, voice, normalizedText, norm)
+		if err == nil {
+			if sink := metricsSinkFromContext(ctx); sink != nil {
+				sink.SynthMs = time.Since(start).Milliseconds()
+			}
+		}
+		return blob, err
 	}
+	synthStart := time.Now()
 
 	voicePath := filepath.Join(p.voiceDir, filepath.FromSlash(voice.RelPath))
 	args := []string{
@@ -244,6 +252,9 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	opusBlob, err := p.encoder.EncodePCM48kMono(pcm)
 	if err != nil {
 		return nil, fmt.Errorf("openjtalk opus encode: %w", err)
+	}
+	if sink := metricsSinkFromContext(ctx); sink != nil {
+		sink.SynthMs = time.Since(synthStart).Milliseconds()
 	}
 	return opusBlob, nil
 }

@@ -40,23 +40,34 @@ type HealthProvider func() map[string]bool
 
 // Config configures the shared HTTP server module.
 type Config struct {
-	Addr          string
-	PublicBaseURL string
+	Addr                 string
+	PublicBaseURL        string
+	TelemetryBearerToken string
 }
 
 // Server serves /health, OIDC-authenticated /v1/notify (202) and /v1/service/admins,
-// and public vrc-items OAuth2 onboarding endpoints (/install/vrc-items, /oauth/vrc-items/callback).
+// auth-protected /v1/telemetry, and public vrc-items OAuth2 onboarding endpoints.
 type Server struct {
-	cfg        Config
-	verifier   *oidc.Verifier
-	authz      *authz.Authorizer
-	dispatcher *liria.Dispatcher
-	onboarding *vrcitems.OnboardingManager
-	healthFn   HealthProvider
-	logger     *slog.Logger
+	cfg         Config
+	verifier    *oidc.Verifier
+	authz       *authz.Authorizer
+	dispatcher  *liria.Dispatcher
+	onboarding  *vrcitems.OnboardingManager
+	healthFn    HealthProvider
+	telemetryFn atomic.Pointer[func(context.Context) (any, error)]
+	logger      *slog.Logger
 
 	server  *http.Server
 	healthy atomic.Bool
+}
+
+// SetTelemetryProvider registers the handler backing GET /v1/telemetry.
+func (s *Server) SetTelemetryProvider(fn func(context.Context) (any, error)) {
+	if fn == nil {
+		s.telemetryFn.Store(nil)
+		return
+	}
+	s.telemetryFn.Store(&fn)
 }
 
 // NewServer constructs the HTTP Server module.
@@ -108,6 +119,7 @@ func (s *Server) Healthy() bool { return s.healthy.Load() }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /v1/telemetry", s.handleTelemetry)
 	mux.HandleFunc("POST /v1/notify", s.handleNotify)
 	mux.HandleFunc("PUT /v1/service/admins", s.handleServiceAdmins)
 	mux.HandleFunc("GET /install/vrc-items", s.handleInstallVRCItems)
@@ -161,6 +173,54 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"status":  "ok",
 		"modules": modules,
 	})
+}
+
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	if !s.authenticateTelemetry(w, r) {
+		return
+	}
+	fnPtr := s.telemetryFn.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry provider is not configured")
+		return
+	}
+	snap, err := (*fnPtr)(r.Context())
+	if err != nil {
+		s.logger.Error("telemetry snapshot failed", slog.Any("err", err))
+		writeJSONError(w, http.StatusInternalServerError, "telemetry_error", "failed to read telemetry snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) authenticateTelemetry(w http.ResponseWriter, r *http.Request) bool {
+	bearerToken := strings.TrimSpace(s.cfg.TelemetryBearerToken)
+	if bearerToken == "" && s.verifier == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "auth_unavailable", "telemetry authentication is not configured")
+		return false
+	}
+	authzHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authzHeader) < 7 || !strings.EqualFold(authzHeader[:7], "Bearer ") {
+		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
+		return false
+	}
+	token := strings.TrimSpace(authzHeader[7:])
+	if token == "" {
+		writeJSONError(w, http.StatusUnauthorized, "missing_bearer", "Authorization: Bearer token is required")
+		return false
+	}
+	if bearerToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(bearerToken)) == 1 {
+		return true
+	}
+	if s.verifier != nil {
+		if _, err := s.verifier.Verify(r.Context(), token); err == nil {
+			return true
+		} else {
+			s.logger.Warn("telemetry oidc auth rejected", slog.Any("err", err))
+		}
+	}
+	writeJSONError(w, http.StatusUnauthorized, "invalid_token", "telemetry authorization failed")
+	return false
 }
 
 func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
