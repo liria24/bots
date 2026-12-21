@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -23,6 +26,10 @@ const (
 
 	// voiceCloseTimeout bounds waiting for worker shutdown and closing voice.Conn on disconnect.
 	voiceCloseTimeout = 3 * time.Second
+
+	// defaultDisconnectAckWait bounds waiting for Discord to echo VOICE_STATE_UPDATE(channel_id=nil)
+	// before sending a fresh join during voice session recovery.
+	defaultDisconnectAckWait = 1500 * time.Millisecond
 )
 
 // utteranceOpusProvider reads 4-byte little-endian length-prefixed Opus frames directly
@@ -185,12 +192,13 @@ type guildSession struct {
 	workerOnce sync.Once
 	connOpMu   sync.Mutex // serializes async open/move/close transitions on this session
 
-	mu          sync.Mutex
-	conn        voice.Conn
-	stream      *sessionOpusProvider
-	workerDone  chan struct{}
-	synthCancel context.CancelFunc
-	moveCancel  context.CancelFunc
+	mu              sync.Mutex
+	conn            voice.Conn
+	stream          *sessionOpusProvider
+	workerDone      chan struct{}
+	synthCancel     context.CancelFunc
+	moveCancel      context.CancelFunc
+	disconnectAckCh chan struct{}
 }
 
 func (s *guildSession) setMoveCancel(cancel context.CancelFunc) {
@@ -275,9 +283,11 @@ type SessionSnapshot struct {
 // Pipeline orchestrates per-guild voice connections, async VC opening, bounded FIFO playback,
 // empty-VC auto-disconnect, forced VC move tracking, and zero-session unload callbacks.
 type Pipeline struct {
-	synth     Synthesizer
-	logger    *slog.Logger
-	silenceFn func() time.Duration
+	synth             Synthesizer
+	logger            *slog.Logger
+	silenceFn         func() time.Duration
+	disconnectAckWait time.Duration
+	recoverBackoffs   []time.Duration
 
 	mgrMu     sync.RWMutex
 	voiceMgr  VoiceManager
@@ -298,10 +308,12 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		logger = slog.Default()
 	}
 	return &Pipeline{
-		synth:     synth,
-		logger:    logger.With(slog.String("component", "speech-pipeline")),
-		silenceFn: func() time.Duration { return silenceFlushGrace },
-		sessions:  make(map[snowflake.ID]*guildSession),
+		synth:             synth,
+		logger:            logger.With(slog.String("component", "speech-pipeline")),
+		silenceFn:         func() time.Duration { return silenceFlushGrace },
+		disconnectAckWait: defaultDisconnectAckWait,
+		recoverBackoffs:   []time.Duration{0, 2 * time.Second, 5 * time.Second},
+		sessions:          make(map[snowflake.ID]*guildSession),
 	}
 }
 
@@ -730,6 +742,7 @@ func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	sess.moveCancel = nil
 	stream := sess.stream
 	sess.stream = nil
+	sess.disconnectAckCh = nil
 	sess.mu.Unlock()
 
 	if cancelMove != nil {
@@ -859,7 +872,13 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 	if vs.UserID == botID {
 		if vs.ChannelID == nil || *vs.ChannelID == 0 {
 			if sess.moving {
-				// Ignore transient ChannelID=nil emitted by oldConn.Close during a Join/Move transition.
+				sess.mu.Lock()
+				if sess.disconnectAckCh != nil {
+					close(sess.disconnectAckCh)
+					sess.disconnectAckCh = nil
+				}
+				sess.mu.Unlock()
+				// Ignore transient ChannelID=nil emitted by oldConn.Close during a Join/Move/Recover transition.
 				p.mu.Unlock()
 				return
 			}
@@ -1085,6 +1104,274 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 		return
 	}
 	p.mu.Unlock()
+}
+
+// ShouldRecoverVoiceGatewayClose reports whether a voice gateway close error should be
+// recovered by leaving and reopening a fresh voice session instead of relying on disgo's
+// default same-channel reopen (which times out on Discord 4006 when already in the channel).
+func ShouldRecoverVoiceGatewayClose(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || errors.Is(err, discord.ErrGatewayPayload) {
+		return false
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return voice.GatewayCloseEventCodeByCode(closeErr.Code).NewConnection
+	}
+	return true
+}
+
+// RecoverVoiceConn intercepts a recoverable voice gateway close on failedConn and performs
+// a clean leave -> wait disconnect ACK -> fresh conn.Open sequence while keeping the guild
+// TTS session alive. Returns true when disgo's default handleGatewayClose must be suppressed.
+func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn, cause error) bool {
+	if failedConn == nil {
+		return false
+	}
+
+	p.mu.Lock()
+	if p.shuttingDown {
+		p.mu.Unlock()
+		return true
+	}
+	sess, ok := p.sessions[guildID]
+	if !ok {
+		p.mu.Unlock()
+		return true
+	}
+	if sess.getConn() != failedConn {
+		p.mu.Unlock()
+		return true
+	}
+	if sess.moving {
+		p.mu.Unlock()
+		return true
+	}
+	if !ShouldRecoverVoiceGatewayClose(cause) {
+		p.mu.Unlock()
+		return false
+	}
+	if mgr, _ := p.getVoiceManager(); mgr == nil {
+		p.mu.Unlock()
+		return false
+	}
+
+	vcID := sess.voiceChannelID
+	sess.moving = true
+	sess.moveGen++
+	myGen := sess.moveGen
+	moveCtx, moveCancel := context.WithCancel(sess.ctx)
+	sess.setMoveCancel(moveCancel)
+	ackWait := p.disconnectAckWait
+	if ackWait <= 0 {
+		ackWait = defaultDisconnectAckWait
+	}
+	backoffs := make([]time.Duration, len(p.recoverBackoffs))
+	copy(backoffs, p.recoverBackoffs)
+	if len(backoffs) == 0 {
+		backoffs = []time.Duration{0, 2 * time.Second, 5 * time.Second}
+	}
+	p.mu.Unlock()
+
+	p.logger.Warn("voice gateway closed; recovering fresh voice session",
+		slog.String("guild_id", guildID.String()),
+		slog.String("channel_id", vcID.String()),
+		slog.Any("err", cause),
+	)
+
+	go func() {
+		defer moveCancel()
+		sess.connOpMu.Lock()
+		defer sess.connOpMu.Unlock()
+
+		p.mu.Lock()
+		cur, ok := p.sessions[guildID]
+		if !ok || cur != sess || cur.moveGen != myGen {
+			p.mu.Unlock()
+			return
+		}
+		oldConn := cur.takeConn()
+		cur.setStream(nil)
+		ackCh := make(chan struct{})
+		cur.mu.Lock()
+		cur.disconnectAckCh = ackCh
+		cur.mu.Unlock()
+		p.mu.Unlock()
+
+		if oldConn != nil {
+			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+			closeVoiceConn(cCtx, oldConn)
+			cCancel()
+
+			timer := time.NewTimer(ackWait)
+			select {
+			case <-ackCh:
+				timer.Stop()
+			case <-moveCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+
+		p.mu.Lock()
+		cur, ok = p.sessions[guildID]
+		if !ok || cur != sess || cur.moveGen != myGen {
+			p.mu.Unlock()
+			return
+		}
+		cur.mu.Lock()
+		cur.disconnectAckCh = nil
+		cur.mu.Unlock()
+		p.mu.Unlock()
+
+		for attempt, delay := range backoffs {
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-moveCtx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+			if moveCtx.Err() != nil {
+				return
+			}
+
+			p.mu.Lock()
+			cur, ok = p.sessions[guildID]
+			if p.shuttingDown || !ok || cur != sess || cur.moveGen != myGen {
+				p.mu.Unlock()
+				return
+			}
+			curVC := cur.voiceChannelID
+			p.mu.Unlock()
+
+			if ins := p.getInspector(); ins != nil {
+				isStage := ins.IsStageChannel(curVC)
+				cnt, known := ins.NonBotMemberCount(guildID, curVC)
+				if isStage || (known && cnt == 0) {
+					p.logger.Info("aborting voice recovery for empty or stage voice channel",
+						slog.String("guild_id", guildID.String()),
+						slog.String("channel_id", curVC.String()),
+						slog.Bool("stage", isStage),
+					)
+					p.leaveSessionIfGen(guildID, sess, myGen)
+					return
+				}
+			}
+
+			mgr, _ := p.getVoiceManager()
+			if mgr == nil {
+				break
+			}
+
+			p.mu.Lock()
+			cur, ok = p.sessions[guildID]
+			if p.shuttingDown || !ok || cur != sess || cur.moveGen != myGen {
+				p.mu.Unlock()
+				return
+			}
+			newConn := mgr.CreateConn(guildID)
+			cur.setConn(newConn)
+			p.mu.Unlock()
+
+			oCtx, oCancel := context.WithTimeout(moveCtx, 15*time.Second)
+			err := newConn.Open(oCtx, curVC, false, true)
+			oCancel()
+			if err == nil {
+				p.mu.Lock()
+				cur2, ok := p.sessions[guildID]
+				if p.shuttingDown || !ok || cur2 != sess || cur2.moveGen != myGen {
+					p.mu.Unlock()
+					if sess.takeIfConn(newConn) {
+						nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+						closeVoiceConn(nCtx, newConn)
+						nCancel()
+					}
+					return
+				}
+				cur2.moving = false
+				newStream := newSessionOpusProvider()
+				cur2.setStream(newStream)
+				p.mu.Unlock()
+
+				newConn.SetOpusFrameProvider(newStream)
+				p.logger.Info("recovered voice connection with fresh session",
+					slog.String("guild_id", guildID.String()),
+					slog.String("channel_id", curVC.String()),
+					slog.Int("attempt", attempt+1),
+				)
+				return
+			}
+
+			p.logger.Warn("voice recovery attempt failed",
+				slog.String("guild_id", guildID.String()),
+				slog.String("channel_id", curVC.String()),
+				slog.Int("attempt", attempt+1),
+				slog.Any("err", err),
+			)
+			if sess.takeIfConn(newConn) {
+				nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+				closeVoiceConn(nCtx, newConn)
+				nCancel()
+			}
+		}
+
+		if moveCtx.Err() == nil {
+			p.logger.Error("failed to recover voice connection after retries",
+				slog.String("guild_id", guildID.String()),
+				slog.String("channel_id", vcID.String()),
+			)
+			p.leaveSessionIfGen(guildID, sess, myGen)
+		}
+	}()
+
+	return true
+}
+
+// NewRecoveringConnCreateFunc wraps voice.NewConn so recoverable voice gateway closes
+// (such as Discord 4006 Session no longer valid) trigger Pipeline.RecoverVoiceConn
+// (clean leave -> wait disconnect ACK -> fresh join) instead of disgo's same-channel reopen.
+func NewRecoveringConnCreateFunc(p *Pipeline) voice.ConnCreateFunc {
+	return newRecoveringConnCreateFuncWithGateway(p, voice.NewGateway)
+}
+
+func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCreateFunc) voice.ConnCreateFunc {
+	if baseGW == nil {
+		baseGW = voice.NewGateway
+	}
+	return func(guildID snowflake.ID, userID snowflake.ID, voiceStateUpdateFunc voice.StateUpdateFunc, removeConnFunc func(), opts ...voice.ConnConfigOpt) voice.Conn {
+		if p == nil {
+			return voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, opts...)
+		}
+		var (
+			mu          sync.Mutex
+			createdConn voice.Conn
+		)
+		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+1)
+		wrappedOpts = append(wrappedOpts, opts...)
+		wrappedOpts = append(wrappedOpts, voice.WithConnGatewayCreateFunc(
+			func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
+				wrappedClose := func(gw voice.Gateway, err error) {
+					mu.Lock()
+					c := createdConn
+					mu.Unlock()
+					if c != nil && p.RecoverVoiceConn(guildID, c, err) {
+						return
+					}
+					if closeHandlerFunc != nil {
+						closeHandlerFunc(gw, err)
+					}
+				}
+				return baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
+			},
+		))
+		conn := voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, wrappedOpts...)
+		mu.Lock()
+		createdConn = conn
+		mu.Unlock()
+		return conn
+	}
 }
 
 func waitWorkerDone(ctx context.Context, done <-chan struct{}) {

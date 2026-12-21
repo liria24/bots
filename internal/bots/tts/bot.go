@@ -669,6 +669,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		),
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(newDaveSessionCreateFunc(b.logger)),
+			voice.WithConnCreateFunc(speech.NewRecoveringConnCreateFunc(b.pipeline)),
 		),
 		bot.WithEventManagerConfigOpts(
 			bot.WithAsyncEventsEnabled(),
