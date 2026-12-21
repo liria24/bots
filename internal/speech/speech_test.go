@@ -1655,3 +1655,204 @@ func TestReadBoundedOpusBody(t *testing.T) {
 		t.Fatal("expected error for trailing bytes pushing past maxBytes")
 	}
 }
+
+func TestPipelineSkipCurrentPreservesQueueAndSkipClearsAll(t *testing.T) {
+	ctx := context.Background()
+	guildID := snowflake.ID(900)
+	vcID := snowflake.ID(901)
+	tcID := snowflake.ID(902)
+	botID := snowflake.ID(999)
+
+	var (
+		mu      sync.Mutex
+		seen    []string
+		started = make(chan string, 4)
+		blockCh = make(chan struct{})
+	)
+	synth := &sequenceBlockingSynth{
+		onSynth: func(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+			mu.Lock()
+			seen = append(seen, req.Text)
+			mu.Unlock()
+			started <- req.Text
+			if req.Text == "first" || req.Text == "clear1" {
+				select {
+				case <-blockCh:
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
+				}
+			}
+			return makeDummyOpusLE32(1), false, nil
+		},
+	}
+
+	p := NewPipeline(synth, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	conn := &drainingFakeVoiceConn{
+		fakeVoiceConn: fakeVoiceConn{openCh: make(chan snowflake.ID, 4), closeCh: make(chan struct{}, 4)},
+		stopCh:        make(chan struct{}),
+	}
+	defer close(conn.stopCh)
+	p.SetVoiceManager(&fakeVoiceMgr{factory: func(_ snowflake.ID) voice.Conn { return conn }}, botID)
+	defer p.Shutdown(context.Background())
+
+	ready := make(chan error, 1)
+	if err := p.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-conn.openCh
+	<-ready
+
+	req := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: DefaultOpenJTalkVoiceID}
+	if _, err := p.EnqueueText(guildID, tcID, "first", req, nil, 90, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnqueueText(guildID, tcID, "second", req, nil, 90, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := <-started; got != "first" {
+		t.Fatalf("expected first started, got %q", got)
+	}
+	if !p.SkipCurrent(guildID) {
+		t.Fatal("expected SkipCurrent to return true")
+	}
+	select {
+	case got := <-started:
+		if got != "second" {
+			t.Fatalf("expected second to play after SkipCurrent, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second message after SkipCurrent")
+	}
+
+	// Verify Skip clears pending queue.
+	if _, err := p.EnqueueText(guildID, tcID, "clear1", req, nil, 90, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnqueueText(guildID, tcID, "clear2", req, nil, 90, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-started:
+		if got != "clear1" {
+			t.Fatalf("expected clear1 started, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for clear1 to start")
+	}
+	if !p.Skip(guildID) {
+		t.Fatal("expected Skip to return true")
+	}
+	select {
+	case unexpected := <-started:
+		t.Fatalf("expected queue cleared by Skip, but got %q", unexpected)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+type drainingFakeVoiceConn struct {
+	fakeVoiceConn
+	stopCh chan struct{}
+}
+
+func (d *drainingFakeVoiceConn) SetOpusFrameProvider(prov voice.OpusFrameProvider) {
+	d.fakeVoiceConn.SetOpusFrameProvider(prov)
+	go func() {
+		for {
+			select {
+			case <-d.stopCh:
+				return
+			default:
+				if _, err := prov.ProvideOpusFrame(); err != nil {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}
+	}()
+}
+
+type sequenceBlockingSynth struct {
+	onSynth func(ctx context.Context, req SynthesisRequest) ([]byte, bool, error)
+}
+
+func (s *sequenceBlockingSynth) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
+	return s.onSynth(ctx, req)
+}
+
+func TestNormalizedPitchScaleConversion(t *testing.T) {
+	cases := []struct {
+		provider string
+		native   float64
+		norm     float64
+	}{
+		{ProviderOpenJTalk, 0, 0},
+		{ProviderOpenJTalk, 12, 5},
+		{ProviderOpenJTalk, -12, -5},
+		{ProviderOpenJTalk, 6, 2.5},
+		{ProviderOpenJTalk, 99, 5},
+		{ProviderChibi, 0, 0},
+		{ProviderChibi, 6, 5},
+		{ProviderChibi, -3, -2.5},
+		{ProviderVoicevox, 0, 0},
+		{ProviderVoicevox, 0.15, 5},
+		{ProviderVoicevox, -0.075, -2.5},
+		{ProviderVoicevox, -1.0, -5},
+	}
+	for _, tc := range cases {
+		got := NormalizePitchToScale(tc.provider, tc.native)
+		if math.Abs(got-tc.norm) > 1e-6 {
+			t.Fatalf("NormalizePitchToScale(%s, %v) = %v, want %v", tc.provider, tc.native, got, tc.norm)
+		}
+		if math.Signbit(got) && got == 0 {
+			t.Fatalf("NormalizePitchToScale(%s, %v) returned -0.0", tc.provider, tc.native)
+		}
+	}
+
+	// Denormalization + clamping + rounding.
+	if got := DenormalizePitchFromScale(ProviderOpenJTalk, 5); got != 12 {
+		t.Fatalf("openjtalk +5 => %v", got)
+	}
+	if got := DenormalizePitchFromScale(ProviderChibi, -5); got != -6 {
+		t.Fatalf("chibi -5 => %v", got)
+	}
+	if got := DenormalizePitchFromScale(ProviderVoicevox, 2.5); got != 0.075 {
+		t.Fatalf("voicevox +2.5 => %v", got)
+	}
+	if got := DenormalizePitchFromScale(ProviderVoicevox, 99); got != 0.15 {
+		t.Fatalf("voicevox clamp => %v", got)
+	}
+	if got := DenormalizePitchFromScale(ProviderOpenJTalk, math.Copysign(0, -1)); got != 0 || math.Signbit(got) {
+		t.Fatalf("expected +0.0, got %v", got)
+	}
+}
+
+func TestSpeakerCatalogGrouping(t *testing.T) {
+	cat := NewSpeakerCatalog(nil, nil)
+	if err := cat.UpdateFromSpeakers(context.Background(), []Style{
+		{ID: 1, SpeakerName: "ずんだもん", StyleName: "あまあま", SpeakerUUID: "z"},
+		{ID: 3, SpeakerName: "ずんだもん", StyleName: "ノーマル", SpeakerUUID: "z"},
+		{ID: 2, SpeakerName: "四国めたん", StyleName: "ノーマル", SpeakerUUID: "m"},
+		{ID: 8, SpeakerName: "春日部つむぎ", StyleName: "あまあま", SpeakerUUID: "t"},
+	}); err != nil {
+		t.Fatalf("UpdateFromSpeakers: %v", err)
+	}
+
+	groups := cat.Speakers()
+	if len(groups) != 3 {
+		t.Fatalf("expected 3 speaker groups, got %d", len(groups))
+	}
+	if groups[0].SpeakerName != "ずんだもん" || groups[0].PreferredStyle().ID != 3 {
+		t.Fatalf("expected zundamon first with preferred style 3, got %+v", groups[0])
+	}
+	if groups[1].SpeakerName != "四国めたん" || groups[1].PreferredStyle().ID != 2 {
+		t.Fatalf("expected metan second with preferred style 2, got %+v", groups[1])
+	}
+	if groups[2].SpeakerName != "春日部つむぎ" || groups[2].PreferredStyle().ID != 8 {
+		t.Fatalf("expected tsumugi third falling back to first style 8, got %+v", groups[2])
+	}
+	zStyles := cat.StylesForSpeaker("ずんだもん")
+	if len(zStyles) != 2 || zStyles[0].ID != 1 || zStyles[1].ID != 3 {
+		t.Fatalf("unexpected zundamon styles: %+v", zStyles)
+	}
+}

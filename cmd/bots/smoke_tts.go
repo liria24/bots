@@ -89,7 +89,7 @@ func runSmokeTTS() error {
 		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
 		SingleEngineMode:     cfg.TTSSingleEngineMode,
 		LogLevel:             cfg.LogLevel,
-	}, st, guildguard.New(nil, logger), logger)
+	}, st, nil, guildguard.New(nil, logger), logger)
 	defer func() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer sCancel()

@@ -25,6 +25,7 @@ type AppConfig struct {
 	TelemetryBearerToken string
 	OAuthStateSecret     string
 	AllowedGuildIDs      []snowflake.ID
+	OwnerGuildID         snowflake.ID
 	LiriaToken           string
 	LiriaOwnerUserIDs    []snowflake.ID
 	VRCItemsToken        string
@@ -74,6 +75,13 @@ func LoadConfig() (AppConfig, error) {
 	allowedGuilds, err := parseSnowflakeList(os.Getenv("ALLOWED_GUILD_IDS"))
 	if err != nil {
 		return AppConfig{}, fmt.Errorf("ALLOWED_GUILD_IDS: %w", err)
+	}
+	var ownerGuildID snowflake.ID
+	if raw := strings.TrimSpace(os.Getenv("OWNER_GUILD_ID")); raw != "" {
+		ownerGuildID, err = snowflake.Parse(raw)
+		if err != nil {
+			return AppConfig{}, fmt.Errorf("OWNER_GUILD_ID: %w", err)
+		}
 	}
 	ownerUsers, err := parseSnowflakeList(os.Getenv("LIRIA_OWNER_USER_IDS"))
 	if err != nil {
@@ -192,6 +200,7 @@ func LoadConfig() (AppConfig, error) {
 		TelemetryBearerToken: strings.TrimSpace(os.Getenv("TELEMETRY_BEARER_TOKEN")),
 		OAuthStateSecret:     os.Getenv("OAUTH_STATE_SECRET"),
 		AllowedGuildIDs:      allowedGuilds,
+		OwnerGuildID:         ownerGuildID,
 		LiriaToken:           strings.TrimSpace(os.Getenv("LIRIA_DISCORD_TOKEN")),
 		LiriaOwnerUserIDs:    ownerUsers,
 		VRCItemsToken:        strings.TrimSpace(os.Getenv("VRCITEMS_DISCORD_TOKEN")),

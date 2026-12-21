@@ -236,8 +236,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("expected bots.db schema_migrations version 7, got %d", version)
+	if version != 8 {
+		t.Fatalf("expected bots.db schema_migrations version 8, got %d", version)
 	}
 
 	var cacheVersion int
@@ -275,7 +275,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 		t.Fatalf("GetTTSGuildSettings default: %v", err)
 	}
 	if def.DefaultProvider != "openjtalk" || def.DefaultVoiceID != "mei_normal" || def.AutoAssignOpenJTalk ||
-		def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice {
+		def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice ||
+		def.ReadVCMembersOnly || !def.AllowMemberDict {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -283,6 +284,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	def.DefaultVoiceID = "takumi_happy"
 	def.AutoAssignOpenJTalk = true
 	def.AutoReadTextInVoice = false
+	def.ReadVCMembersOnly = true
+	def.AllowMemberDict = false
 	def.VolumePercent = 125
 	if err := s.UpsertTTSGuildSettings(ctx, def); err != nil {
 		t.Fatalf("UpsertTTSGuildSettings: %v", err)
@@ -292,7 +295,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTTSGuildSettings saved: %v", err)
 	}
-	if got.VolumePercent != 125 || got.DefaultProvider != "voicevox" || got.DefaultVoiceID != "takumi_happy" || !got.AutoAssignOpenJTalk || got.AutoReadTextInVoice {
+	if got.VolumePercent != 125 || got.DefaultProvider != "voicevox" || got.DefaultVoiceID != "takumi_happy" ||
+		!got.AutoAssignOpenJTalk || got.AutoReadTextInVoice || !got.ReadVCMembersOnly || got.AllowMemberDict {
 		t.Fatalf("unexpected saved settings: %+v", got)
 	}
 }

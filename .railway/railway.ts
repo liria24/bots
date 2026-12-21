@@ -47,6 +47,7 @@ export default defineRailway(() => {
             OIDC_AUDIENCE: "https://discord.liria.me",
             VRCITEMS_MODE: "active",
             VOICEVOX_VVM_TIER: "commercial",
+            OWNER_GUILD_ID: "1129636085207683092",
             LIRIA_DISCORD_TOKEN: preserve(),
             LIRIA_OWNER_USER_IDS: preserve(),
             VRCITEMS_DISCORD_TOKEN: preserve(),

@@ -216,6 +216,13 @@ var botsMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_tts_telemetry_rollup_window ON tts_telemetry_rollup (window_start DESC);`,
 		},
 	},
+	{
+		version: 8,
+		stmts: []string{
+			`ALTER TABLE tts_guild_settings ADD COLUMN read_vc_members_only INTEGER NOT NULL DEFAULT 0;`,
+			`ALTER TABLE tts_guild_settings ADD COLUMN allow_member_dict INTEGER NOT NULL DEFAULT 1;`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{

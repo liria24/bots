@@ -35,6 +35,9 @@ const (
 
 	MinOpenJTalkAlpha = 0.40
 	MaxOpenJTalkAlpha = 0.70
+
+	MinNormalizedPitch = -5.0
+	MaxNormalizedPitch = 5.0
 )
 
 // ErrUnknownProvider is returned when a synthesis request specifies an unregistered provider.
@@ -134,6 +137,60 @@ func ClampOpenJTalkAlpha(v float64) float64 {
 		return MaxOpenJTalkAlpha
 	}
 	return v
+}
+
+func providerPitchMax(provider string) float64 {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case ProviderVoicevox:
+		return MaxVoicevoxPitch
+	case ProviderChibi:
+		return MaxChibiPitch
+	default:
+		return MaxOpenJTalkPitch
+	}
+}
+
+// NormalizePitchToScale maps a provider-native pitch value into the unified [-5.0, +5.0] UI scale.
+func NormalizePitchToScale(provider string, nativePitch float64) float64 {
+	if math.IsNaN(nativePitch) || math.IsInf(nativePitch, 0) {
+		return 0.0
+	}
+	maxNative := providerPitchMax(provider)
+	if nativePitch < -maxNative {
+		nativePitch = -maxNative
+	} else if nativePitch > maxNative {
+		nativePitch = maxNative
+	}
+	norm := (nativePitch / maxNative) * MaxNormalizedPitch
+	norm = math.Round(norm*100) / 100
+	if math.Abs(norm) < 1e-9 {
+		return 0.0
+	}
+	return norm
+}
+
+// DenormalizePitchFromScale maps a unified [-5.0, +5.0] UI pitch value into provider-native units.
+func DenormalizePitchFromScale(provider string, normPitch float64) float64 {
+	if math.IsNaN(normPitch) || math.IsInf(normPitch, 0) {
+		return 0.0
+	}
+	if normPitch < MinNormalizedPitch {
+		normPitch = MinNormalizedPitch
+	} else if normPitch > MaxNormalizedPitch {
+		normPitch = MaxNormalizedPitch
+	}
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	maxNative := providerPitchMax(prov)
+	native := (normPitch / MaxNormalizedPitch) * maxNative
+	if prov == ProviderVoicevox {
+		native = math.Round(native*1000) / 1000
+	} else {
+		native = math.Round(native*100) / 100
+	}
+	if math.Abs(native) < 1e-9 {
+		return 0.0
+	}
+	return native
 }
 
 // NormalizeRequest normalizes provider name, text whitespace, voice/style defaults, and acoustic clamps.

@@ -20,6 +20,7 @@ import (
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform"
+	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
@@ -34,6 +35,7 @@ const (
 // Config configures the private TTS bot module (`tts`).
 type Config struct {
 	Token                string
+	OwnerGuildID         snowflake.ID
 	VoicevoxMode         string
 	VoicevoxURL          string
 	VoicevoxAPIKey       string
@@ -69,6 +71,7 @@ type Config struct {
 type Bot struct {
 	cfg           Config
 	store         *store.Store
+	authz         *authz.Authorizer
 	guard         *guildguard.Guard
 	catalog       *speech.SpeakerCatalog
 	prewarm       *speech.PrewarmTracker
@@ -323,7 +326,7 @@ func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
 // smart prewarm/unload, guild dictionary caching, and bounded audio caching.
-func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.Logger) *Bot {
+func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, guard *guildguard.Guard, logger *slog.Logger) *Bot {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -450,6 +453,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	b := &Bot{
 		cfg:               cfg,
 		store:             st,
+		authz:             az,
 		guard:             guard,
 		catalog:           catalog,
 		prewarm:           prewarm,
@@ -545,8 +549,19 @@ func (b *Bot) OpenJTalk() *speech.OpenJTalkProvider { return b.openjtalk }
 // Residency returns the dynamic RAM ResidencyController managed by this Bot.
 func (b *Bot) Residency() *speech.ResidencyController { return b.residency }
 
+func (b *Bot) isOwner(userID snowflake.ID) bool {
+	return b.authz != nil && b.authz.IsOwner(userID)
+}
+
 // TelemetrySnapshot returns sleep-safe live runtime metrics plus 24h/7d SQLite rollups.
 func (b *Bot) TelemetrySnapshot(ctx context.Context) (speech.TelemetryResponse, error) {
+	return b.telemetry.Snapshot(ctx)
+}
+
+// SampleAndTelemetrySnapshot samples already-running processes without waking sleeping workers
+// and returns the refreshed telemetry snapshot.
+func (b *Bot) SampleAndTelemetrySnapshot(ctx context.Context) (speech.TelemetryResponse, error) {
+	b.telemetry.SampleOnce(ctx)
 	return b.telemetry.Snapshot(ctx)
 }
 
@@ -695,11 +710,21 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("tts GetCurrentApplication: %w", err)
 	}
+	b.authz.SyncApplication(app)
 	b.pipeline.SetVoiceManager(client.VoiceManager, app.ID)
 	b.pipeline.SetInspector(disgoVoiceInspector{client: client})
 
-	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(), rest.WithCtx(ctx)); err != nil {
+	includeGlobalTelemetry := b.cfg.OwnerGuildID == 0
+	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommands(includeGlobalTelemetry), rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("tts SetGlobalCommands: %w", err)
+	}
+	if b.cfg.OwnerGuildID != 0 {
+		if _, err := client.Rest.SetGuildCommands(app.ID, b.cfg.OwnerGuildID, buildOwnerSlashCommands(), rest.WithCtx(ctx)); err != nil {
+			b.logger.Error("failed to register owner guild slash commands",
+				slog.String("owner_guild_id", b.cfg.OwnerGuildID.String()),
+				slog.Any("err", err),
+			)
+		}
 	}
 
 	if err := client.OpenGateway(ctx); err != nil {
@@ -773,7 +798,16 @@ func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("tts logged in", slog.String("user", e.User.Tag()))
 	b.pipeline.SetVoiceManager(e.Client().VoiceManager, e.User.ID)
 
-	b.enforceReadyGuilds(e.Client(), e.Guilds)
+	client := e.Client()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx)); err == nil {
+			b.authz.SyncApplication(app)
+		}
+	}()
+
+	b.enforceReadyGuilds(client, e.Guilds)
 }
 
 func (b *Bot) onGuildReady(e *events.GuildReady) {
@@ -921,46 +955,69 @@ func (b *Bot) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 	b.pipeline.HandleVoiceStateUpdate(e.VoiceState, e.Member.User.Bot)
 }
 
+func shouldIgnoreTTSMessage(raw string) bool {
+	content := strings.TrimSpace(raw)
+	if content == "" {
+		return true
+	}
+	return strings.HasPrefix(content, "/") || strings.HasPrefix(content, ";") || strings.HasPrefix(content, "；")
+}
+
 func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
-	if e.Message.Author.Bot || e.Message.Author.System {
-		return
+	b.handleIncomingGuildMessage(
+		e.GuildID,
+		e.ChannelID,
+		e.Message.Author.ID,
+		e.Message.Author.Bot,
+		e.Message.Author.System,
+		e.Message.Content,
+	)
+}
+
+func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.ID, isBot, isSystem bool, rawContent string) bool {
+	if isBot || isSystem {
+		return false
 	}
-	if !b.guard.IsAllowed(e.GuildID) {
-		return
+	if !b.guard.IsAllowed(guildID) {
+		return false
 	}
-	content := strings.TrimSpace(e.Message.Content)
-	if content == "" || strings.HasPrefix(content, "/") {
-		return
+	content := strings.TrimSpace(rawContent)
+	if shouldIgnoreTTSMessage(content) {
+		return false
 	}
 
-	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(e.GuildID)
+	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
 	if !connected {
-		return
+		return false
 	}
 	// Fast-path filter before hitting SQLite.
-	if !speech.ShouldMonitorChannel(vcID, monitoredTC, e.ChannelID, true) {
-		return
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, true) {
+		return false
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, e.GuildID.String(), e.Message.Author.ID.String())
+	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), authorID.String())
 	if err != nil {
 		b.logger.Warn("tts settings lookup failed; disabling TiV fallback for this message",
-			slog.String("guild_id", e.GuildID.String()),
+			slog.String("guild_id", guildID.String()),
 			slog.Any("err", err),
 		)
 		guildCfg.AutoReadTextInVoice = false
 	}
-	if !speech.ShouldMonitorChannel(vcID, monitoredTC, e.ChannelID, guildCfg.AutoReadTextInVoice) {
+	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, guildCfg.AutoReadTextInVoice) {
 		cancel()
-		return
+		return false
 	}
-	dictRules := b.dictCache.Get(ctx, e.GuildID.String())
+	if guildCfg.ReadVCMembersOnly && !b.pipeline.IsMemberInVC(guildID, authorID) {
+		cancel()
+		return false
+	}
+	dictRules := b.dictCache.Get(ctx, guildID.String())
 	cancel()
 
 	if _, err := b.pipeline.EnqueueText(
-		e.GuildID,
-		e.ChannelID,
+		guildID,
+		channelID,
 		content,
 		req,
 		dictRules,
@@ -968,10 +1025,12 @@ func (b *Bot) onGuildMessageCreate(e *events.GuildMessageCreate) {
 		guildCfg.AutoReadTextInVoice,
 	); err != nil {
 		b.logger.Warn("failed to enqueue tts text",
-			slog.String("guild_id", e.GuildID.String()),
+			slog.String("guild_id", guildID.String()),
 			slog.Any("err", err),
 		)
+		return false
 	}
+	return true
 }
 
 func (b *Bot) onGuildMemberTypingStart(e *events.GuildMemberTypingStart) {
@@ -1279,6 +1338,8 @@ func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
 		VolumePercent:       speech.DefaultVolumePercent,
 		MaxChars:            speech.DefaultMaxChunkRunes,
 		AutoReadTextInVoice: true,
+		ReadVCMembersOnly:   false,
+		AllowMemberDict:     true,
 	}
 }
 
