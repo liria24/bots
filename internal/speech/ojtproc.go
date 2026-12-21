@@ -231,6 +231,16 @@ func (s *OpenJTalkSupervisor) IsRunning() bool {
 	return ok
 }
 
+// PID returns the OS process ID of the running ojt-worker subprocess, or 0 when stopped.
+func (s *OpenJTalkSupervisor) PID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateRunning || s.proc == nil || s.proc.cmd == nil || s.proc.cmd.Process == nil {
+		return 0
+	}
+	return s.proc.cmd.Process.Pid
+}
+
 // EnsureRunning guarantees a healthy ojt-worker subprocess is listening on the UNIX socket.
 func (s *OpenJTalkSupervisor) EnsureRunning(ctx context.Context) error {
 	_, err := s.ensureRunningGen(ctx)

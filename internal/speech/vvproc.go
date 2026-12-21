@@ -92,6 +92,7 @@ type VoicevoxSupervisorConfig struct {
 	MaxCrashBackoff     time.Duration
 	KillGrace           time.Duration
 	OnExit              func()
+	OnReady             func(ctx context.Context)
 
 	// Unexported test hooks (never set in production).
 	euidFn              func() int
@@ -212,8 +213,8 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 		DisableCompression:  true,
 		ReadBufferSize:      32 * 1024,
 		WriteBufferSize:     8 * 1024,
-		MaxIdleConns:        4,
-		MaxIdleConnsPerHost: 2,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     30 * time.Second,
 	}
 	s.transport = tr
@@ -314,7 +315,7 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_CORE_LAZY_JTALK=true",
 			"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 			"VV_CORE_DECODE_CHUNK_FRAMES=250",
-			"VV_CORE_PURGE_ALLOCATOR=true",
+			"VV_CORE_PURGE_ALLOCATOR=false",
 			"GOMEMLIMIT=128MiB",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
@@ -366,6 +367,16 @@ func (s *VoicevoxSupervisor) IsRunning() bool {
 	ok := s.state == StateRunning && s.proc != nil
 	s.mu.Unlock()
 	return ok
+}
+
+// PID returns the OS process ID of the running voicevox-go subprocess, or 0 when stopped.
+func (s *VoicevoxSupervisor) PID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateRunning || s.proc == nil || s.proc.cmd == nil || s.proc.cmd.Process == nil {
+		return 0
+	}
+	return s.proc.cmd.Process.Pid
 }
 
 // BinaryFingerprint returns "<size>:<mtime_unix>" for the configured voicevox-go binary.
@@ -878,6 +889,14 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 		slog.Int("pid", mp.cmd.Process.Pid),
 		slog.String("socket", s.ResolvedSocketPath()),
 	)
+	if s.cfg.OnReady != nil {
+		onReady := s.cfg.OnReady
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), policyApplyTimeout)
+			defer cancel()
+			onReady(ctx)
+		}()
+	}
 }
 
 func (s *VoicevoxSupervisor) spawnProcess(gen uint64) (*managedProcess, error) {

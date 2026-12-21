@@ -1,0 +1,220 @@
+package speech
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
+	now := time.Unix(1750000000, 0).UTC()
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var appliedMu sync.Mutex
+	var applied []VoicevoxPoolPolicy
+	appliedCh := make(chan VoicevoxPoolPolicy, 16)
+
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     384,
+		CgroupLimitBytes: 4 << 30, // 4 GiB -> plenty of room
+		ParentReserveMB:  512,
+		RecentWindow:     5 * time.Minute,
+		DemoteDelay:      60 * time.Millisecond,
+		Now:              clock,
+		ApplyPolicy: func(_ context.Context, p VoicevoxPoolPolicy) error {
+			appliedMu.Lock()
+			applied = append(applied, p)
+			appliedMu.Unlock()
+			select {
+			case appliedCh <- p:
+			default:
+			}
+			return nil
+		},
+	})
+	defer rc.Close()
+
+	waitPolicy := func(t *testing.T, label string) VoicevoxPoolPolicy {
+		t.Helper()
+		select {
+		case p := <-appliedCh:
+			return p
+		case <-time.After(time.Second):
+			t.Fatalf("%s: timed out waiting for policy apply", label)
+			return VoicevoxPoolPolicy{}
+		}
+	}
+
+	// Starts in TierSleep with single-engine enabled.
+	if s := rc.Snapshot(); s.Tier != "sleep" || !s.SingleEngineActive {
+		t.Fatalf("initial snapshot unexpected: %+v", s)
+	}
+
+	// 1 VC -> immediate promotion to TierEco (Base=1, Max=2, PurgeOnEvict=true).
+	rc.OnSessionsChanged(1)
+	p := waitPolicy(t, "eco")
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 440 {
+		t.Fatalf("unexpected eco policy: %+v", p)
+	}
+	if !rc.ShouldEnforceSingleEngine() {
+		t.Fatal("expected single-engine enforced at 1 VC")
+	}
+
+	// 3 recent VVMs in Eco immediately expand MaxSlots to 3.
+	rc.RecordVoicevoxModel("m1")
+	rc.RecordVoicevoxModel("m2")
+	rc.RecordVoicevoxModel("m3")
+	p = waitPolicy(t, "eco-3-vvms")
+	if p.MaxSlots != 3 {
+		t.Fatalf("expected MaxSlots=3 after 3 models, got %+v", p)
+	}
+
+	// 2 VCs -> stays Eco but disables single-engine mutual exclusion.
+	rc.OnSessionsChanged(2)
+	if rc.ShouldEnforceSingleEngine() {
+		t.Fatal("expected single-engine disabled at 2 VCs")
+	}
+
+	// 3 VCs -> immediate promotion to TierWarm (Base=3, Max=4, PurgeOnEvict=false).
+	rc.OnSessionsChanged(3)
+	p = waitPolicy(t, "warm")
+	if p.BaseSlots != 3 || p.MaxSlots != 4 || p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 950 {
+		t.Fatalf("unexpected warm policy: %+v", p)
+	}
+
+	// 8 VCs -> immediate promotion to TierScale (Base=8, Max=12, both purge flags false).
+	rc.OnSessionsChanged(8)
+	p = waitPolicy(t, "scale")
+	if p.BaseSlots != 8 || p.MaxSlots != 12 || p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 1600 {
+		t.Fatalf("unexpected scale policy: %+v", p)
+	}
+
+	// Demote 8 -> 2 is debounced; re-promoting to 8 cancels the pending demotion.
+	rc.OnSessionsChanged(2)
+	if rc.Snapshot().Tier != "scale" {
+		t.Fatalf("expected immediate tier to stay scale during demote debounce, got %+v", rc.Snapshot())
+	}
+	rc.OnSessionsChanged(8)
+	time.Sleep(90 * time.Millisecond)
+	if rc.Snapshot().Tier != "scale" {
+		t.Fatalf("expected re-promotion to cancel pending demote, got %+v", rc.Snapshot())
+	}
+
+	// Advance past 5-minute window so old models expire, then demote 8 -> 1 and wait for debounce.
+	advance(6 * time.Minute)
+	rc.OnSessionsChanged(1)
+	p = waitPolicy(t, "debounced-eco")
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || !p.PurgeOnEvict {
+		t.Fatalf("unexpected demoted eco policy: %+v", p)
+	}
+	if s := rc.Snapshot(); s.Tier != "eco" || s.RecentVVMs != 0 || !s.SingleEngineActive {
+		t.Fatalf("unexpected snapshot after demote: %+v", s)
+	}
+
+	// Drop to 0 VCs -> TierSleep without calling applyPolicy.
+	appliedMu.Lock()
+	beforeSleep := len(applied)
+	appliedMu.Unlock()
+	rc.OnSessionsChanged(0)
+	time.Sleep(20 * time.Millisecond)
+	appliedMu.Lock()
+	afterSleep := len(applied)
+	appliedMu.Unlock()
+	if afterSleep != beforeSleep {
+		t.Fatalf("expected zero applyPolicy calls on transition to sleep, got %d -> %d", beforeSleep, afterSleep)
+	}
+	if rc.Snapshot().Tier != "sleep" {
+		t.Fatalf("expected TierSleep, got %+v", rc.Snapshot())
+	}
+}
+
+func TestParseCgroupMemoryMaxAndBudgetClamp(t *testing.T) {
+	if _, ok := parseCgroupMemoryMax("max\n"); ok {
+		t.Fatal("expected 'max' treated as unlimited")
+	}
+	if _, ok := parseCgroupMemoryMax("9223372036854771712\n"); ok {
+		t.Fatal("expected huge cgroup v1 sentinel treated as unlimited")
+	}
+	got, ok := parseCgroupMemoryMax("1073741824\n")
+	if !ok || got != 1<<30 {
+		t.Fatalf("parseCgroupMemoryMax(1GiB) = (%d, %v), want (%d, true)", got, ok, int64(1<<30))
+	}
+
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     384,
+		CgroupLimitBytes: 1024 << 20, // 1024 MiB
+		ParentReserveMB:  512,        // avail=512 MiB -> 80% budget = 409 MiB
+	})
+	defer rc.Close()
+
+	rc.OnSessionsChanged(10) // requests TierScale (1600 MiB, 8..12 slots)
+	s := rc.Snapshot()
+	if s.ChildBudgetMB != 409 {
+		t.Fatalf("ChildBudgetMB = %d, want 409", s.ChildBudgetMB)
+	}
+	if s.Policy.MaxRSSMB > 409 {
+		t.Fatalf("MaxRSSMB = %d exceeds budget 409", s.Policy.MaxRSSMB)
+	}
+	// (409 - 100) / 90 = 3 slots max.
+	if s.Policy.MaxSlots > 3 || s.Policy.BaseSlots > s.Policy.MaxSlots {
+		t.Fatalf("slots not clamped to cgroup budget: %+v", s.Policy)
+	}
+}
+
+func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/v1/pool/policy" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path == "/version" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	wakeup := NewWakeupGate(srv.URL, nil)
+	vv := NewVoicevoxClient(srv.URL, wakeup, nil, nil)
+
+	// Sleeping remote server -> ZERO HTTP requests.
+	if err := vv.UpdatePoolPolicy(context.Background(), VoicevoxPoolPolicy{BaseSlots: 1, MaxSlots: 2}); err != nil {
+		t.Fatalf("expected nil when sleeping, got %v", err)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 HTTP requests while sleeping, got %d", got)
+	}
+
+	// Awake server returning 404 -> ErrPolicyUnsupported.
+	wakeup.MarkAwake()
+	err := vv.UpdatePoolPolicy(context.Background(), VoicevoxPoolPolicy{BaseSlots: 1, MaxSlots: 2})
+	if !errors.Is(err, ErrPolicyUnsupported) {
+		t.Fatalf("expected ErrPolicyUnsupported on 404, got %v", err)
+	}
+
+	// Embedded stopped supervisor -> ZERO HTTP requests.
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{BinaryPath: "/nonexistent/voicevox-go"}, nil)
+	vvEmb := NewVoicevoxClient("", nil, nil, nil, WithVoicevoxSupervisor(sup))
+	if err := vvEmb.UpdatePoolPolicy(context.Background(), VoicevoxPoolPolicy{BaseSlots: 1, MaxSlots: 2}); err != nil {
+		t.Fatalf("expected nil when embedded supervisor stopped, got %v", err)
+	}
+}
