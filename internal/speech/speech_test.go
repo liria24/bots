@@ -2537,3 +2537,149 @@ func TestSessionOpusProviderDetachesMalformedAndPlayOneTimesOut(t *testing.T) {
 		t.Fatalf("expected playback timeout error, got %v", err)
 	}
 }
+
+func TestChunkerPreservesSpacesInLongSentences(t *testing.T) {
+	longEN := "This is a very long English sentence with many words that definitely exceeds ninety runes in total length for TTS testing"
+	chunks := ChunkTextWithRules(longEN, nil, 90)
+	if len(chunks) < 2 {
+		t.Fatalf("expected long English sentence split into >=2 chunks, got %v", chunks)
+	}
+	joined := strings.Join(chunks, " ")
+	if joined != longEN {
+		t.Fatalf("expected spaces preserved across long English chunking:\ngot:  %q\nwant: %q", joined, longEN)
+	}
+
+	jp := "こんにちは、今日はとてもいい天気ですね、散歩に行きましょう、公園でコーヒーを飲んでゆっくり休んでから家に帰ります、明日も早いので早めに寝ましょう、明後日は友達と映画を見に行く予定なので楽しみです、準備もしっかり済ませておきます"
+	jpChunks := ChunkTextWithRules(jp, nil, 90)
+	if len(jpChunks) < 2 || strings.Contains(jpChunks[0], "、 ") {
+		t.Fatalf("expected Japanese comma-delimited clauses joined without extra spaces: %v", jpChunks)
+	}
+}
+
+type truncatedBodyRoundTripper struct {
+	calls atomic.Int32
+}
+
+func (rt *truncatedBodyRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/version" {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`"0.17.1"`)),
+			Request:    r,
+		}, nil
+	}
+	if rt.calls.Add(1) == 1 {
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write([]byte{1, 2})
+			_ = pw.CloseWithError(errors.New("simulated mid-body socket reset"))
+		}()
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 100,
+			Header:        http.Header{"Content-Type": {"application/x-length-prefixed-opus"}},
+			Body:          pr,
+			Request:       r,
+		}, nil
+	}
+	blob := makeDummyOpusLE32(1)
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: int64(len(blob)),
+		Header:        http.Header{"Content-Type": {"application/x-length-prefixed-opus"}},
+		Body:          io.NopCloser(bytes.NewReader(blob)),
+		Request:       r,
+	}, nil
+}
+
+func TestVoicevoxMidBodyResetRetriesAsTransportError(t *testing.T) {
+	rt := &truncatedBodyRoundTripper{}
+	httpClient := &http.Client{Transport: rt}
+	gate := NewWakeupGate("http://127.0.0.1:1", nil, WithWakeupHTTPClient(httpClient), WithWakeupBackoff(5*time.Millisecond, 10*time.Millisecond, time.Second))
+	vv := NewVoicevoxClient("http://127.0.0.1:1", gate, nil, nil, WithVoicevoxHTTPClient(httpClient))
+
+	blob, _, err := vv.Synthesize(context.Background(), SynthesisRequest{Text: "テスト", StyleID: 3})
+	if err != nil || len(blob) == 0 {
+		t.Fatalf("expected retry success after mid-body socket reset, got len=%d err=%v", len(blob), err)
+	}
+	if rt.calls.Load() < 2 {
+		t.Fatalf("expected >=2 /v1/tts attempts, got %d", rt.calls.Load())
+	}
+}
+
+func TestPipelineVoiceServerUpdateMigrationAndAllClosedTOCTOU(t *testing.T) {
+	ctx := context.Background()
+	guildID := snowflake.ID(920)
+	botID := snowflake.ID(999)
+	vcID := snowflake.ID(101)
+
+	p := NewPipeline(&immediateSynth{blob: makeDummyOpusLE32(1)}, nil)
+	p.disconnectAckWait = 20 * time.Millisecond
+	p.switchAckWait = 20 * time.Millisecond
+	p.recoverBackoffs = []time.Duration{0}
+
+	var (
+		mu    sync.Mutex
+		conns []*fakeVoiceConn
+	)
+	mgr := &fakeVoiceMgr{factory: func(_ snowflake.ID) voice.Conn {
+		c := &fakeVoiceConn{openCh: make(chan snowflake.ID, 2), closeCh: make(chan struct{}, 2)}
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+		return c
+	}}
+	p.SetVoiceManager(mgr, botID)
+	defer p.Shutdown(ctx)
+
+	var allClosedCalls atomic.Int32
+	p.SetOnAllSessionsClosed(func(context.Context) { allClosedCalls.Add(1) })
+
+	ready := make(chan error, 1)
+	if err := p.Join(ctx, guildID, vcID, 500, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready <- err }); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	<-ready
+	<-conns[0].openCh
+
+	// Initial voice server info is stored without triggering recovery.
+	ep1 := "sg1.discord.media:443"
+	ep2 := "sg2.discord.media:443"
+	p.HandleVoiceServerUpdate(guildID, &ep1, "tok1")
+	// Mid-call migration triggers clean recovery (conn2 created and opened on same VC).
+	p.HandleVoiceServerUpdate(guildID, &ep2, "tok2")
+
+	waitUntil(t, 2*time.Second, "conn2 opened after voice server migration", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(conns) >= 2 && conns[1].providerSeq.Load() > 0
+	})
+
+	// Leave guild 920 and immediately join guild 921; stale onAllSessionsClosed must NOT fire!
+	p.Leave(ctx, guildID)
+	ready2 := make(chan error, 1)
+	if err := p.Join(ctx, snowflake.ID(921), vcID, 500, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready2 <- err }); err != nil {
+		t.Fatalf("second Join: %v", err)
+	}
+	<-ready2
+	time.Sleep(60 * time.Millisecond)
+	if allClosedCalls.Load() != 0 {
+		t.Fatalf("expected stale onAllSessionsClosed suppressed after concurrent Join, got %d", allClosedCalls.Load())
+	}
+
+	// Same-VC Join reopens when existing session's stream was closed.
+	p.mu.Lock()
+	sess921 := p.sessions[snowflake.ID(921)]
+	p.mu.Unlock()
+	sess921.getStream().Close()
+	beforeConns := func() int { mu.Lock(); defer mu.Unlock(); return len(conns) }()
+	ready3 := make(chan error, 1)
+	if err := p.Join(ctx, snowflake.ID(921), vcID, 500, map[snowflake.ID]struct{}{42: {}}, func(err error) { ready3 <- err }); err != nil {
+		t.Fatalf("reopen Join: %v", err)
+	}
+	<-ready3
+	if after := func() int { mu.Lock(); defer mu.Unlock(); return len(conns) }(); after <= beforeConns {
+		t.Fatalf("expected same-VC Join with closed stream to open a fresh conn (%d -> %d)", beforeConns, after)
+	}
+}

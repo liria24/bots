@@ -91,6 +91,8 @@ type Bot struct {
 
 	mu                sync.Mutex
 	client            *bot.Client
+	telCancel         context.CancelFunc
+	telDone           chan struct{}
 	healthy           atomic.Bool
 	prewarmMu         sync.Mutex
 	prewarmSeq        uint64
@@ -633,8 +635,19 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	telCtx, telCancel := context.WithCancel(ctx)
-	defer telCancel()
-	go b.telemetry.Run(telCtx)
+	telDone := make(chan struct{})
+	b.mu.Lock()
+	b.telCancel = telCancel
+	b.telDone = telDone
+	b.mu.Unlock()
+	go func() {
+		defer close(telDone)
+		b.telemetry.Run(telCtx)
+	}()
+	defer func() {
+		telCancel()
+		<-telDone
+	}()
 
 	if b.cfg.Token == "" {
 		b.logger.Warn("TTS_DISCORD_TOKEN not set; tts Discord client disabled")
@@ -647,6 +660,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	client, err := disgo.New(
 		b.cfg.Token,
 		bot.WithGatewayConfigOpts(
+			gateway.WithCompression(gateway.CompressionZlibPayload),
 			gateway.WithIntents(
 				gateway.IntentGuilds,
 				gateway.IntentGuildVoiceStates,
@@ -681,6 +695,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.handleModalSubmit),
 		bot.WithEventListenerFunc(b.onAutocomplete),
 		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
+		bot.WithEventListenerFunc(b.onVoiceServerUpdate),
 		bot.WithEventListenerFunc(b.onGuildMessageCreate),
 		bot.WithEventListenerFunc(b.onGuildMemberTypingStart),
 	)
@@ -765,6 +780,21 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.pipeline.Shutdown(ctx)
 	b.cancelAllPrewarms()
+	b.mu.Lock()
+	telCancel := b.telCancel
+	telDone := b.telDone
+	b.telCancel = nil
+	b.telDone = nil
+	b.mu.Unlock()
+	if telCancel != nil {
+		telCancel()
+	}
+	if telDone != nil {
+		select {
+		case <-telDone:
+		case <-ctx.Done():
+		}
+	}
 	if err := b.telemetry.FlushWindow(ctx); err != nil {
 		b.logger.Warn("tts telemetry flush on shutdown failed", slog.Any("err", err))
 	}
@@ -914,6 +944,13 @@ func (b *Bot) onGuildVoiceStateUpdate(e *events.GuildVoiceStateUpdate) {
 		return
 	}
 	b.pipeline.HandleVoiceStateUpdate(e.VoiceState, e.Member.User.Bot)
+}
+
+func (b *Bot) onVoiceServerUpdate(e *events.VoiceServerUpdate) {
+	if e.GuildID == 0 {
+		return
+	}
+	b.pipeline.HandleVoiceServerUpdate(e.GuildID, e.Endpoint, e.Token)
 }
 
 func shouldIgnoreTTSMessage(raw string) bool {

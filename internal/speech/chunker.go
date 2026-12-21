@@ -344,9 +344,17 @@ func chunkSanitizedText(cleaned string, maxRunes int) []string {
 			}
 			cLen := utf8.RuneCountInString(clause)
 			if cLen <= maxRunes {
-				if currentRunes > 0 && currentRunes+cLen <= maxRunes {
+				needsSpace := currentRunes > 0 && !endsWithNoSpacePunct(current.String())
+				extra := 0
+				if needsSpace {
+					extra = 1
+				}
+				if currentRunes > 0 && currentRunes+extra+cLen <= maxRunes {
+					if needsSpace {
+						current.WriteByte(' ')
+					}
 					current.WriteString(clause)
-					currentRunes += cLen
+					currentRunes += extra + cLen
 				} else {
 					flushCurrent()
 					current.WriteString(clause)
@@ -440,6 +448,19 @@ func isSentenceBreak(r rune) bool {
 func isClauseBreak(r rune) bool {
 	switch r {
 	case '、', ',', '，', '・', ';', '；', ':', '：', ' ':
+		return true
+	default:
+		return false
+	}
+}
+
+func endsWithNoSpacePunct(s string) bool {
+	r, size := utf8.DecodeLastRuneInString(s)
+	if size == 0 {
+		return true
+	}
+	switch r {
+	case '、', '，', '・', '；', '：':
 		return true
 	default:
 		return false

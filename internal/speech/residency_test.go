@@ -218,3 +218,69 @@ func TestUpdatePoolPolicyNoWakeAndHandles404(t *testing.T) {
 		t.Fatalf("expected nil when embedded supervisor stopped, got %v", err)
 	}
 }
+
+func TestResidencyControllerCoalescesPolicyUpdatesSerially(t *testing.T) {
+	var (
+		inFlight atomic.Int32
+		maxInFlt atomic.Int32
+		mu       sync.Mutex
+		applied  []VoicevoxPoolPolicy
+	)
+	startedFirst := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB: 256,
+		ApplyPolicy: func(_ context.Context, p VoicevoxPoolPolicy) error {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlt.Load()
+				if cur <= prev || maxInFlt.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			firstOnce.Do(func() {
+				startedFirst <- struct{}{}
+				<-releaseFirst
+			})
+			mu.Lock()
+			applied = append(applied, p)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer rc.Close()
+
+	rc.OnSessionsChanged(1)
+	<-startedFirst
+	// Rapidly escalate while the first policy PUT is still in flight.
+	rc.OnSessionsChanged(2)
+	rc.OnSessionsChanged(4)
+	close(releaseFirst)
+
+	want := rc.CurrentPolicy()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := len(applied) > 0 && applied[len(applied)-1] == want
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rc.Close()
+	if maxInFlt.Load() != 1 {
+		t.Fatalf("expected strictly serialized policy applies (maxInFlight=1), got %d", maxInFlt.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(applied) == 0 {
+		t.Fatal("expected at least one policy applied")
+	}
+	if got := applied[len(applied)-1]; got != want {
+		t.Fatalf("expected final applied policy %+v to match CurrentPolicy %+v (all=%+v)", got, want, applied)
+	}
+}

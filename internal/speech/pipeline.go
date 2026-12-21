@@ -30,6 +30,9 @@ const (
 	// defaultDisconnectAckWait bounds waiting for Discord to echo VOICE_STATE_UPDATE(channel_id=nil)
 	// before sending a fresh join during voice session recovery.
 	defaultDisconnectAckWait = 1500 * time.Millisecond
+
+	// defaultSwitchAckWait bounds waiting for disconnect ACK during VC switches, forced moves, and retries.
+	defaultSwitchAckWait = 400 * time.Millisecond
 )
 
 // utteranceOpusProvider reads 4-byte little-endian length-prefixed Opus frames directly
@@ -197,6 +200,8 @@ type guildSession struct {
 	synthCancel     context.CancelFunc
 	moveCancel      context.CancelFunc
 	disconnectAckCh chan struct{}
+	voiceEndpoint   string
+	voiceToken      string
 }
 
 func (s *guildSession) setMoveCancel(cancel context.CancelFunc) {
@@ -286,6 +291,7 @@ type Pipeline struct {
 	silenceFn         func() time.Duration
 	playbackTimeoutFn func(opusBlob []byte) time.Duration
 	disconnectAckWait time.Duration
+	switchAckWait     time.Duration
 	recoverBackoffs   []time.Duration
 
 	mgrMu     sync.RWMutex
@@ -293,9 +299,13 @@ type Pipeline struct {
 	botUserID snowflake.ID
 	inspector VoiceChannelInspector
 
+	cbMu                sync.Mutex
 	mu                  sync.Mutex
 	shuttingDown        bool
+	sessionSeq          uint64
 	sessions            map[snowflake.ID]*guildSession
+	guildConnMu         map[snowflake.ID]*sync.Mutex
+	guildDisconnectAck  map[snowflake.ID]chan struct{}
 	onAllSessionsClosed func(ctx context.Context)
 	onSessionJoined     func(guildID snowflake.ID)
 	onSessionLeft       func(guildID snowflake.ID)
@@ -307,14 +317,104 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		logger = slog.Default()
 	}
 	return &Pipeline{
-		synth:             synth,
-		logger:            logger.With(slog.String("component", "speech-pipeline")),
-		silenceFn:         func() time.Duration { return silenceFlushGrace },
-		playbackTimeoutFn: defaultPlaybackTimeout,
-		disconnectAckWait: defaultDisconnectAckWait,
-		recoverBackoffs:   []time.Duration{0, 2 * time.Second, 5 * time.Second},
-		sessions:          make(map[snowflake.ID]*guildSession),
+		synth:              synth,
+		logger:             logger.With(slog.String("component", "speech-pipeline")),
+		silenceFn:          func() time.Duration { return silenceFlushGrace },
+		playbackTimeoutFn:  defaultPlaybackTimeout,
+		disconnectAckWait:  defaultDisconnectAckWait,
+		switchAckWait:      defaultSwitchAckWait,
+		recoverBackoffs:    []time.Duration{0, 2 * time.Second, 5 * time.Second},
+		sessions:           make(map[snowflake.ID]*guildSession),
+		guildConnMu:        make(map[snowflake.ID]*sync.Mutex),
+		guildDisconnectAck: make(map[snowflake.ID]chan struct{}),
 	}
+}
+
+func (p *Pipeline) guildConnLock(guildID snowflake.ID) *sync.Mutex {
+	p.mu.Lock()
+	m := p.guildConnMu[guildID]
+	if m == nil {
+		m = &sync.Mutex{}
+		p.guildConnMu[guildID] = m
+	}
+	p.mu.Unlock()
+	return m
+}
+
+func (p *Pipeline) signalDisconnectAckLocked(guildID snowflake.ID) {
+	if ch, ok := p.guildDisconnectAck[guildID]; ok && ch != nil {
+		close(ch)
+		delete(p.guildDisconnectAck, guildID)
+	}
+}
+
+func (p *Pipeline) closeConnAndWaitDisconnectAck(ctx context.Context, guildID snowflake.ID, conn voice.Conn, maxWait time.Duration) {
+	if conn == nil {
+		return
+	}
+	ackCh := make(chan struct{})
+	p.mu.Lock()
+	if prev, ok := p.guildDisconnectAck[guildID]; ok && prev != nil {
+		close(prev)
+	}
+	p.guildDisconnectAck[guildID] = ackCh
+	p.mu.Unlock()
+
+	cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+	closeVoiceConn(cCtx, conn)
+	cCancel()
+
+	if maxWait > 0 {
+		timer := time.NewTimer(maxWait)
+		select {
+		case <-ackCh:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+
+	p.mu.Lock()
+	if p.guildDisconnectAck[guildID] == ackCh {
+		delete(p.guildDisconnectAck, guildID)
+	}
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) invokeSessionJoined(guildID snowflake.ID, cb func(snowflake.ID)) {
+	if cb == nil {
+		return
+	}
+	p.cbMu.Lock()
+	defer p.cbMu.Unlock()
+	cb(guildID)
+}
+
+func (p *Pipeline) invokeSessionLeft(guildID snowflake.ID, cb func(snowflake.ID)) {
+	if cb == nil {
+		return
+	}
+	p.cbMu.Lock()
+	defer p.cbMu.Unlock()
+	cb(guildID)
+}
+
+func (p *Pipeline) invokeAllSessionsClosedIfSeq(expectedSeq uint64, cb func(context.Context)) {
+	if cb == nil {
+		return
+	}
+	p.cbMu.Lock()
+	defer p.cbMu.Unlock()
+	p.mu.Lock()
+	stillEmpty := !p.shuttingDown && len(p.sessions) == 0 && p.sessionSeq == expectedSeq
+	p.mu.Unlock()
+	if !stillEmpty {
+		return
+	}
+	uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer uCancel()
+	cb(uCtx)
 }
 
 // SetOnAllSessionsClosed registers a hook invoked whenever active VC session count drops to 0
@@ -486,23 +586,25 @@ func (p *Pipeline) joinInternal(
 			return false, nil
 		}
 		if existing.voiceChannelID == voiceChannelID {
-			existing.textChannelID = textChannelID
-			if len(initialMembers) > 0 {
-				m := make(map[snowflake.ID]struct{}, len(initialMembers))
-				for uid := range initialMembers {
-					m[uid] = struct{}{}
+			curStream := existing.getStream()
+			healthy := !existing.moving && existing.getConn() != nil && curStream != nil && !curStream.closed.Load()
+			if healthy {
+				existing.textChannelID = textChannelID
+				if len(initialMembers) > 0 {
+					m := make(map[snowflake.ID]struct{}, len(initialMembers))
+					for uid := range initialMembers {
+						m[uid] = struct{}{}
+					}
+					existing.vcMembers[voiceChannelID] = m
 				}
-				existing.vcMembers[voiceChannelID] = m
+				joinedCb := p.onSessionJoined
+				p.mu.Unlock()
+				p.invokeSessionJoined(guildID, joinedCb)
+				if onReady != nil {
+					onReady(nil)
+				}
+				return true, nil
 			}
-			joinedCb := p.onSessionJoined
-			p.mu.Unlock()
-			if joinedCb != nil {
-				joinedCb(guildID)
-			}
-			if onReady != nil {
-				onReady(nil)
-			}
-			return true, nil
 		}
 	}
 
@@ -536,23 +638,27 @@ func (p *Pipeline) joinInternal(
 		sess.vcMembers[voiceChannelID] = m
 	}
 	p.sessions[guildID] = sess
+	p.sessionSeq++
 	joinedCb := p.onSessionJoined
+	switchWait := p.switchAckWait
+	if switchWait <= 0 {
+		switchWait = defaultSwitchAckWait
+	}
 	p.mu.Unlock()
 
-	if joinedCb != nil {
-		joinedCb(guildID)
-	}
+	p.invokeSessionJoined(guildID, joinedCb)
 
 	// CRITICAL: conn.Close / conn.Open MUST run asynchronously outside Gateway event listener threads.
 	go func() {
-		sess.connOpMu.Lock()
-		defer sess.connOpMu.Unlock()
+		gMu := p.guildConnLock(guildID)
+		gMu.Lock()
+		defer gMu.Unlock()
 
 		if oldConn != nil {
-			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
+			cCtx, cCancel := context.WithTimeout(sCtx, voiceCloseTimeout)
 			waitWorkerDone(cCtx, oldWorkerDone)
-			closeVoiceConn(cCtx, oldConn)
 			cCancel()
+			p.closeConnAndWaitDisconnectAck(sCtx, guildID, oldConn, switchWait)
 		}
 
 		p.mu.Lock()
@@ -654,11 +760,13 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 	p.mu.Lock()
 	sess, ok := p.sessions[guildID]
 	var becameEmpty bool
+	var seq uint64
 	var cb func(context.Context)
 	var leftCb func(snowflake.ID)
 	if ok {
 		p.stopSessionLocked(guildID, sess)
 		becameEmpty = !p.shuttingDown && len(p.sessions) == 0
+		seq = p.sessionSeq
 		cb = p.onAllSessionsClosed
 		if !p.shuttingDown {
 			leftCb = p.onSessionLeft
@@ -669,10 +777,8 @@ func (p *Pipeline) Leave(_ context.Context, guildID snowflake.ID) bool {
 		return false
 	}
 
-	if leftCb != nil {
-		leftCb(guildID)
-	}
-	p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+	p.invokeSessionLeft(guildID, leftCb)
+	p.closeConnAndMaybeNotifyEmpty(guildID, sess.takeConn(), sess.getWorkerDone(), becameEmpty, seq, cb)
 	return true
 }
 
@@ -685,6 +791,7 @@ func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) bool
 	}
 	p.stopSessionLocked(guildID, cur)
 	becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+	seq := p.sessionSeq
 	cb := p.onAllSessionsClosed
 	var leftCb func(snowflake.ID)
 	if !p.shuttingDown {
@@ -692,10 +799,8 @@ func (p *Pipeline) leaveSession(guildID snowflake.ID, target *guildSession) bool
 	}
 	p.mu.Unlock()
 
-	if leftCb != nil {
-		leftCb(guildID)
-	}
-	p.closeConnAndMaybeNotifyEmpty(cur.takeConn(), cur.getWorkerDone(), becameEmpty, cb)
+	p.invokeSessionLeft(guildID, leftCb)
+	p.closeConnAndMaybeNotifyEmpty(guildID, cur.takeConn(), cur.getWorkerDone(), becameEmpty, seq, cb)
 	return true
 }
 
@@ -708,6 +813,7 @@ func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession,
 	}
 	p.stopSessionLocked(guildID, cur)
 	becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+	seq := p.sessionSeq
 	cb := p.onAllSessionsClosed
 	var leftCb func(snowflake.ID)
 	if !p.shuttingDown {
@@ -715,15 +821,14 @@ func (p *Pipeline) leaveSessionIfGen(guildID snowflake.ID, target *guildSession,
 	}
 	p.mu.Unlock()
 
-	if leftCb != nil {
-		leftCb(guildID)
-	}
-	p.closeConnAndMaybeNotifyEmpty(cur.takeConn(), cur.getWorkerDone(), becameEmpty, cb)
+	p.invokeSessionLeft(guildID, leftCb)
+	p.closeConnAndMaybeNotifyEmpty(guildID, cur.takeConn(), cur.getWorkerDone(), becameEmpty, seq, cb)
 	return true
 }
 
 func (p *Pipeline) stopSessionLocked(guildID snowflake.ID, sess *guildSession) {
 	delete(p.sessions, guildID)
+	p.sessionSeq++
 	sess.skipGen.Add(1)
 	sess.cancel()
 	sess.queue.Clear()
@@ -855,6 +960,9 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 	inspector := p.getInspector()
 
 	p.mu.Lock()
+	if vs.UserID == botID && (vs.ChannelID == nil || *vs.ChannelID == 0) {
+		p.signalDisconnectAckLocked(vs.GuildID)
+	}
 	sess, ok := p.sessions[vs.GuildID]
 	if !ok {
 		p.mu.Unlock()
@@ -875,19 +983,38 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				p.mu.Unlock()
 				return
 			}
+			// Guard against out-of-order async VOICE_STATE_UPDATE(nil) arriving after a fresh rejoin.
+			if vmi, ok := inspector.(VoiceMemberInspector); ok && vmi != nil {
+				vcID := sess.voiceChannelID
+				moveGen := sess.moveGen
+				p.mu.Unlock()
+				inVC, known := vmi.IsMemberInChannel(vs.GuildID, vcID, botID)
+				if known && inVC {
+					p.logger.Debug("ignoring stale async self-disconnect event; bot is present in VC",
+						slog.String("guild_id", vs.GuildID.String()),
+						slog.String("channel_id", vcID.String()),
+					)
+					return
+				}
+				p.mu.Lock()
+				cur, exists := p.sessions[vs.GuildID]
+				if !exists || cur != sess || cur.moving || cur.moveGen != moveGen {
+					p.mu.Unlock()
+					return
+				}
+			}
 			// Disconnected externally -> tear down cleanly.
 			p.stopSessionLocked(vs.GuildID, sess)
 			becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+			seq := p.sessionSeq
 			cb := p.onAllSessionsClosed
 			var leftCb func(snowflake.ID)
 			if !p.shuttingDown {
 				leftCb = p.onSessionLeft
 			}
 			p.mu.Unlock()
-			if leftCb != nil {
-				leftCb(vs.GuildID)
-			}
-			p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+			p.invokeSessionLeft(vs.GuildID, leftCb)
+			p.closeConnAndMaybeNotifyEmpty(vs.GuildID, sess.takeConn(), sess.getWorkerDone(), becameEmpty, seq, cb)
 			return
 		}
 
@@ -909,6 +1036,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				if isStage {
 					p.stopSessionLocked(vs.GuildID, sess)
 					becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+					seq := p.sessionSeq
 					cb := p.onAllSessionsClosed
 					var leftCb func(snowflake.ID)
 					if !p.shuttingDown {
@@ -919,15 +1047,14 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 						slog.String("guild_id", vs.GuildID.String()),
 						slog.String("channel_id", newVC.String()),
 					)
-					if leftCb != nil {
-						leftCb(vs.GuildID)
-					}
-					p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+					p.invokeSessionLeft(vs.GuildID, leftCb)
+					p.closeConnAndMaybeNotifyEmpty(vs.GuildID, sess.takeConn(), sess.getWorkerDone(), becameEmpty, seq, cb)
 					return
 				}
 				if destKnown && destCount == 0 {
 					p.stopSessionLocked(vs.GuildID, sess)
 					becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+					seq := p.sessionSeq
 					cb := p.onAllSessionsClosed
 					var leftCb func(snowflake.ID)
 					if !p.shuttingDown {
@@ -938,10 +1065,8 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 						slog.String("guild_id", vs.GuildID.String()),
 						slog.String("channel_id", newVC.String()),
 					)
-					if leftCb != nil {
-						leftCb(vs.GuildID)
-					}
-					p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+					p.invokeSessionLeft(vs.GuildID, leftCb)
+					p.closeConnAndMaybeNotifyEmpty(vs.GuildID, sess.takeConn(), sess.getWorkerDone(), becameEmpty, seq, cb)
 					return
 				}
 			}
@@ -966,12 +1091,17 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			myGen := sess.moveGen
 			moveCtx, moveCancel := context.WithCancel(sess.ctx)
 			sess.setMoveCancel(moveCancel)
+			switchWait := p.switchAckWait
+			if switchWait <= 0 {
+				switchWait = defaultSwitchAckWait
+			}
 			p.mu.Unlock()
 
 			go func() {
 				defer moveCancel()
-				sess.connOpMu.Lock()
-				defer sess.connOpMu.Unlock()
+				gMu := p.guildConnLock(vs.GuildID)
+				gMu.Lock()
+				defer gMu.Unlock()
 
 				p.mu.Lock()
 				cur, ok := p.sessions[vs.GuildID]
@@ -980,12 +1110,11 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 					return
 				}
 				oldConn := cur.takeConn()
+				cur.setStream(nil)
 				p.mu.Unlock()
 
 				if oldConn != nil {
-					cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-					closeVoiceConn(cCtx, oldConn)
-					cCancel()
+					p.closeConnAndWaitDisconnectAck(moveCtx, vs.GuildID, oldConn, switchWait)
 				}
 
 				p.mu.Lock()
@@ -1081,6 +1210,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 	if remaining == 0 {
 		p.stopSessionLocked(vs.GuildID, sess)
 		becameEmpty := !p.shuttingDown && len(p.sessions) == 0
+		seq := p.sessionSeq
 		cb := p.onAllSessionsClosed
 		var leftCb func(snowflake.ID)
 		if !p.shuttingDown {
@@ -1091,10 +1221,8 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 			slog.String("guild_id", vs.GuildID.String()),
 			slog.String("channel_id", vcID.String()),
 		)
-		if leftCb != nil {
-			leftCb(vs.GuildID)
-		}
-		p.closeConnAndMaybeNotifyEmpty(sess.takeConn(), sess.getWorkerDone(), becameEmpty, cb)
+		p.invokeSessionLeft(vs.GuildID, leftCb)
+		p.closeConnAndMaybeNotifyEmpty(vs.GuildID, sess.takeConn(), sess.getWorkerDone(), becameEmpty, seq, cb)
 		return
 	}
 	p.mu.Unlock()
@@ -1116,6 +1244,40 @@ func ShouldRecoverVoiceGatewayClose(err error) bool {
 		return voice.GatewayCloseEventCodeByCode(closeErr.Code).NewConnection
 	}
 	return true
+}
+
+// HandleVoiceServerUpdate detects mid-call Discord voice server migrations/failovers
+// (which disgo's connImpl.tryOpenGateway ignores when no VOICE_STATE_UPDATE accompanies them)
+// and triggers a clean session recovery against the new voice server.
+func (p *Pipeline) HandleVoiceServerUpdate(guildID snowflake.ID, endpoint *string, token string) {
+	if endpoint == nil || *endpoint == "" {
+		return
+	}
+	ep := *endpoint
+	p.mu.Lock()
+	sess, ok := p.sessions[guildID]
+	if !ok || p.shuttingDown {
+		p.mu.Unlock()
+		return
+	}
+	if sess.moving || sess.voiceEndpoint == "" {
+		sess.voiceEndpoint = ep
+		sess.voiceToken = token
+		p.mu.Unlock()
+		return
+	}
+	if sess.voiceEndpoint == ep && sess.voiceToken == token {
+		p.mu.Unlock()
+		return
+	}
+	sess.voiceEndpoint = ep
+	sess.voiceToken = token
+	curConn := sess.getConn()
+	p.mu.Unlock()
+
+	if curConn != nil {
+		p.RecoverVoiceConn(guildID, curConn, errors.New("voice server migrated"))
+	}
 }
 
 // RecoverVoiceConn intercepts a recoverable voice gateway close on failedConn and performs
@@ -1146,6 +1308,28 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	}
 	if !ShouldRecoverVoiceGatewayClose(cause) {
 		p.mu.Unlock()
+		// Guard against zombie session if main gateway dropped and VOICE_STATE_UPDATE(nil) never arrives.
+		go func() {
+			t := time.NewTimer(2 * time.Second)
+			defer t.Stop()
+			select {
+			case <-sess.ctx.Done():
+				return
+			case <-t.C:
+			}
+			p.mu.Lock()
+			cur, exists := p.sessions[guildID]
+			if !exists || cur != sess || cur.moving || cur.getConn() != failedConn {
+				p.mu.Unlock()
+				return
+			}
+			p.mu.Unlock()
+			p.logger.Warn("cleaning up zombie voice session after non-recoverable close",
+				slog.String("guild_id", guildID.String()),
+				slog.Any("err", cause),
+			)
+			p.leaveSession(guildID, sess)
+		}()
 		return false
 	}
 	if mgr, _ := p.getVoiceManager(); mgr == nil {
@@ -1163,6 +1347,10 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	if ackWait <= 0 {
 		ackWait = defaultDisconnectAckWait
 	}
+	switchWait := p.switchAckWait
+	if switchWait <= 0 {
+		switchWait = defaultSwitchAckWait
+	}
 	backoffs := make([]time.Duration, len(p.recoverBackoffs))
 	copy(backoffs, p.recoverBackoffs)
 	if len(backoffs) == 0 {
@@ -1178,8 +1366,9 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 
 	go func() {
 		defer moveCancel()
-		sess.connOpMu.Lock()
-		defer sess.connOpMu.Unlock()
+		gMu := p.guildConnLock(guildID)
+		gMu.Lock()
+		defer gMu.Unlock()
 
 		p.mu.Lock()
 		cur, ok := p.sessions[guildID]
@@ -1189,25 +1378,10 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 		}
 		oldConn := cur.takeConn()
 		cur.setStream(nil)
-		ackCh := make(chan struct{})
-		cur.mu.Lock()
-		cur.disconnectAckCh = ackCh
-		cur.mu.Unlock()
 		p.mu.Unlock()
 
 		if oldConn != nil {
-			cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-			closeVoiceConn(cCtx, oldConn)
-			cCancel()
-
-			timer := time.NewTimer(ackWait)
-			select {
-			case <-ackCh:
-				timer.Stop()
-			case <-moveCtx.Done():
-				timer.Stop()
-			case <-timer.C:
-			}
+			p.closeConnAndWaitDisconnectAck(moveCtx, guildID, oldConn, ackWait)
 		}
 
 		p.mu.Lock()
@@ -1216,9 +1390,6 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 			p.mu.Unlock()
 			return
 		}
-		cur.mu.Lock()
-		cur.disconnectAckCh = nil
-		cur.mu.Unlock()
 		p.mu.Unlock()
 
 		for attempt, delay := range backoffs {
@@ -1310,9 +1481,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 				slog.Any("err", err),
 			)
 			if sess.takeIfConn(newConn) {
-				nCtx, nCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-				closeVoiceConn(nCtx, newConn)
-				nCancel()
+				p.closeConnAndWaitDisconnectAck(moveCtx, guildID, newConn, switchWait)
 			}
 		}
 
@@ -1433,23 +1602,30 @@ func closeVoiceConn(ctx context.Context, conn voice.Conn) {
 	conn.Close(ctx)
 }
 
-func (p *Pipeline) closeConnAndMaybeNotifyEmpty(conn voice.Conn, workerDone <-chan struct{}, becameEmpty bool, cb func(ctx context.Context)) {
+func (p *Pipeline) closeConnAndMaybeNotifyEmpty(guildID snowflake.ID, conn voice.Conn, workerDone <-chan struct{}, becameEmpty bool, expectedSeq uint64, cb func(ctx context.Context)) {
 	if conn != nil {
 		go func() {
+			p.mu.Lock()
+			switchWait := p.switchAckWait
+			if switchWait <= 0 {
+				switchWait = defaultSwitchAckWait
+			}
+			p.mu.Unlock()
+			gMu := p.guildConnLock(guildID)
+			gMu.Lock()
 			cCtx, cancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
-			defer cancel()
 			waitWorkerDone(cCtx, workerDone)
-			closeVoiceConn(cCtx, conn)
-			if becameEmpty && cb != nil && !p.isShuttingDown() && p.ActiveSessionCount() == 0 {
-				uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer uCancel()
-				cb(uCtx)
+			cancel()
+			p.closeConnAndWaitDisconnectAck(context.Background(), guildID, conn, switchWait)
+			gMu.Unlock()
+			if becameEmpty && cb != nil {
+				p.invokeAllSessionsClosedIfSeq(expectedSeq, cb)
 			}
 		}()
 		return
 	}
 	if becameEmpty && cb != nil {
-		p.notifyAllSessionsClosedAsync(cb)
+		go p.invokeAllSessionsClosedIfSeq(expectedSeq, cb)
 	}
 }
 

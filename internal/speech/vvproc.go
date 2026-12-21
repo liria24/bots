@@ -122,11 +122,12 @@ func (mp *managedProcess) closePipe() {
 }
 
 type startAttempt struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	gen     uint64
-	err     error
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	canceled bool
+	gen      uint64
+	err      error
 }
 
 // VoicevoxSupervisor manages an on-demand local voicevox-go child process over a UNIX domain socket.
@@ -456,12 +457,24 @@ func (s *VoicevoxSupervisor) ensureRunningGen(ctx context.Context) (uint64, erro
 				s.mu.Unlock()
 				continue
 			}
+			if attempt.canceled {
+				s.mu.Unlock()
+				select {
+				case <-attempt.done:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+				continue
+			}
 			attempt.waiters++
 			s.mu.Unlock()
 			select {
 			case <-attempt.done:
 				s.releaseStartWaiter(attempt)
 				if attempt.err != nil {
+					if errors.Is(attempt.err, context.Canceled) && ctx.Err() == nil && !s.isClosed() {
+						continue
+					}
 					return 0, attempt.err
 				}
 				return attempt.gen, nil
@@ -535,12 +548,20 @@ func (s *VoicevoxSupervisor) releaseStartWaiter(attempt *startAttempt) {
 		attempt.waiters--
 	}
 	if attempt.waiters == 0 && s.starting == attempt {
+		attempt.canceled = true
 		cancel = attempt.cancel
 	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (s *VoicevoxSupervisor) isClosed() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
 }
 
 // RecoverFromError handles a retryable socket error or 503 worker_draining returned by failedGen,
@@ -807,6 +828,8 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 			s.starting = nil
 		}
 		s.mu.Unlock()
+		// Start waitLoop strictly after s.proc = mp so fast child exit always resets s.state.
+		go s.waitLoop(mp)
 
 		if mp.stopStarted.CompareAndSwap(false, true) {
 			s.stopProcess(mp, false)
@@ -823,6 +846,8 @@ func (s *VoicevoxSupervisor) runStartup(attempt *startAttempt, attemptCtx contex
 	}
 	s.proc = mp
 	s.mu.Unlock()
+	// Start waitLoop strictly after s.proc = mp so fast child exit always resets s.state.
+	go s.waitLoop(mp)
 
 	if err := s.waitForHealthy(attemptCtx, mp); err != nil {
 		mp.expectedStop.Store(true)
@@ -932,7 +957,6 @@ func (s *VoicevoxSupervisor) spawnProcess(gen uint64) (*managedProcess, error) {
 		stderr:   stderrBuf,
 		waitDone: make(chan struct{}),
 	}
-	go s.waitLoop(mp)
 	return mp, nil
 }
 

@@ -3,6 +3,7 @@ package speech
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -276,12 +277,24 @@ func (s *OpenJTalkSupervisor) ensureRunningGen(ctx context.Context) (uint64, err
 				s.mu.Unlock()
 				continue
 			}
+			if attempt.canceled {
+				s.mu.Unlock()
+				select {
+				case <-attempt.done:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+				continue
+			}
 			attempt.waiters++
 			s.mu.Unlock()
 			select {
 			case <-attempt.done:
 				s.releaseStartWaiter(attempt)
 				if attempt.err != nil {
+					if errors.Is(attempt.err, context.Canceled) && ctx.Err() == nil && !s.isClosed() {
+						continue
+					}
 					return 0, attempt.err
 				}
 				return attempt.gen, nil
@@ -355,12 +368,20 @@ func (s *OpenJTalkSupervisor) releaseStartWaiter(attempt *startAttempt) {
 		attempt.waiters--
 	}
 	if attempt.waiters == 0 && s.starting == attempt {
+		attempt.canceled = true
 		cancel = attempt.cancel
 	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (s *OpenJTalkSupervisor) isClosed() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
 }
 
 // RecoverFromError handles a retryable socket error or 503 worker_draining returned by failedGen,
@@ -588,6 +609,8 @@ func (s *OpenJTalkSupervisor) runStartup(attempt *startAttempt, attemptCtx conte
 			s.starting = nil
 		}
 		s.mu.Unlock()
+		// Start waitLoop strictly after s.proc = mp so fast child exit always resets s.state.
+		go s.waitLoop(mp)
 
 		if mp.stopStarted.CompareAndSwap(false, true) {
 			s.stopProcess(mp, false)
@@ -604,6 +627,8 @@ func (s *OpenJTalkSupervisor) runStartup(attempt *startAttempt, attemptCtx conte
 	}
 	s.proc = mp
 	s.mu.Unlock()
+	// Start waitLoop strictly after s.proc = mp so fast child exit always resets s.state.
+	go s.waitLoop(mp)
 
 	if err := s.waitForHealthy(attemptCtx, mp); err != nil {
 		mp.expectedStop.Store(true)
@@ -702,7 +727,6 @@ func (s *OpenJTalkSupervisor) spawnProcess(gen uint64) (*managedProcess, error) 
 		stderr:   stderrBuf,
 		waitDone: make(chan struct{}),
 	}
-	go s.waitLoop(mp)
 	return mp, nil
 }
 

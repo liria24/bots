@@ -94,15 +94,20 @@ type ResidencyController struct {
 	nowFn         func() time.Time
 	logger        *slog.Logger
 
-	mu            sync.Mutex
-	closed        bool
-	activeVCs     int
-	tier          ResidencyTier
-	currentPolicy VoicevoxPoolPolicy
-	recentModels  map[string]time.Time
-	demoteTimer   *time.Timer
-	demoteGen     uint64
-	wg            sync.WaitGroup
+	mu                sync.Mutex
+	closed            bool
+	activeVCs         int
+	tier              ResidencyTier
+	currentPolicy     VoicevoxPoolPolicy
+	lastAppliedPolicy VoicevoxPoolPolicy
+	hasAppliedPolicy  bool
+	recentModels      map[string]time.Time
+	demoteTimer       *time.Timer
+	demoteGen         uint64
+	applyStarted      bool
+	applyWakeCh       chan struct{}
+	closeCh           chan struct{}
+	wg                sync.WaitGroup
 }
 
 // NewResidencyController constructs a ResidencyController initialized in TierSleep.
@@ -156,6 +161,8 @@ func NewResidencyController(cfg ResidencyControllerConfig) *ResidencyController 
 		logger:        logger.With(slog.String("component", "residency-controller")),
 		tier:          TierSleep,
 		recentModels:  make(map[string]time.Time),
+		applyWakeCh:   make(chan struct{}, 1),
+		closeCh:       make(chan struct{}),
 	}
 	_, c.currentPolicy = c.computePolicyLocked(0, 0)
 	return c
@@ -313,19 +320,57 @@ func (c *ResidencyController) runDeferredDemote(gen uint64) {
 	c.mu.Unlock()
 }
 
-func (c *ResidencyController) dispatchPolicyAsyncLocked(policy VoicevoxPoolPolicy) {
+func (c *ResidencyController) dispatchPolicyAsyncLocked(_ VoicevoxPoolPolicy) {
 	if c.closed || c.applyPolicy == nil {
 		return
 	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), policyApplyTimeout)
-		defer cancel()
-		if err := c.applyPolicy(ctx, policy); err != nil && !errors.Is(err, ErrPolicyUnsupported) {
-			c.logger.Debug("failed to apply dynamic voicevox pool policy", slog.Any("err", err))
+	if !c.applyStarted {
+		c.applyStarted = true
+		c.wg.Add(1)
+		go c.runPolicyApplier()
+	}
+	select {
+	case c.applyWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *ResidencyController) runPolicyApplier() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-c.applyWakeCh:
+			for {
+				c.mu.Lock()
+				if c.closed {
+					c.mu.Unlock()
+					return
+				}
+				if c.tier == TierSleep {
+					c.hasAppliedPolicy = false
+					c.mu.Unlock()
+					break
+				}
+				policy := c.currentPolicy
+				if c.hasAppliedPolicy && c.lastAppliedPolicy == policy {
+					c.mu.Unlock()
+					break
+				}
+				c.lastAppliedPolicy = policy
+				c.hasAppliedPolicy = true
+				c.mu.Unlock()
+
+				ctx, cancel := context.WithTimeout(context.Background(), policyApplyTimeout)
+				err := c.applyPolicy(ctx, policy)
+				cancel()
+				if err != nil && !errors.Is(err, ErrPolicyUnsupported) {
+					c.logger.Debug("failed to apply dynamic voicevox pool policy", slog.Any("err", err))
+				}
+			}
 		}
-	}()
+	}
 }
 
 // OnSessionsChanged updates the active VC count, promoting immediately and debouncing demotions.
@@ -345,6 +390,7 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 	if activeVCs == 0 {
 		c.cancelDemoteTimerLocked()
 		c.tier = TierSleep
+		c.hasAppliedPolicy = false
 		c.currentPolicy = targetPolicy
 		c.mu.Unlock()
 		return
@@ -470,7 +516,10 @@ func (c *ResidencyController) Close() {
 		return
 	}
 	c.mu.Lock()
-	c.closed = true
+	if !c.closed {
+		c.closed = true
+		close(c.closeCh)
+	}
 	c.cancelDemoteTimerLocked()
 	c.mu.Unlock()
 	c.wg.Wait()

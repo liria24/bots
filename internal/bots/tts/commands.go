@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
@@ -310,9 +312,28 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	}
 	initialMembers[e.User().ID] = struct{}{}
 
+	panelPosted := make(chan struct{})
 	if err := b.pipeline.Join(context.Background(), guildID, vcID, textChID, initialMembers, func(openErr error) {
-		if openErr != nil {
-			b.logger.Error("async voice open failed", slog.String("guild_id", guildID.String()), slog.Any("err", openErr))
+		if openErr == nil {
+			return
+		}
+		b.logger.Error("async voice open failed", slog.String("guild_id", guildID.String()), slog.Any("err", openErr))
+		<-panelPosted
+		uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer uCancel()
+		errCard := []discord.LayoutComponent{
+			discord.NewContainer(
+				discord.NewTextDisplay("### ❌ ボイスチャンネルへの接続に失敗しました"),
+				discord.NewTextDisplay(fmt.Sprintf("対象チャンネル: <#%d>\n接続権限や人数制限をご確認のうえ、もう一度 `/join` を実行してください。", vcID)),
+			).WithAccentColor(0xEF4444),
+		}
+		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdateV2(errCard...),
+			rest.WithCtx(uCtx),
+		); uErr != nil {
+			b.logger.Warn("failed to update /join panel after open failure", slog.String("guild_id", guildID.String()), slog.Any("err", uErr))
 		}
 	}); err != nil {
 		b.logger.Error("failed to start voice join", slog.String("guild_id", guildID.String()), slog.Any("err", err))
@@ -339,6 +360,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	if err := e.CreateMessage(discord.NewMessageCreateV2(panel...)); err != nil {
 		b.logger.Warn("failed to send /join control panel", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 	}
+	close(panelPosted)
 }
 
 func (b *Bot) handleSimpleCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData, action string) {
@@ -399,7 +421,17 @@ func isValidProvider(provider string) bool {
 	}
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func validateVoiceSetParams(provider string, pitchOpt *float64, alphaOpt *float64) (float64, *float64, error) {
+	if pitchOpt != nil && !isFiniteFloat(*pitchOpt) {
+		return 0, nil, fmt.Errorf("声の高さには有限の数値を指定してください。")
+	}
+	if alphaOpt != nil && !isFiniteFloat(*alphaOpt) {
+		return 0, nil, fmt.Errorf("声質・声の太さには有限の数値を指定してください。")
+	}
 	pitch := 0.0
 	switch provider {
 	case speech.ProviderVoicevox:
@@ -533,7 +565,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		parts = append(parts, fmt.Sprintf("声: **%s**（`%s`）", label, formatProviderName(provider)))
 	}
 	if speedOpt != nil {
-		if *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
+		if !isFiniteFloat(*speedOpt) || *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
 			return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", fmt.Errorf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale)
 		}
 		next.SpeedScale = *speedOpt
@@ -667,7 +699,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 		}
 	}
 	if hasSpeed {
-		if speedOpt < speech.MinSpeedScale || speedOpt > speech.MaxSpeedScale {
+		if !isFiniteFloat(speedOpt) || speedOpt < speech.MinSpeedScale || speedOpt > speech.MaxSpeedScale {
 			b.editDeferred(e, fmt.Sprintf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の範囲で指定してください。", speech.MinSpeedScale, speech.MaxSpeedScale))
 			return
 		}

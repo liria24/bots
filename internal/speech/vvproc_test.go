@@ -847,3 +847,85 @@ func TestSupervisorShutdownExpiredContextKillsProcess(t *testing.T) {
 		t.Fatalf("expected child PID %d killed even when Shutdown ctx is expired", pid)
 	}
 }
+
+func TestVoicevoxSupervisorFastExitReturnsToStoppedWithoutLivelock(t *testing.T) {
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:          os.Args[0],
+		SocketPath:          filepath.Join(t.TempDir(), "vv-crash.sock"),
+		LazyCacheDir:        filepath.Join(t.TempDir(), "cache"),
+		StartupTimeout:      2 * time.Second,
+		HealthPollInterval:  10 * time.Millisecond,
+		InitialCrashBackoff: 5 * time.Millisecond,
+		MaxCrashBackoff:     10 * time.Millisecond,
+		euidFn:              func() int { return 1000 },
+		skipJemallocPreload: true,
+		testEnv:             append(platformBaseTestEnv(), "TEST_VV_HELPER=1", "TEST_VV_MODE=crash"),
+	}, nil)
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := sup.EnsureRunning(ctx)
+		cancel()
+		if err == nil {
+			t.Fatalf("attempt %d: expected startup failure for crashing child", i+1)
+		}
+		if st := sup.State(); st != StateStopped {
+			t.Fatalf("attempt %d: expected StateStopped after fast child exit, got %s", i+1, st)
+		}
+	}
+}
+
+func TestVoicevoxSupervisorWaiterOnCanceledAttemptRetriesCleanly(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "vvtest-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sup := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath:          os.Args[0],
+		SocketPath:          filepath.Join(sockDir, "vv.sock"),
+		LazyCacheDir:        filepath.Join(t.TempDir(), "cache"),
+		StartupTimeout:      3 * time.Second,
+		HealthPollInterval:  10 * time.Millisecond,
+		InitialCrashBackoff: 5 * time.Millisecond,
+		MaxCrashBackoff:     10 * time.Millisecond,
+		euidFn:              func() int { return 1000 },
+		skipJemallocPreload: true,
+		testEnv:             append(platformBaseTestEnv(), "TEST_VV_HELPER=1"),
+	}, nil)
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+
+	// Simulate an in-flight attempt whose last waiter already canceled it.
+	attemptCtx, attemptCancel := context.WithCancel(context.Background())
+	attempt := &startAttempt{
+		done:     make(chan struct{}),
+		cancel:   attemptCancel,
+		canceled: true,
+		err:      context.Canceled,
+	}
+	sup.mu.Lock()
+	sup.state = StateStarting
+	sup.starting = attempt
+	sup.mu.Unlock()
+
+	// Complete the canceled attempt shortly after EnsureRunning starts waiting on it.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		sup.mu.Lock()
+		sup.starting = nil
+		sup.state = StateStopped
+		sup.mu.Unlock()
+		close(attempt.done)
+	}()
+	_ = attemptCtx
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sup.EnsureRunning(ctx); err != nil {
+		t.Fatalf("expected waiter to retry after canceled attempt, got %v", err)
+	}
+	if sup.State() != StateRunning {
+		t.Fatalf("expected StateRunning after retry, got %s", sup.State())
+	}
+}
