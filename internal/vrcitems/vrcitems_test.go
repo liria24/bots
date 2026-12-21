@@ -632,6 +632,7 @@ func inspectV2MessageComponents(t *testing.T, comps []discord.LayoutComponent) (
 	if err := json.Unmarshal(raw, &root); err != nil {
 		t.Fatalf("unmarshal components: %v", err)
 	}
+	seenCustomIDs := make(map[string]struct{})
 	var walk func(any)
 	walk = func(node any) {
 		switch v := node.(type) {
@@ -640,6 +641,15 @@ func inspectV2MessageComponents(t *testing.T, comps []discord.LayoutComponent) (
 				walk(elem)
 			}
 		case map[string]any:
+			if cid, ok := v["custom_id"].(string); ok && cid != "" {
+				if len(cid) > 100 {
+					t.Fatalf("component custom_id exceeds 100 chars (%d): %q", len(cid), cid)
+				}
+				if _, dup := seenCustomIDs[cid]; dup {
+					t.Fatalf("duplicate component custom_id %q in single V2 message", cid)
+				}
+				seenCustomIDs[cid] = struct{}{}
+			}
 			if tv, ok := v["type"].(float64); ok {
 				total++
 				if int(tv) == int(discord.ComponentTypeSection) && v["accessory"] == nil {
@@ -750,6 +760,123 @@ func TestVRCItemsComponentsV2RichCardPolicies(t *testing.T) {
 	}
 	if total, overflow := inspectV2MessageComponents(t, setupMsg.Components); total > 40 || overflow > 8 {
 		t.Fatalf("setup card exceeds limits: total=%d overflow=%d", total, overflow)
+	}
+}
+
+func TestBuildItemV2MessagesUniqueCustomIDsAcrossMultiCardBatch(t *testing.T) {
+	// Unit-test matcher helper.
+	for _, wantTrue := range []string{
+		CustomIDCardOpenSetup,
+		"vrcitems:card_open_setup:0",
+		"vrcitems:card_open_setup:12",
+	} {
+		if !IsCardOpenSetupCustomID(wantTrue) {
+			t.Fatalf("expected IsCardOpenSetupCustomID(%q) == true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{
+		"",
+		"vrcitems:card_open_setup_other",
+		"vrcitems:setup_channel",
+	} {
+		if IsCardOpenSetupCustomID(wantFalse) {
+			t.Fatalf("expected IsCardOpenSetupCustomID(%q) == false", wantFalse)
+		}
+	}
+
+	src := &fakeSource{id: "booth"}
+	makeItems := func(n int) []CatalogItem {
+		items := make([]CatalogItem, n)
+		for i := 0; i < n; i++ {
+			items[i] = CatalogItem{
+				SourceID:     "booth",
+				ExternalID:   fmt.Sprintf("item-%d", i+1),
+				Title:        fmt.Sprintf("テスト衣装 %d", i+1),
+				Price:        "¥ 1,500",
+				Category:     "3D衣装",
+				Description:  "テスト説明文です。",
+				ShopName:     fmt.Sprintf("Shop %d", i+1),
+				ShopURL:      fmt.Sprintf("https://shop-%d.booth.pm/", i+1),
+				URL:          fmt.Sprintf("https://booth.pm/ja/items/%d", i+1),
+				ThumbnailURL: fmt.Sprintf("https://img.example/%d-1.jpg", i+1),
+				ImageURLs: []string{
+					fmt.Sprintf("https://img.example/%d-1.jpg", i+1),
+					fmt.Sprintf("https://img.example/%d-2.jpg", i+1),
+				},
+				Tags: []string{"VRChat", "衣装", "Unity"},
+				Variations: []ItemVariation{
+					{Name: "通常版", Price: "¥ 1,500"},
+					{Name: "フルセット", Price: "¥ 2,500"},
+				},
+			}
+		}
+		return items
+	}
+
+	collectCustomIDs := func(t *testing.T, comps []discord.LayoutComponent) []string {
+		t.Helper()
+		raw, err := json.Marshal(comps)
+		if err != nil {
+			t.Fatalf("marshal components: %v", err)
+		}
+		var root any
+		if err := json.Unmarshal(raw, &root); err != nil {
+			t.Fatalf("unmarshal components: %v", err)
+		}
+		var ids []string
+		var walk func(any)
+		walk = func(node any) {
+			switch v := node.(type) {
+			case []any:
+				for _, elem := range v {
+					walk(elem)
+				}
+			case map[string]any:
+				if cid, ok := v["custom_id"].(string); ok && cid != "" {
+					ids = append(ids, cid)
+				}
+				for _, child := range v {
+					walk(child)
+				}
+			}
+		}
+		walk(root)
+		return ids
+	}
+
+	for _, count := range []int{1, 2, 3, 8} {
+		msgs := BuildItemV2Messages(src, makeItems(count), false, ImageModeSafe, nil)
+		if len(msgs) == 0 {
+			t.Fatalf("count=%d: expected at least one message", count)
+		}
+		sawMultiCardMsg := false
+		for mi, msg := range msgs {
+			if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
+				t.Fatalf("count=%d msg=%d: missing MessageFlagIsComponentsV2", count, mi)
+			}
+			if !msg.Flags.Has(discord.MessageFlagSuppressNotifications) {
+				t.Fatalf("count=%d msg=%d: missing MessageFlagSuppressNotifications", count, mi)
+			}
+			total, overflow := inspectV2MessageComponents(t, msg.Components)
+			if total > maxV2ComponentsPerMessage || overflow > 8 {
+				t.Fatalf("count=%d msg=%d: exceeds V2 limits (total=%d overflow=%d)", count, mi, total, overflow)
+			}
+			if len(msg.Components) >= 3 {
+				sawMultiCardMsg = true
+			}
+			ids := collectCustomIDs(t, msg.Components)
+			if len(ids) == 0 {
+				t.Fatalf("count=%d msg=%d: expected setup action custom_id in card overflow menu", count, mi)
+			}
+			for _, cid := range ids {
+				if !IsCardOpenSetupCustomID(cid) {
+					t.Fatalf("count=%d msg=%d: unexpected custom_id %q", count, mi, cid)
+				}
+			}
+		}
+		if (count == 3 || count == 8) && !sawMultiCardMsg {
+			t.Fatalf("count=%d: expected at least one message packing multiple cards", count)
+		}
 	}
 }
 

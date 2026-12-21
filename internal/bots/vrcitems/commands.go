@@ -453,11 +453,11 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 		}
 
 	case discord.MenuActionItemInteractionData:
-		switch d.CustomID() {
-		case vrcitems.CustomIDCardOpenSetup:
+		switch {
+		case vrcitems.IsCardOpenSetupCustomID(d.CustomID()):
 			card := vrcitems.BuildSetupCardMessage()
 			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
-		case guildprofile.CustomIDReset(vrcItemsProfilePrefix):
+		case d.CustomID() == guildprofile.CustomIDReset(vrcItemsProfilePrefix):
 			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
 			if err != nil {
 				notice = "⚠️ " + err.Error()
