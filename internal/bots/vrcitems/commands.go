@@ -15,8 +15,14 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/vrcitems"
+)
+
+const (
+	vrcItemsProfilePrefix = "vrcitems"
+	vrcItemsAccentColor   = 0xFC4D50
 )
 
 func buildSlashCommands() []discord.ApplicationCommandCreate {
@@ -46,7 +52,7 @@ func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.Appli
 		},
 		discord.SlashCommandCreate{
 			Name:        "check",
-			Description: "新着アイテムを手動チェックします（ManageGuild限定・3分キャッシュ）",
+			Description: "新着アイテムを手動チェックします（サーバー管理権限が必要・3分キャッシュ）",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
 					Name:        "source",
@@ -143,6 +149,7 @@ func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.Appli
 				},
 			},
 		},
+		guildprofile.BuildCommand(),
 		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "vrc-items Bot の使い方とコマンド一覧を表示します",
@@ -163,6 +170,18 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	switch data.CommandName() {
 	case "setup", "status", "check", "unregister", "mode":
 		b.handleVRCItemsCommand(e, data, data.CommandName())
+	case "profile":
+		if !hasManageGuild(e.Member()) {
+			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
+			return
+		}
+		avatarURL := ""
+		if self, ok := e.Client().Caches.SelfUser(); ok {
+			avatarURL = self.EffectiveAvatarURL()
+		}
+		_ = e.CreateMessage(discord.NewMessageCreateV2(
+			guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, "")...,
+		).WithEphemeral(true))
 	case "blocklist":
 		if !b.authz.IsOwner(e.User().ID) {
 			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ ブロックリスト管理はオーナー専用です。").WithEphemeral(true))
@@ -190,20 +209,21 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 	switch action {
 	case "setup":
 		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, "⛔ 通知設定を変更するには `サーバー管理 (ManageGuild)` 権限が必要です。")
+			b.editDeferred(e, "⛔ 通知設定を変更するには「サーバー管理」権限が必要です。")
 			return
 		}
 		card := vrcitems.BuildSetupCardMessage()
 		_, _ = e.Client().Rest.UpdateInteractionResponse(
 			e.ApplicationID(),
 			e.Token(),
-			discord.NewMessageUpdate().WithEmbeds(card.Embeds...).WithComponents(card.Components...),
+			discord.NewMessageUpdateV2(card.Components...),
 		)
 
 	case "status":
 		subCfg, err := b.store.GetSubscription(ctx, guildID)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("設定の取得に失敗しました: %v", err))
+			b.logger.Error("failed to get subscription for /status", slog.String("guild_id", guildID), slog.Any("err", err))
+			b.editDeferred(e, "❌ 設定の取得に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 
@@ -235,7 +255,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 
 	case "check":
 		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, "⛔ 手動チェックは `サーバー管理 (ManageGuild)` 権限を持つメンバーのみ実行できます。")
+			b.editDeferred(e, "⛔ 手動チェックは「サーバー管理」権限を持つメンバーのみ実行できます。")
 			return
 		}
 		targetSource, _ := data.OptString("source")
@@ -265,7 +285,8 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 					lines = append(lines, fmt.Sprintf("- **%s**: ⏳ チェックと配信をバックグラウンドで継続中です", src.DisplayName()))
 					continue
 				}
-				lines = append(lines, fmt.Sprintf("- **%s**: ❌ エラー (%v)", src.DisplayName(), err))
+				b.logger.Error("manual check failed", slog.String("source", src.ID()), slog.Any("err", err))
+				lines = append(lines, fmt.Sprintf("- **%s**: ❌ チェックに失敗しました（時間をおいて再度お試しください）", src.DisplayName()))
 				continue
 			}
 			cacheNote := ""
@@ -274,7 +295,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			}
 			dryNote := ""
 			if summary.DryRun {
-				dryNote = " [DRY-RUN]"
+				dryNote = " [試験運用]"
 			}
 			lines = append(lines, fmt.Sprintf("- **%s**%s%s: 取得 %d 件 / 新着 %d 件", src.DisplayName(), cacheNote, dryNote, summary.FetchedCount, summary.NewCount))
 		}
@@ -282,12 +303,13 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 
 	case "unregister":
 		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, "⛔ 解除には `サーバー管理 (ManageGuild)` 権限が必要です。")
+			b.editDeferred(e, "⛔ 解除には「サーバー管理」権限が必要です。")
 			return
 		}
 		deleted, err := b.store.DeleteSubscriptionByGuild(ctx, guildID)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("解除に失敗しました: %v", err))
+			b.logger.Error("failed to delete subscription", slog.String("guild_id", guildID), slog.Any("err", err))
+			b.editDeferred(e, "❌ 解除に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if !deleted {
@@ -298,7 +320,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 
 	case "mode":
 		if !hasManageGuild(e.Member()) {
-			b.editDeferred(e, "⛔ 変更には `サーバー管理 (ManageGuild)` 権限が必要です。")
+			b.editDeferred(e, "⛔ 変更には「サーバー管理」権限が必要です。")
 			return
 		}
 		policy := data.String("policy")
@@ -308,7 +330,8 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 		}
 		updated, err := b.store.SetSubscriptionImageMode(ctx, guildID, policy, time.Now().UTC())
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("更新に失敗しました: %v", err))
+			b.logger.Error("failed to update image mode", slog.String("guild_id", guildID), slog.Any("err", err))
+			b.editDeferred(e, "❌ 更新に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if !updated {
@@ -342,7 +365,8 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 			TargetID: target,
 			Reason:   reason,
 		}); err != nil {
-			b.editDeferred(e, fmt.Sprintf("追加に失敗しました: %v", err))
+			b.logger.Error("failed to add blocklist entry", slog.Any("err", err))
+			b.editDeferred(e, "❌ 追加に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if b.safety != nil {
@@ -360,7 +384,8 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 		}
 		removed, err := b.store.RemoveBlocklistEntry(ctx, kind, sourceID, target)
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("削除に失敗しました: %v", err))
+			b.logger.Error("failed to remove blocklist entry", slog.Any("err", err))
+			b.editDeferred(e, "❌ 削除に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if !removed {
@@ -375,7 +400,8 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 	case "list":
 		entries, err := b.store.ListBlocklist(ctx, "")
 		if err != nil {
-			b.editDeferred(e, fmt.Sprintf("一覧取得に失敗しました: %v", err))
+			b.logger.Error("failed to list blocklist", slog.Any("err", err))
+			b.editDeferred(e, "❌ 一覧取得に失敗しました。時間をおいて再度お試しください。")
 			return
 		}
 		if len(entries) == 0 {
@@ -395,7 +421,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 		return
 	}
 	if !hasManageGuild(e.Member()) {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ 通知設定を変更するには `サーバー管理 (ManageGuild)` 権限が必要です。").WithEphemeral(true))
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ 通知設定を変更するには「サーバー管理」権限が必要です。").WithEphemeral(true))
 		return
 	}
 
@@ -403,8 +429,44 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	defer cancel()
 
 	guildID := *e.GuildID()
+	avatarURL := ""
+	if self, ok := e.Client().Caches.SelfUser(); ok {
+		avatarURL = self.EffectiveAvatarURL()
+	}
 
 	switch d := e.Data.(type) {
+	case discord.ButtonInteractionData:
+		switch d.CustomID() {
+		case guildprofile.CustomIDEdit(vrcItemsProfilePrefix):
+			// Open modal immediately without Defer.
+			_ = e.Modal(guildprofile.BuildEditModal(vrcItemsProfilePrefix))
+		case guildprofile.CustomIDAutoBio(vrcItemsProfilePrefix):
+			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{
+				Bio: func() *string { s := b.buildAutoBio(); return &s }(),
+			})
+			if err != nil {
+				notice = "⚠️ " + err.Error()
+			}
+			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+				guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
+			))
+		}
+
+	case discord.MenuActionItemInteractionData:
+		switch d.CustomID() {
+		case vrcitems.CustomIDCardOpenSetup:
+			card := vrcitems.BuildSetupCardMessage()
+			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
+		case guildprofile.CustomIDReset(vrcItemsProfilePrefix):
+			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
+			if err != nil {
+				notice = "⚠️ " + err.Error()
+			}
+			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+				guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
+			))
+		}
+
 	case discord.ChannelSelectMenuInteractionData:
 		if d.CustomID() != vrcitems.CustomIDSetupChannel || len(d.Values) == 0 {
 			return
@@ -432,14 +494,20 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			Sources:   sources,
 			ImageMode: mode,
 		}); err != nil {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent(fmt.Sprintf("保存に失敗しました: %v", err)).WithEphemeral(true))
+			b.logger.Error("failed to upsert subscription from setup card", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("❌ 保存に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
 			return
 		}
 		if b.onboarding != nil {
 			b.onboarding.CancelPendingOnboarding(guildID)
 		}
 
-		_ = e.UpdateMessage(discord.NewMessageUpdate().WithContent(fmt.Sprintf("✅ 通知先を <#%s> に設定しました（画像モード: `%s`）。", chID.String(), mode)))
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+			discord.NewContainer(
+				discord.NewTextDisplay("### ✅ 通知先チャンネルを設定しました"),
+				discord.NewTextDisplay(fmt.Sprintf("通知先: <#%s>\n画像表示モード: `%s`", chID.String(), mode)),
+			).WithAccentColor(0x22C55E),
+		))
 
 	case discord.StringSelectMenuInteractionData:
 		if d.CustomID() != vrcitems.CustomIDSetupImageMode || len(d.Values) == 0 {
@@ -451,7 +519,8 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 		}
 		updated, err := b.store.SetSubscriptionImageMode(ctx, guildID.String(), policy, time.Now().UTC())
 		if err != nil {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent(fmt.Sprintf("更新に失敗しました: %v", err)).WithEphemeral(true))
+			b.logger.Error("failed to update image mode from setup card", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("❌ 更新に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
 			return
 		}
 		if !updated {
@@ -462,17 +531,107 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	}
 }
 
+func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
+	if e.GuildID() == nil || *e.GuildID() == 0 {
+		return
+	}
+	if e.Data.CustomID != guildprofile.CustomIDModal(vrcItemsProfilePrefix) {
+		return
+	}
+	if !hasManageGuild(e.Member()) {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
+		return
+	}
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	in, err := guildprofile.ParseUpdateFromModal(ctx, e.Data, nil)
+	if err != nil {
+		_, _ = e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
+		)
+		return
+	}
+	notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, *e.GuildID(), in)
+	if err != nil {
+		notice = "⚠️ " + err.Error()
+	}
+	avatarURL := ""
+	if self, ok := e.Client().Caches.SelfUser(); ok {
+		avatarURL = self.EffectiveAvatarURL()
+	}
+	_, _ = e.Client().Rest.UpdateInteractionResponse(
+		e.ApplicationID(),
+		e.Token(),
+		discord.NewMessageUpdateV2(
+			guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
+		),
+	)
+}
+
+func (b *Bot) buildAutoBio() string {
+	var names []string
+	for _, s := range b.sources {
+		names = append(names, s.DisplayName())
+	}
+	if len(names) == 0 {
+		names = []string{"BOOTH"}
+	}
+	return guildprofile.ClampBio(fmt.Sprintf(
+		"VRChat 新着アイテム通知 Bot（対応: %s）\n/setup で通知先設定・/status で状態確認・/mode で画像表示切替",
+		strings.Join(names, "・"),
+	))
+}
+
+func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
+	items := make([]discord.ContainerSubComponent, 0, 5)
+	title := discord.NewTextDisplay("## 🛍️ vrc-items ヘルプ")
+	desc := discord.NewTextDisplay("VRChat の新着アイテムをリッチカード形式でリアルタイム通知する Bot です。")
+	if avatarURL != "" {
+		items = append(items, discord.NewSection(title, desc).WithAccessory(
+			discord.NewThumbnail(avatarURL).WithSize(discord.ThumbnailSizeSmall),
+		))
+	} else {
+		items = append(items, title, desc)
+	}
+	items = append(items,
+		discord.NewSmallSeparator(),
+		discord.NewCollapsible(
+			discord.NewCollapsibleItem(
+				"基本コマンド",
+				discord.NewTextDisplay(
+					"`/setup` 通知チャンネル設定カードを表示（サーバー管理権限が必要）\n"+
+						"`/status` 通知チャンネル・最終巡回時刻・総件数を確認\n"+
+						"`/mode` 非 NSFW チャンネルでの画像安全保護モードを切替\n"+
+						"`/check` 手動チェックを実行（3分キャッシュ・サーバー管理権限が必要）\n"+
+						"`/unregister` このサーバーへの通知配信を解除",
+				),
+			).WithExpanded(true),
+			discord.NewCollapsibleItem(
+				"サーバー設定",
+				discord.NewTextDisplay(
+					"`/profile` このサーバー専用の名前・アイコン・バナー・自己紹介を設定\n"+
+						"※ 専用招待リンクから通知先チャンネルを選ぶだけでコマンド不要で導入できます。",
+				),
+			),
+		),
+	)
+	return []discord.LayoutComponent{
+		discord.NewContainer(items...).WithAccentColor(vrcItemsAccentColor),
+	}
+}
+
 func (b *Bot) handleHelp(e *events.ApplicationCommandInteractionCreate) {
-	embed := discord.NewEmbed().
-		WithTitle("🛍️ vrc-items Help").
-		WithDescription("VRChat 新着アイテムをリアルタイムで通知する公開 Bot です。").
-		WithColor(0xFC4D50).
-		AddField("導入方法（ゼロコマンド）", "専用招待リンクから通知先チャンネルを選ぶだけで自動設定されます。", false).
-		AddField("`/setup`", "セットアップカードを再表示します（ManageGuild 限定）。", false).
-		AddField("`/status`", "通知チャンネル・最終巡回時刻・総件数を確認します。", false).
-		AddField("`/mode`", "非 NSFW チャンネルでの画像安全保護モードを切り替えます。", false).
-		AddField("`/check` / `/unregister`", "手動チェック（3分キャッシュ）や配信解除を行います。", false)
-	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
+	avatarURL := ""
+	if self, ok := e.Client().Caches.SelfUser(); ok {
+		avatarURL = self.EffectiveAvatarURL()
+	}
+	_ = e.CreateMessage(discord.NewMessageCreateV2(buildHelpComponents(avatarURL)...).WithEphemeral(true))
 }
 
 func (b *Bot) resolveCommandSource(data discord.SlashCommandInteractionData) string {

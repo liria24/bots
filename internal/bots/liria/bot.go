@@ -100,6 +100,8 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.onGuildAvailable),
 		bot.WithEventListenerFunc(b.onGuildJoin),
 		bot.WithEventListenerFunc(b.handleCommand),
+		bot.WithEventListenerFunc(b.handleComponent),
+		bot.WithEventListenerFunc(b.handleModalSubmit),
 	)
 	if err != nil {
 		return fmt.Errorf("liria disgo.New: %w", err)

@@ -3,11 +3,13 @@ package booth
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,16 +20,23 @@ import (
 )
 
 const (
-	DefaultBaseURL    = "https://booth.pm"
-	vrchatItemsPath   = "/ja/items?tags%5B%5D=VRChat&sort=new"
-	boothBrandColor   = 0xFC4D50
-	defaultUserAgent  = "liria-bots/1.0 (+https://github.com/liria24/bots)"
-	maxBoothHTMLBytes = 16 * 1024 * 1024
+	DefaultBaseURL          = "https://booth.pm"
+	vrchatItemsPath         = "/ja/items?tags%5B%5D=VRChat&sort=new"
+	boothBrandColor         = 0xFC4D50
+	defaultUserAgent        = "liria-bots/1.0 (+https://github.com/liria24/bots)"
+	maxBoothHTMLBytes       = 16 * 1024 * 1024
+	maxBoothDetailJSONBytes = 2 * 1024 * 1024
+	maxItemImages           = 10
+	maxItemTags             = 15
+	maxItemVariations       = 10
+	maxDescriptionRunes     = 800
 )
 
 var (
 	countPattern    = regexp.MustCompile(`([\d,]+)\s*件`)
 	styleURLPattern = regexp.MustCompile(`url\(\s*['"]?([^'")\s]+)['"]?\s*\)`)
+	priceNumPattern = regexp.MustCompile(`[\d,]+`)
+	saleOffPattern  = regexp.MustCompile(`(?i)\d+\s*%\s*off`)
 )
 
 // Source implements vrcitems.ItemSource for BOOTH VRChat new items using Zero-DOM html.Tokenizer
@@ -154,6 +163,211 @@ func (s *Source) FetchPage(ctx context.Context, page int) (vrcitems.FetchPageRes
 	return ParseStream(reader, s.baseURL, s.nowFn().UTC())
 }
 
+type boothDetailJSON struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Price       string `json:"price"`
+	Description string `json:"description"`
+	IsAdult     bool   `json:"is_adult"`
+	URL         string `json:"url"`
+	Category    *struct {
+		Name string `json:"name"`
+	} `json:"category"`
+	Images []struct {
+		Original string `json:"original"`
+		Resized  string `json:"resized"`
+	} `json:"images"`
+	Tags []struct {
+		Name string `json:"name"`
+	} `json:"tags"`
+	Variations []struct {
+		Name   *string `json:"name"`
+		Price  int     `json:"price"`
+		Status string  `json:"status"`
+	} `json:"variations"`
+	Shop *struct {
+		Name         string `json:"name"`
+		Subdomain    string `json:"subdomain"`
+		URL          string `json:"url"`
+		ThumbnailURL string `json:"thumbnail_url"`
+	} `json:"shop"`
+}
+
+// EnrichItem fetches /ja/items/{id}.json to populate multi-image previews, category,
+// full title, description excerpt, tags, variations, and shop avatar.
+// On any error, the original listing-page CatalogItem is returned alongside the error.
+func (s *Source) EnrichItem(ctx context.Context, item vrcitems.CatalogItem) (vrcitems.CatalogItem, error) {
+	id := strings.TrimSpace(item.ExternalID)
+	if id == "" {
+		return item, nil
+	}
+	targetURL := s.baseURL + "/ja/items/" + url.PathEscape(id) + ".json"
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return item, fmt.Errorf("booth detail build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Accept-Language", "ja,en;q=0.8")
+	req.Header.Set("User-Agent", defaultUserAgent)
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return item, fmt.Errorf("booth detail http get: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256*1024))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return item, fmt.Errorf("booth detail returned HTTP %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return item, fmt.Errorf("booth detail gzip reader: %w", err)
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	var detail boothDetailJSON
+	if err := json.NewDecoder(io.LimitReader(reader, maxBoothDetailJSONBytes)).Decode(&detail); err != nil {
+		return item, fmt.Errorf("booth detail decode json: %w", err)
+	}
+
+	parsedBase, baseErr := url.Parse(s.baseURL)
+	if baseErr != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
+		parsedBase = nil
+	}
+
+	enriched := item
+	if name := strings.TrimSpace(detail.Name); name != "" {
+		enriched.Title = truncateRunes(name, 256)
+	}
+	if price := strings.TrimSpace(detail.Price); price != "" {
+		enriched.Price = price
+	}
+	if detail.IsAdult {
+		enriched.IsAdult = true
+	}
+	if detail.Category != nil {
+		if cat := strings.TrimSpace(detail.Category.Name); cat != "" {
+			enriched.Category = cat
+		}
+	}
+	if desc := normalizeDescription(detail.Description); desc != "" {
+		enriched.Description = truncateRunes(desc, maxDescriptionRunes)
+	}
+
+	if len(detail.Images) > 0 {
+		var imgs []string
+		for _, im := range detail.Images {
+			raw := strings.TrimSpace(im.Original)
+			if raw == "" {
+				raw = strings.TrimSpace(im.Resized)
+			}
+			if raw == "" || strings.HasPrefix(raw, "data:") {
+				continue
+			}
+			resolved := resolveBoothURLParsed(parsedBase, raw)
+			if !isValidHTTPURL(resolved) || slices.Contains(imgs, resolved) {
+				continue
+			}
+			imgs = append(imgs, resolved)
+			if len(imgs) >= maxItemImages {
+				break
+			}
+		}
+		if len(imgs) > 0 {
+			enriched.ImageURLs = imgs
+			enriched.ThumbnailURL = imgs[0]
+		}
+	}
+
+	if len(detail.Tags) > 0 {
+		var tags []string
+		for _, tg := range detail.Tags {
+			name := strings.TrimSpace(tg.Name)
+			if name == "" || slices.Contains(tags, name) {
+				continue
+			}
+			tags = append(tags, name)
+			if len(tags) >= maxItemTags {
+				break
+			}
+		}
+		if len(tags) > 0 {
+			enriched.Tags = tags
+		}
+	}
+
+	if len(detail.Variations) > 0 {
+		vars := make([]vrcitems.ItemVariation, 0, min(len(detail.Variations), maxItemVariations))
+		for _, v := range detail.Variations {
+			if len(vars) >= maxItemVariations {
+				break
+			}
+			vName := ""
+			if v.Name != nil {
+				vName = strings.TrimSpace(*v.Name)
+			}
+			vPrice := formatJPY(v.Price)
+			vars = append(vars, vrcitems.ItemVariation{
+				Name:   vName,
+				Price:  vPrice,
+				Status: strings.TrimSpace(v.Status),
+			})
+		}
+		enriched.Variations = vars
+		if enriched.PriceJPY == nil {
+			minP := detail.Variations[0].Price
+			for _, v := range detail.Variations[1:] {
+				if v.Price < minP {
+					minP = v.Price
+				}
+			}
+			enriched.PriceJPY = &minP
+		}
+	}
+	if enriched.PriceJPY == nil {
+		enriched.PriceJPY = parseJPYPrice(enriched.Price)
+	}
+
+	if detail.Shop != nil {
+		if enriched.ShopName == "" || enriched.ShopName == "Unknown" {
+			if sn := strings.TrimSpace(detail.Shop.Name); sn != "" {
+				enriched.ShopName = sn
+			}
+		}
+		if enriched.ShopURL == "" {
+			if su := resolveBoothURLParsed(parsedBase, detail.Shop.URL); isValidHTTPURL(su) {
+				enriched.ShopURL = su
+				if enriched.ShopID == "" {
+					enriched.ShopID = extractShopID(su)
+				}
+			}
+		}
+		if enriched.ShopID == "" && strings.TrimSpace(detail.Shop.Subdomain) != "" {
+			enriched.ShopID = strings.TrimSpace(detail.Shop.Subdomain)
+		}
+		if enriched.ShopAvatarURL == "" {
+			if sa := resolveBoothURLParsed(parsedBase, detail.Shop.ThumbnailURL); isValidHTTPURL(sa) {
+				enriched.ShopAvatarURL = sa
+			}
+		}
+	}
+
+	if !enriched.IsOnSale && containsSaleKeyword(enriched.Title, enriched.Tags...) {
+		enriched.IsOnSale = true
+	}
+
+	return enriched, nil
+}
+
 // ParseStream extracts BOOTH VRChat items and total catalog count using a Zero-DOM streaming html.Tokenizer.
 func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.FetchPageResult, error) {
 	baseURL = strings.TrimRight(baseURL, "/")
@@ -210,6 +424,13 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 			if strings.Contains(norm, "r-18") || strings.Contains(norm, "r18") || strings.Contains(norm, "18禁") || strings.Contains(norm, "成人向け") {
 				cur.IsAdult = true
 			}
+			if isSaleBadgeText(norm) {
+				cur.IsOnSale = true
+			}
+		case "category":
+			if text != "" && cur.Category == "" {
+				cur.Category = text
+			}
 		}
 		captureTarget = ""
 		captureDepth = 0
@@ -224,12 +445,21 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 			cur.ShopURL = ""
 			cur.ShopID = ""
 		}
+		if cur.ThumbnailURL == "" && len(cur.ImageURLs) > 0 {
+			cur.ThumbnailURL = cur.ImageURLs[0]
+		}
 		if cur.ExternalID != "" && isValidHTTPURL(cur.URL) && utf8.RuneCountInString(cur.Title) >= 1 {
 			if _, dup := seenIDs[cur.ExternalID]; !dup {
 				seenIDs[cur.ExternalID] = struct{}{}
 				cur.Title = truncateRunes(cur.Title, 256)
 				if cur.Price == "" {
 					cur.Price = "価格不明"
+				}
+				if cur.PriceJPY == nil {
+					cur.PriceJPY = parseJPYPrice(cur.Price)
+				}
+				if !cur.IsOnSale && containsSaleKeyword(cur.Title, cur.Tags...) {
+					cur.IsOnSale = true
 				}
 				if cur.ShopName == "" {
 					cur.ShopName = "Unknown"
@@ -290,6 +520,11 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 					if adult := strings.ToLower(strings.TrimSpace(getAttr(t.Attr, "data-product-adult"))); adult == "true" || adult == "1" {
 						cur.IsAdult = true
 					}
+					if rawPrice := strings.TrimSpace(getAttr(t.Attr, "data-product-price")); rawPrice != "" {
+						if p, err := strconv.Atoi(rawPrice); err == nil && p >= 0 {
+							cur.PriceJPY = &p
+						}
+					}
 				}
 				continue
 			}
@@ -307,10 +542,26 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 			if hasAnyClass(classes, "item-card__badge--adult", "r18", "r18-badge", "adult-badge") {
 				cur.IsAdult = true
 			}
+			if hasAnyClass(classes, "item-card__badge--sale", "sale", "sale-badge", "discount", "discount-badge") {
+				cur.IsOnSale = true
+			}
 
 			if hasAnyClass(classes, "item-card__thumbnail-image", "js-thumbnail-image") {
-				if cur.ThumbnailURL == "" {
-					cur.ThumbnailURL = extractThumbnailURL(t.Attr, parsedBase)
+				if imgURL := extractThumbnailURL(t.Attr, parsedBase); imgURL != "" {
+					if cur.ThumbnailURL == "" {
+						cur.ThumbnailURL = imgURL
+					}
+					if len(cur.ImageURLs) < maxItemImages && !slices.Contains(cur.ImageURLs, imgURL) {
+						cur.ImageURLs = append(cur.ImageURLs, imgURL)
+					}
+				}
+			}
+
+			if tag == "img" && hasClass(classes, "user-avatar") && cur.ShopAvatarURL == "" {
+				if src := strings.TrimSpace(getAttr(t.Attr, "src")); src != "" && !strings.HasPrefix(src, "data:") {
+					if resolved := resolveBoothURLParsed(parsedBase, src); isValidHTTPURL(resolved) {
+						cur.ShopAvatarURL = resolved
+					}
 				}
 			}
 
@@ -324,6 +575,13 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 						cur.URL = resolveBoothURLParsed(parsedBase, href)
 					}
 					captureTarget = "title"
+					captureDepth = depth
+					captureBuf.Reset()
+				case hasClass(classes, "item-card__category-anchor"):
+					if captureTarget != "" {
+						flushCapture()
+					}
+					captureTarget = "category"
 					captureDepth = depth
 					captureBuf.Reset()
 				case hasClass(classes, "price") || (hasClass(classes, "u-tpg-caption2") && hasClass(classes, "text-primary400")):
@@ -624,4 +882,85 @@ func truncateRunes(s string, max int) string {
 		count++
 	}
 	return b.String()
+}
+
+func isSaleBadgeText(norm string) bool {
+	return strings.Contains(norm, "セール") ||
+		strings.Contains(norm, "sale") ||
+		strings.Contains(norm, "割引") ||
+		saleOffPattern.MatchString(norm)
+}
+
+func containsSaleKeyword(title string, tags ...string) bool {
+	if isSaleBadgeText(normalizeBadgeText(title)) {
+		return true
+	}
+	for _, t := range tags {
+		if isSaleBadgeText(normalizeBadgeText(t)) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseJPYPrice(raw string) *int {
+	norm := normalizeBadgeText(raw)
+	if strings.Contains(norm, "無料") {
+		z := 0
+		return &z
+	}
+	m := priceNumPattern.FindString(norm)
+	if m == "" {
+		return nil
+	}
+	v, err := strconv.Atoi(strings.ReplaceAll(m, ",", ""))
+	if err != nil || v < 0 {
+		return nil
+	}
+	return &v
+}
+
+func formatJPY(price int) string {
+	if price <= 0 {
+		return "¥ 0"
+	}
+	s := strconv.Itoa(price)
+	if len(s) <= 3 {
+		return "¥ " + s
+	}
+	var b strings.Builder
+	b.WriteString("¥ ")
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		b.WriteByte(',')
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func normalizeDescription(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	var out []string
+	blankStreak := 0
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			blankStreak++
+			if blankStreak <= 1 && len(out) > 0 {
+				out = append(out, "")
+			}
+			continue
+		}
+		blankStreak = 0
+		out = append(out, t)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
 }

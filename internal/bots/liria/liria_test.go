@@ -253,16 +253,17 @@ func TestRouteTopicValidationAndStatusDBBeforePresence(t *testing.T) {
 
 func TestLiriaCommandsGuildLockedAndFlattened(t *testing.T) {
 	cmds := buildSlashCommands()
-	if len(cmds) != 5 {
-		t.Fatalf("expected 5 commands (status, whoami, route, test, help), got %d", len(cmds))
+	if len(cmds) != 6 {
+		t.Fatalf("expected 6 commands (status, whoami, route, test, profile, help), got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
-		"status": false,
-		"whoami": false,
-		"route":  false,
-		"test":   false,
-		"help":   false,
+		"status":  false,
+		"whoami":  false,
+		"route":   false,
+		"test":    false,
+		"profile": false,
+		"help":    false,
 	}
 	subCmds := make(map[string]map[string]bool)
 
@@ -275,6 +276,11 @@ func TestLiriaCommandsGuildLockedAndFlattened(t *testing.T) {
 			t.Fatalf("unexpected top-level command %q", sc.Name)
 		}
 		expectedNames[sc.Name] = true
+		if sc.Name == "profile" {
+			if !sc.DefaultMemberPermissions.OK || sc.DefaultMemberPermissions.Value == nil || *sc.DefaultMemberPermissions.Value != discord.PermissionManageGuild {
+				t.Fatalf("/profile must require PermissionManageGuild")
+			}
+		}
 		if len(sc.IntegrationTypes) != 1 || sc.IntegrationTypes[0] != discord.ApplicationIntegrationTypeGuildInstall {
 			t.Fatalf("%s must force GuildInstall only", sc.Name)
 		}

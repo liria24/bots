@@ -129,11 +129,11 @@ func IsNSFWWarning(item CatalogItem) bool {
 	return false
 }
 
-// ShouldShowImage decides whether an item thumbnail URL may be attached to an Embed
+// ShouldShowImage decides whether an item thumbnail/gallery URL may be attached to a card
 // in the destination channel without violating Discord non-NSFW channel policy.
 // Thumbnail URLs are never cached locally; only the external URL reference is evaluated.
 func ShouldShowImage(item CatalogItem, channelIsNSFW bool, mode string) (bool, string) {
-	if !isHTTPURL(item.ThumbnailURL) {
+	if primaryImageURL(item) == "" {
 		return false, ""
 	}
 	if mode == "" {
@@ -152,6 +152,18 @@ func ShouldShowImage(item CatalogItem, channelIsNSFW bool, mode string) (bool, s
 		return false, "nsfw_caution"
 	}
 	return true, ""
+}
+
+func primaryImageURL(item CatalogItem) string {
+	if isHTTPURL(item.ThumbnailURL) {
+		return item.ThumbnailURL
+	}
+	for _, u := range item.ImageURLs {
+		if isHTTPURL(u) {
+			return u
+		}
+	}
+	return ""
 }
 
 func isHTTPURL(raw string) bool {

@@ -501,6 +501,58 @@ func TestAssignOpenJTalkVoiceForUserDeterminismAndDistribution(t *testing.T) {
 	}
 }
 
+func TestRandomVoicePoolFilteringAndCollisionAvoidance(t *testing.T) {
+	ojtPool := RandomVoicePool(ProviderOpenJTalk, nil)
+	if len(ojtPool) != 6 {
+		t.Fatalf("expected 6 curated Open JTalk voices, got %d", len(ojtPool))
+	}
+	for _, c := range ojtPool {
+		if strings.Contains(c.VoiceID, "angry") || strings.Contains(c.VoiceID, "sad") {
+			t.Fatalf("special style %q must be excluded from random pool", c.VoiceID)
+		}
+	}
+
+	// VOICEVOX stays strictly within bundled 0.vvm clear styles [3,2,8,10,1,0].
+	vvPool := RandomVoicePool(ProviderVoicevox, nil)
+	allowedVV := map[int]bool{3: true, 2: true, 8: true, 10: true, 1: true, 0: true}
+	for _, c := range vvPool {
+		if !allowedVV[c.StyleID] {
+			t.Fatalf("VOICEVOX random pool must stay inside 0.vvm clear styles, got %d", c.StyleID)
+		}
+	}
+
+	// Custom catalog with none of the 0.vvm IDs falls back to clear styles excluding whisper/crying/etc.
+	cat := NewSpeakerCatalog(nil, nil)
+	_ = cat.UpdateFromSpeakers(context.Background(), []Style{
+		{ID: 50, SpeakerName: "A", StyleName: "ノーマル"},
+		{ID: 51, SpeakerName: "A", StyleName: "ささやき"},
+		{ID: 52, SpeakerName: "A", StyleName: "泣き"},
+		{ID: 53, SpeakerName: "B", StyleName: "元気"},
+	})
+	customVV := RandomVoicePool(ProviderVoicevox, cat)
+	if len(customVV) != 2 || customVV[0].StyleID != 50 || customVV[1].StyleID != 53 {
+		t.Fatalf("expected only clear custom styles [50, 53], got %+v", customVV)
+	}
+
+	// PickRandomVoiceCandidate prefers unused candidates and excludes previous voice on reroll.
+	used := map[RandomVoiceCandidate]int{
+		ojtPool[0]: 2,
+		ojtPool[1]: 2,
+		ojtPool[2]: 1,
+		ojtPool[3]: 1,
+		ojtPool[4]: 1,
+	}
+	pick, ok := PickRandomVoiceCandidate(ojtPool, used, nil, nil)
+	if !ok || pick != ojtPool[5] {
+		t.Fatalf("expected least-used candidate %+v, got %+v (ok=%v)", ojtPool[5], pick, ok)
+	}
+	excl := ojtPool[5]
+	pick2, ok := PickRandomVoiceCandidate(ojtPool, used, &excl, nil)
+	if !ok || pick2 == excl {
+		t.Fatalf("expected reroll to exclude %+v, got %+v (ok=%v)", excl, pick2, ok)
+	}
+}
+
 type stubProvider struct {
 	name  string
 	calls atomic.Int32

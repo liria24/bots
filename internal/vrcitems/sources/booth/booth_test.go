@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/liria24/bots/internal/vrcitems"
 )
 
 const sampleBoothHTML = `<!DOCTYPE html>
@@ -118,20 +120,27 @@ func TestBoothZeroResultsSilentFailureInput(t *testing.T) {
 func TestBoothShortTitlesOmittedTagsAndSafeURLs(t *testing.T) {
 	htmlInput := `<!DOCTYPE html>
 <html><body><ul>
-  <li class="item-card" data-product-id="700001">
+  <li class="item-card" data-product-id="700001" data-product-price="5000">
     <div class="badge-wrapper">
+      <div class="item-card__category"><a class="item-card__category-anchor" href="https://booth.pm/ja/browse/3D">3D衣装</a></div>
+      <div class="item-card__badge item-card__badge--sale">50%OFF</div>
+      <div class="item-card__thumbnail">
+        <a class="item-card__thumbnail-image" data-original="https://booth.pximg.net/c/300x300/a.jpg"></a>
+        <a class="item-card__thumbnail-image !hidden" data-original="https://booth.pximg.net/c/300x300/b.jpg"></a>
+      </div>
       <div class="item-card__title">
         <a class="item-card__title-anchor" href="/ja/items/700001">桔梗</a>
       </div>
       <div class="price">¥ 5,000
       <!-- omitted closing div for .price and .badge-wrapper! -->
   </li>
-  <li class="item-card" data-product-id="700002">
+  <li class="item-card" data-product-id="700002" data-product-price="0">
     <div class="item-card__title">
       <a class="item-card__title-anchor" href="/ja/items/700002">森羅</a>
     </div>
     <div class="price">¥ 0</div>
     <a class="item-card__shop-name-anchor" href="https://shop2.booth.pm/">
+      <img class="user-avatar" src="https://booth.pximg.net/c/48x48/shop2.jpg" />
       <div class="item-card__shop-name">Shop2</div>
     </a>
   </li>
@@ -149,11 +158,85 @@ func TestBoothShortTitlesOmittedTagsAndSafeURLs(t *testing.T) {
 	if len(res.Items) != 2 {
 		t.Fatalf("expected 2 valid items (1-2 char titles preserved, javascript URL rejected), got %d: %+v", len(res.Items), res.Items)
 	}
-	if res.Items[0].Title != "桔梗" || res.Items[0].IsAdult {
-		t.Fatalf("unexpected item 0 (short title + badge-wrapper should not mark adult): %+v", res.Items[0])
+	if res.Items[0].Title != "桔梗" || res.Items[0].IsAdult || !res.Items[0].IsOnSale || res.Items[0].Category != "3D衣装" ||
+		res.Items[0].PriceJPY == nil || *res.Items[0].PriceJPY != 5000 || len(res.Items[0].ImageURLs) != 2 {
+		t.Fatalf("unexpected item 0: %+v", res.Items[0])
 	}
-	if res.Items[1].ExternalID != "700002" || res.Items[1].Title != "森羅" {
+	if res.Items[1].ExternalID != "700002" || res.Items[1].Title != "森羅" ||
+		res.Items[1].PriceJPY == nil || *res.Items[1].PriceJPY != 0 ||
+		res.Items[1].ShopAvatarURL != "https://booth.pximg.net/c/48x48/shop2.jpg" {
 		t.Fatalf("omitted closing tags in item 1 broke item 2 parsing: %+v", res.Items[1])
+	}
+}
+
+func TestBoothEnrichItemAndGracefulFallback(t *testing.T) {
+	detailJSON := `{
+		"id": 999,
+		"name": "【3D衣装】サイバーストリートジャケット フルタイトル",
+		"price": "¥ 2,500",
+		"description": "詳細説明テキスト\r\n\r\n\r\n対応アバター: マヌカ・桔梗",
+		"is_adult": false,
+		"category": {"name": "3D衣装"},
+		"images": [
+			{"original": "https://booth.pximg.net/item/1.jpg", "resized": "https://booth.pximg.net/c/72x72/1.jpg"},
+			{"original": "https://booth.pximg.net/item/2.jpg", "resized": "https://booth.pximg.net/c/72x72/2.jpg"},
+			{"original": "https://booth.pximg.net/item/3.jpg", "resized": "https://booth.pximg.net/c/72x72/3.jpg"}
+		],
+		"tags": [{"name": "VRChat"}, {"name": "衣装"}, {"name": "マヌカ"}],
+		"variations": [
+			{"name": "通常版", "price": 2500, "status": "addable_to_cart"},
+			{"name": "フルセット", "price": 3800, "status": "addable_to_cart"}
+		],
+		"shop": {
+			"name": "Example Atelier",
+			"subdomain": "example-atelier",
+			"url": "https://example-atelier.booth.pm/",
+			"thumbnail_url": "https://booth.pximg.net/shop.jpg"
+		}
+	}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ja/items/999.json":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Type", "application/json")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(detailJSON))
+			_ = gz.Close()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	src := NewSource(WithBaseURL(srv.URL))
+	base := src.ID()
+	item, err := src.EnrichItem(context.Background(), srcTestBaseItem(base, "999"))
+	if err != nil {
+		t.Fatalf("EnrichItem: %v", err)
+	}
+	if item.Category != "3D衣装" || len(item.ImageURLs) != 3 || len(item.Tags) != 3 || len(item.Variations) != 2 ||
+		item.Variations[1].Price != "¥ 3,800" || item.ShopName != "Example Atelier" || item.PriceJPY == nil || *item.PriceJPY != 2500 {
+		t.Fatalf("unexpected enriched item: %+v", item)
+	}
+	if item.ThumbnailURL != "https://booth.pximg.net/item/1.jpg" {
+		t.Fatalf("expected ThumbnailURL synced to first original image, got %q", item.ThumbnailURL)
+	}
+
+	orig := srcTestBaseItem(base, "404")
+	orig.Title = "Original Title"
+	fallback, err := src.EnrichItem(context.Background(), orig)
+	if err == nil || fallback.Title != "Original Title" {
+		t.Fatalf("expected error + original item preserved on 404, got item=%+v err=%v", fallback, err)
+	}
+}
+
+func srcTestBaseItem(sourceID, externalID string) vrcitems.CatalogItem {
+	return vrcitems.CatalogItem{
+		SourceID:   sourceID,
+		ExternalID: externalID,
+		Title:      "Short",
+		URL:        "https://booth.pm/ja/items/" + externalID,
 	}
 }
 

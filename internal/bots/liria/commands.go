@@ -17,7 +17,13 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
+)
+
+const (
+	liriaProfilePrefix = "liria"
+	liriaAccentColor   = 0x5865F2
 )
 
 func buildSlashCommands() []discord.ApplicationCommandCreate {
@@ -147,6 +153,7 @@ func buildSlashCommands() []discord.ApplicationCommandCreate {
 				},
 			},
 		},
+		guildprofile.BuildCommand(),
 		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "Liria Bot のコマンド一覧を表示します",
@@ -175,11 +182,122 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		b.handleRouteCommand(e, data)
 	case "test":
 		b.handleTestCommand(e, data)
+	case "profile":
+		b.handleProfileCommand(e)
 	case "help":
 		b.handleHelpCommand(e)
 	default:
 		b.replyEphemeral(e, "不明なコマンドです。")
 	}
+}
+
+func liriaAvatarURL(client *bot.Client) string {
+	if client == nil {
+		return ""
+	}
+	if self, ok := client.Caches.SelfUser(); ok {
+		return self.EffectiveAvatarURL()
+	}
+	return ""
+}
+
+func liriaAutoBio() string {
+	return guildprofile.ClampBio("マルチサービス通知ハブ Bot\n/route で通知ルート設定・/whoami で権限確認・/test で疎通確認")
+}
+
+func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
+	member := e.Member()
+	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+		b.replyEphemeral(e, "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。")
+		return
+	}
+	_ = e.CreateMessage(discord.NewMessageCreateV2(
+		guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, "")...,
+	).WithEphemeral(true))
+}
+
+func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
+	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このボットは許可されたサーバー内でのみ利用できます。").WithEphemeral(true))
+		return
+	}
+	member := e.Member()
+	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	guildID := *e.GuildID()
+
+	switch d := e.Data.(type) {
+	case discord.ButtonInteractionData:
+		switch d.CustomID() {
+		case guildprofile.CustomIDEdit(liriaProfilePrefix):
+			_ = e.Modal(guildprofile.BuildEditModal(liriaProfilePrefix))
+		case guildprofile.CustomIDAutoBio(liriaProfilePrefix):
+			bio := liriaAutoBio()
+			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
+			if err != nil {
+				notice = "⚠️ " + err.Error()
+			}
+			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+				guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
+			))
+		}
+	case discord.MenuActionItemInteractionData:
+		if d.CustomID() == guildprofile.CustomIDReset(liriaProfilePrefix) {
+			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
+			if err != nil {
+				notice = "⚠️ " + err.Error()
+			}
+			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+				guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
+			))
+		}
+	}
+}
+
+func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
+	if err := b.guard.CheckInteraction(e.GuildID()); err != nil {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このボットは許可されたサーバー内でのみ利用できます。").WithEphemeral(true))
+		return
+	}
+	if e.Data.CustomID != guildprofile.CustomIDModal(liriaProfilePrefix) {
+		return
+	}
+	member := e.Member()
+	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
+		return
+	}
+	if err := e.DeferCreateMessage(true); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	in, err := guildprofile.ParseUpdateFromModal(ctx, e.Data, nil)
+	if err != nil {
+		_, _ = e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
+		)
+		return
+	}
+	notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, *e.GuildID(), in)
+	if err != nil {
+		notice = "⚠️ " + err.Error()
+	}
+	_, _ = e.Client().Rest.UpdateInteractionResponse(
+		e.ApplicationID(),
+		e.Token(),
+		discord.NewMessageUpdateV2(
+			guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
+		),
+	)
 }
 
 func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
@@ -551,6 +669,7 @@ func (b *Bot) handleHelpCommand(e *events.ApplicationCommandInteractionCreate) {
 		AddField("`/whoami`", "自身の RBAC 権限ティアと管理可能サービスを表示します。", false).
 		AddField("`/route add|remove|list`", "サービス・トピック別の通知チャンネル／Webhook ルートを設定します。", false).
 		AddField("`/test`", "指定サービス・トピックのテスト通知を非同期キューへ送信します。", false).
+		AddField("`/profile`", "このサーバー専用の名前・アイコン・バナー・自己紹介を設定します。", false).
 		AddField("`/status set|history`", "（オーナー限定）Bot ステータスの変更と履歴表示を行います。", false)
 	_ = e.CreateMessage(discord.NewMessageCreate().WithEmbeds(embed).WithEphemeral(true))
 }

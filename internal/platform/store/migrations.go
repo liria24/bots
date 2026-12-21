@@ -223,6 +223,13 @@ var botsMigrations = []migration{
 			`ALTER TABLE tts_guild_settings ADD COLUMN allow_member_dict INTEGER NOT NULL DEFAULT 1;`,
 		},
 	},
+	{
+		version: 9,
+		stmts: []string{
+			`ALTER TABLE tts_user_prefs ADD COLUMN is_auto INTEGER NOT NULL DEFAULT 0;`,
+			`CREATE INDEX IF NOT EXISTS idx_tts_user_prefs_guild_auto ON tts_user_prefs (guild_id, is_auto);`,
+		},
+	},
 }
 
 var ttsCacheMigrations = []migration{

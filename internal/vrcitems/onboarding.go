@@ -461,13 +461,8 @@ func pickSetupChannel(channels []discord.GuildChannel, systemChannelID *snowflak
 	return 0
 }
 
-// BuildSetupCardMessage builds the interactive zero-command onboarding setup card.
+// BuildSetupCardMessage builds the interactive zero-command onboarding setup card using Components V2.
 func BuildSetupCardMessage() discord.MessageCreate {
-	embed := discord.NewEmbed().
-		WithTitle("🛍️ vrc-items 新着通知セットアップ").
-		WithDescription("以下のメニューから通知先チャンネルを選択すると設定が完了します（コマンド入力不要）。\n※ テキスト／アナウンスチャンネルのみ指定できます。").
-		WithColor(0xFC4D50)
-
 	channelSelect := discord.NewChannelSelectMenu(CustomIDSetupChannel, "通知先チャンネルを選択...").
 		WithChannelTypes(discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews)
 
@@ -479,10 +474,15 @@ func BuildSetupCardMessage() discord.MessageCreate {
 		discord.NewStringSelectMenuOption("タイトル・リンクのみ（画像非表示）", ImageModeTextOnly),
 	)
 
-	return discord.NewMessageCreate().
-		WithEmbeds(embed).
-		AddActionRow(channelSelect).
-		AddActionRow(imageSelect)
+	container := discord.NewContainer(
+		discord.NewTextDisplay("### 🛍️ vrc-items 新着通知セットアップ"),
+		discord.NewTextDisplay("以下のメニューから通知先チャンネルを選択すると設定が完了します（コマンド入力不要）。\n※ テキスト／アナウンスチャンネルのみ指定できます。"),
+		discord.NewSmallSeparator(),
+		discord.NewActionRow(channelSelect),
+		discord.NewActionRow(imageSelect),
+	).WithAccentColor(0xFC4D50)
+
+	return discord.NewMessageCreateV2(container)
 }
 
 // IsAllowedNotificationChannelType permits only GuildText and GuildNews channels.
