@@ -1975,6 +1975,7 @@ func TestShouldRecoverVoiceGatewayClose(t *testing.T) {
 		{"4016", &websocket.CloseError{Code: 4016, Text: "Unknown encryption mode"}},
 		{"4017", &websocket.CloseError{Code: 4017, Text: "DAVE required"}},
 		{"4021", &websocket.CloseError{Code: 4021, Text: "Rate limited"}},
+		{"ErrGatewayAlreadyConnected", discord.ErrGatewayAlreadyConnected},
 	}
 	for _, tc := range nonRecoverable {
 		if ShouldRecoverVoiceGatewayClose(tc.err) {
@@ -2499,4 +2500,40 @@ func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing
 			t.Fatalf("expected disgo default closeHandler to run and call removeFn on 4014, got %d", removedCalls.Load())
 		}
 	})
+}
+
+func TestSessionOpusProviderDetachesMalformedAndPlayOneTimesOut(t *testing.T) {
+	// Malformed utterance blob (truncated packet length header) must detach immediately and return io.EOF.
+	stream := newSessionOpusProvider()
+	stream.SetUtterance(newUtteranceOpusProvider([]byte{0xFF, 0xFF}))
+	frame, err := stream.ProvideOpusFrame()
+	if !errors.Is(err, io.EOF) || frame != nil {
+		t.Fatalf("expected detached io.EOF on malformed blob, got frame=%v err=%v", frame, err)
+	}
+	if stream.current.Load() != nil {
+		t.Fatal("expected errored utterance detached from sessionOpusProvider")
+	}
+
+	// playOne must time out cleanly if prov.Done() never closes (e.g. stalled DAVE session).
+	p := NewPipeline(&immediateSynth{blob: makeDummyOpusLE32(1)}, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	p.playbackTimeoutFn = func([]byte) time.Duration { return 40 * time.Millisecond }
+	sCtx, sCancel := context.WithCancel(context.Background())
+	defer sCancel()
+	sess := &guildSession{
+		guildID:        snowflake.ID(901),
+		voiceChannelID: snowflake.ID(101),
+		textChannelID:  snowflake.ID(501),
+		queue:          NewGuildQueue(MaxGuildQueueSize),
+		ctx:            sCtx,
+		cancel:         sCancel,
+		stream:         newSessionOpusProvider(),
+	}
+	err = p.playOne(sCtx, sess, UtteranceTask{
+		Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"},
+		Chunks:  []string{"タイムアウトテスト"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected playback timeout error, got %v", err)
+	}
 }

@@ -115,11 +115,9 @@ func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
 	}
 	frame, err := cur.ProvideOpusFrame()
 	if err != nil {
-		if errors.Is(err, io.EOF) {
-			s.current.CompareAndSwap(cur, nil)
-			return nil, io.EOF
-		}
-		return nil, err
+		// Always detach errored utterances (including malformed frames) to avoid 50 Hz error loops.
+		s.current.CompareAndSwap(cur, nil)
+		return nil, io.EOF
 	}
 	return frame, nil
 }
@@ -286,6 +284,7 @@ type Pipeline struct {
 	synth             Synthesizer
 	logger            *slog.Logger
 	silenceFn         func() time.Duration
+	playbackTimeoutFn func(opusBlob []byte) time.Duration
 	disconnectAckWait time.Duration
 	recoverBackoffs   []time.Duration
 
@@ -311,6 +310,7 @@ func NewPipeline(synth Synthesizer, logger *slog.Logger) *Pipeline {
 		synth:             synth,
 		logger:            logger.With(slog.String("component", "speech-pipeline")),
 		silenceFn:         func() time.Duration { return silenceFlushGrace },
+		playbackTimeoutFn: defaultPlaybackTimeout,
 		disconnectAckWait: defaultDisconnectAckWait,
 		recoverBackoffs:   []time.Duration{0, 2 * time.Second, 5 * time.Second},
 		sessions:          make(map[snowflake.ID]*guildSession),
@@ -556,7 +556,7 @@ func (p *Pipeline) joinInternal(
 		}
 
 		p.mu.Lock()
-		if cur, ok := p.sessions[guildID]; !ok || cur != sess {
+		if cur, ok := p.sessions[guildID]; !ok || cur != sess || cur.moveGen != 1 {
 			p.mu.Unlock()
 			return
 		}
@@ -578,8 +578,8 @@ func (p *Pipeline) joinInternal(
 				slog.String("channel_id", voiceChannelID.String()),
 				slog.Any("err", err),
 			)
-			// Only tear down if this session is still active; otherwise still release conn if unclaimed.
-			if !p.leaveSession(guildID, sess) && sess.takeIfConn(conn) {
+			// Only tear down if this initial join generation is still active; otherwise release conn if unclaimed.
+			if !p.leaveSessionIfGen(guildID, sess, 1) && sess.takeIfConn(conn) {
 				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
 				closeVoiceConn(cCtx, conn)
 				cCancel()
@@ -591,7 +591,7 @@ func (p *Pipeline) joinInternal(
 		}
 
 		p.mu.Lock()
-		if cur, ok := p.sessions[guildID]; !ok || cur != sess {
+		if cur, ok := p.sessions[guildID]; !ok || cur != sess || cur.moveGen != 1 {
 			p.mu.Unlock()
 			if sess.takeIfConn(conn) {
 				cCtx, cCancel := context.WithTimeout(context.Background(), voiceCloseTimeout)
@@ -600,20 +600,13 @@ func (p *Pipeline) joinInternal(
 			}
 			return
 		}
-		workerDone := make(chan struct{})
-		sess.setWorkerDone(workerDone)
 		sess.moving = false
 		stream := newSessionOpusProvider()
 		sess.setStream(stream)
+		p.ensureWorkerStartedLocked(sess)
 		p.mu.Unlock()
 
 		conn.SetOpusFrameProvider(stream)
-		sess.workerOnce.Do(func() {
-			go func() {
-				defer close(workerDone)
-				p.runSessionWorker(sCtx, sess)
-			}()
-		})
 		if onReady != nil {
 			onReady(nil)
 		}
@@ -1036,6 +1029,7 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 				cur2.moving = false
 				newStream := newSessionOpusProvider()
 				cur2.setStream(newStream)
+				p.ensureWorkerStartedLocked(cur2)
 				p.mu.Unlock()
 
 				newConn.SetOpusFrameProvider(newStream)
@@ -1110,7 +1104,11 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 // recovered by leaving and reopening a fresh voice session instead of relying on disgo's
 // default same-channel reopen (which times out on Discord 4006 when already in the channel).
 func ShouldRecoverVoiceGatewayClose(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || errors.Is(err, discord.ErrGatewayPayload) {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, discord.ErrGatewayPayload) ||
+		errors.Is(err, discord.ErrGatewayAlreadyConnected) {
 		return false
 	}
 	var closeErr *websocket.CloseError
@@ -1293,6 +1291,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 				cur2.moving = false
 				newStream := newSessionOpusProvider()
 				cur2.setStream(newStream)
+				p.ensureWorkerStartedLocked(cur2)
 				p.mu.Unlock()
 
 				newConn.SetOpusFrameProvider(newStream)
@@ -1329,17 +1328,15 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 	return true
 }
 
-// NewRecoveringConnCreateFunc wraps voice.NewConn so recoverable voice gateway closes
-// (such as Discord 4006 Session no longer valid) trigger Pipeline.RecoverVoiceConn
-// (clean leave -> wait disconnect ACK -> fresh join) instead of disgo's same-channel reopen.
+// NewRecoveringConnCreateFunc wraps voice.NewConn with:
+//   - reliableVoiceGateway (fixes false zombie heartbeat race, v8 seq/seq_ack resume, write deadlines, and single-flight reconnect)
+//   - NewVoiceAudioSender (fixes nil cancelFunc panic, speaking retry, and silent death on transient reconnects)
+//   - Pipeline.RecoverVoiceConn interception for recoverable closes such as Discord 4006.
 func NewRecoveringConnCreateFunc(p *Pipeline) voice.ConnCreateFunc {
-	return newRecoveringConnCreateFuncWithGateway(p, voice.NewGateway)
+	return newRecoveringConnCreateFuncWithGateway(p, nil)
 }
 
 func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCreateFunc) voice.ConnCreateFunc {
-	if baseGW == nil {
-		baseGW = voice.NewGateway
-	}
 	return func(guildID snowflake.ID, userID snowflake.ID, voiceStateUpdateFunc voice.StateUpdateFunc, removeConnFunc func(), opts ...voice.ConnConfigOpt) voice.Conn {
 		if p == nil {
 			return voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, opts...)
@@ -1348,30 +1345,67 @@ func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCre
 			mu          sync.Mutex
 			createdConn voice.Conn
 		)
-		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+1)
+		wrappedOpts := make([]voice.ConnConfigOpt, 0, len(opts)+2)
 		wrappedOpts = append(wrappedOpts, opts...)
-		wrappedOpts = append(wrappedOpts, voice.WithConnGatewayCreateFunc(
-			func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
-				wrappedClose := func(gw voice.Gateway, err error) {
-					mu.Lock()
-					c := createdConn
-					mu.Unlock()
-					if c != nil && p.RecoverVoiceConn(guildID, c, err) {
-						return
+		wrappedOpts = append(wrappedOpts,
+			voice.WithConnAudioSenderCreateFunc(NewVoiceAudioSender),
+			voice.WithConnGatewayCreateFunc(
+				func(daveSession godave.Session, eventHandlerFunc voice.EventHandlerFunc, closeHandlerFunc voice.CloseHandlerFunc, gwOpts ...voice.GatewayConfigOpt) voice.Gateway {
+					wrappedClose := func(gw voice.Gateway, err error) {
+						mu.Lock()
+						c := createdConn
+						mu.Unlock()
+						if c != nil && p.RecoverVoiceConn(guildID, c, err) {
+							return
+						}
+						if closeHandlerFunc != nil {
+							closeHandlerFunc(gw, err)
+						}
 					}
-					if closeHandlerFunc != nil {
-						closeHandlerFunc(gw, err)
+					if baseGW != nil {
+						return baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
 					}
-				}
-				return baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
-			},
-		))
+					return newReliableVoiceGateway(p.logger, daveSession, eventHandlerFunc, wrappedClose)
+				},
+			),
+		)
 		conn := voice.NewConn(guildID, userID, voiceStateUpdateFunc, removeConnFunc, wrappedOpts...)
 		mu.Lock()
 		createdConn = conn
 		mu.Unlock()
 		return conn
 	}
+}
+
+func (p *Pipeline) ensureWorkerStartedLocked(sess *guildSession) {
+	sess.workerOnce.Do(func() {
+		workerDone := make(chan struct{})
+		sess.setWorkerDone(workerDone)
+		go func() {
+			defer close(workerDone)
+			p.runSessionWorker(sess.ctx, sess)
+		}()
+	})
+}
+
+func countOpusFrames(opusBlob []byte) int {
+	offset := 0
+	frames := 0
+	for offset+4 <= len(opusBlob) {
+		pktLen := int(binary.LittleEndian.Uint32(opusBlob[offset : offset+4]))
+		offset += 4
+		if pktLen <= 0 || pktLen > maxOpusPacketBytes || offset+pktLen > len(opusBlob) {
+			break
+		}
+		offset += pktLen
+		frames++
+	}
+	return frames
+}
+
+func defaultPlaybackTimeout(opusBlob []byte) time.Duration {
+	frames := countOpusFrames(opusBlob)
+	return time.Duration(frames)*voice.OpusFrameSizeMs*time.Millisecond + 15*time.Second
 }
 
 func waitWorkerDone(ctx context.Context, done <-chan struct{}) {
@@ -1432,12 +1466,12 @@ func (p *Pipeline) Shutdown(ctx context.Context) {
 	p.mu.Unlock()
 
 	for _, sess := range sessions {
+		cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
+		waitWorkerDone(cCtx, sess.getWorkerDone())
 		if conn := sess.takeConn(); conn != nil {
-			cCtx, cancel := context.WithTimeout(ctx, voiceCloseTimeout)
-			waitWorkerDone(cCtx, sess.getWorkerDone())
 			closeVoiceConn(cCtx, conn)
-			cancel()
 		}
+		cancel()
 	}
 }
 
@@ -1557,8 +1591,11 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 			return fmt.Errorf("synthesize: %w", res.err)
 		}
 
-		stream := sess.getStream()
+		stream := p.waitForStream(taskCtx, sess)
 		if stream == nil {
+			if taskCtx.Err() != nil {
+				return taskCtx.Err()
+			}
 			return errors.New("speech: voice opus stream not attached")
 		}
 
@@ -1572,11 +1609,22 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		prov := newUtteranceOpusProvider(res.opusBlob)
 		stream.SetUtterance(prov)
 
+		pbTimeout := defaultPlaybackTimeout(res.opusBlob)
+		if p.playbackTimeoutFn != nil {
+			pbTimeout = p.playbackTimeoutFn(res.opusBlob)
+		}
+		pbTimer := time.NewTimer(pbTimeout)
 		select {
 		case <-taskCtx.Done():
+			pbTimer.Stop()
 			prov.Skip()
 			return taskCtx.Err()
 		case <-prov.Done():
+			pbTimer.Stop()
+		case <-pbTimer.C:
+			prov.Skip()
+			prov.Close()
+			return fmt.Errorf("speech: playback timed out after %s (voice/DAVE may be stalled)", pbTimeout)
 		}
 
 		if sess.skipGen.Load() != startSkipGen {
@@ -1597,4 +1645,30 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		}
 	}
 	return nil
+}
+
+func (p *Pipeline) waitForStream(ctx context.Context, sess *guildSession) *sessionOpusProvider {
+	if st := sess.getStream(); st != nil {
+		return st
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		moving := sess.moving
+		p.mu.Unlock()
+		if !moving {
+			return sess.getStream()
+		}
+		t := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		if st := sess.getStream(); st != nil {
+			return st
+		}
+	}
+	return sess.getStream()
 }
