@@ -448,6 +448,13 @@ func isMissingDiscordTargetErr(err error) bool {
 	}
 }
 
+// IsCardOpenSetupCustomID reports whether customID opens the guild setup card
+// from a notification card's overflow menu (supports both the exact legacy ID
+// and per-card suffixed IDs used in multi-card V2 batches).
+func IsCardOpenSetupCustomID(customID string) bool {
+	return customID == CustomIDCardOpenSetup || strings.HasPrefix(customID, CustomIDCardOpenSetup+":")
+}
+
 // BuildItemCardContainer constructs a Components V2 card Container for a single CatalogItem.
 // It returns the container, the exact Discord component count, and the approximate text rune count.
 func BuildItemCardContainer(
@@ -456,6 +463,17 @@ func BuildItemCardContainer(
 	channelIsNSFW bool,
 	imageMode string,
 	emojis *appemoji.Registry,
+) (discord.ContainerComponent, int, int) {
+	return buildItemCardContainer(source, item, channelIsNSFW, imageMode, emojis, 0)
+}
+
+func buildItemCardContainer(
+	source ItemSource,
+	item CatalogItem,
+	channelIsNSFW bool,
+	imageMode string,
+	emojis *appemoji.Registry,
+	cardIndex int,
 ) (discord.ContainerComponent, int, int) {
 	isFree := isFreeItem(item)
 	isSale := isSaleItem(item)
@@ -581,7 +599,8 @@ func BuildItemCardContainer(
 		menuGroups = append(menuGroups, discord.NewOverflowMenuGroup(shopLink).WithLabel("リンク"))
 		menuItemsCount++
 	}
-	setupItem := discord.NewDefaultMenuActionItem("通知設定を確認・変更", CustomIDCardOpenSetup).
+	setupCustomID := fmt.Sprintf("%s:%d", CustomIDCardOpenSetup, cardIndex)
+	setupItem := discord.NewDefaultMenuActionItem("通知設定を確認・変更", setupCustomID).
 		WithEmoji(discord.NewComponentEmoji("⚙️")).
 		WithDescription("通知チャンネルや画像表示モードを確認")
 	menuGroups = append(menuGroups, discord.NewOverflowMenuGroup(setupItem).WithLabel("設定"))
@@ -618,8 +637,8 @@ func BuildItemV2Messages(
 		runes     int
 	}
 	cards := make([]packedCard, 0, len(items))
-	for _, it := range items {
-		c, cnt, rn := BuildItemCardContainer(source, it, channelIsNSFW, imageMode, emojis)
+	for idx, it := range items {
+		c, cnt, rn := buildItemCardContainer(source, it, channelIsNSFW, imageMode, emojis, idx)
 		cards = append(cards, packedCard{container: c, comps: cnt, runes: rn})
 	}
 
