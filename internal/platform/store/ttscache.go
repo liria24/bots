@@ -73,6 +73,7 @@ type TTSUserPref struct {
 	SpeedScale float64
 	PitchScale float64
 	AlphaScale *float64
+	IsAuto     bool
 	UpdatedAt  time.Time
 }
 
@@ -1094,15 +1095,16 @@ func (s *Store) UpsertTTSGuildSettings(ctx context.Context, st TTSGuildSettings)
 func (s *Store) GetTTSUserPref(ctx context.Context, guildID, userID string) (*TTSUserPref, error) {
 	var pref TTSUserPref
 	var alpha sql.NullFloat64
+	var isAuto int
 	var updatedAt int64
 	err := s.bots.reader.QueryRowContext(ctx,
-		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, updated_at
+		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, is_auto, updated_at
 		 FROM tts_user_prefs
 		 WHERE guild_id = ? AND user_id = ?;`,
 		guildID, userID,
 	).Scan(
 		&pref.GuildID, &pref.UserID, &pref.Provider, &pref.VoiceID, &pref.StyleID,
-		&pref.SpeedScale, &pref.PitchScale, &alpha, &updatedAt,
+		&pref.SpeedScale, &pref.PitchScale, &alpha, &isAuto, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1114,29 +1116,31 @@ func (s *Store) GetTTSUserPref(ctx context.Context, guildID, userID string) (*TT
 		v := alpha.Float64
 		pref.AlphaScale = &v
 	}
+	pref.IsAuto = isAuto != 0
 	pref.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	return &pref, nil
 }
 
-// ResolveTTSUserPref resolves a user's voice preference preferring (guildID, userID) over global ("", userID)
-// in a single query.
+// ResolveTTSUserPref resolves a user's voice preference in priority order:
+// manual guild override > manual global pref > auto-assigned guild pref.
 func (s *Store) ResolveTTSUserPref(ctx context.Context, guildID, userID string) (*TTSUserPref, error) {
 	if guildID == "" {
 		return s.GetTTSUserPref(ctx, "", userID)
 	}
 	var pref TTSUserPref
 	var alpha sql.NullFloat64
+	var isAuto int
 	var updatedAt int64
 	err := s.bots.reader.QueryRowContext(ctx,
-		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, updated_at
+		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, is_auto, updated_at
 		 FROM tts_user_prefs
 		 WHERE user_id = ? AND guild_id IN (?, '')
-		 ORDER BY (guild_id = ?) DESC
+		 ORDER BY is_auto ASC, (guild_id = ?) DESC
 		 LIMIT 1;`,
 		userID, guildID, guildID,
 	).Scan(
 		&pref.GuildID, &pref.UserID, &pref.Provider, &pref.VoiceID, &pref.StyleID,
-		&pref.SpeedScale, &pref.PitchScale, &alpha, &updatedAt,
+		&pref.SpeedScale, &pref.PitchScale, &alpha, &isAuto, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1148,6 +1152,7 @@ func (s *Store) ResolveTTSUserPref(ctx context.Context, guildID, userID string) 
 		v := alpha.Float64
 		pref.AlphaScale = &v
 	}
+	pref.IsAuto = isAuto != 0
 	pref.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	return &pref, nil
 }
@@ -1162,11 +1167,15 @@ func (s *Store) UpsertTTSUserPref(ctx context.Context, pref TTSUserPref) error {
 	if pref.AlphaScale != nil {
 		alpha = sql.NullFloat64{Float64: *pref.AlphaScale, Valid: true}
 	}
+	isAuto := 0
+	if pref.IsAuto {
+		isAuto = 1
+	}
 	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO tts_user_prefs
-			   (guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			   (guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, is_auto, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(guild_id, user_id) DO UPDATE SET
 			   provider = excluded.provider,
 			   voice_id = excluded.voice_id,
@@ -1174,12 +1183,86 @@ func (s *Store) UpsertTTSUserPref(ctx context.Context, pref TTSUserPref) error {
 			   speed_scale = excluded.speed_scale,
 			   pitch_scale = excluded.pitch_scale,
 			   alpha_scale = excluded.alpha_scale,
+			   is_auto = excluded.is_auto,
 			   updated_at = excluded.updated_at;`,
 			pref.GuildID, pref.UserID, pref.Provider, pref.VoiceID, pref.StyleID,
-			pref.SpeedScale, pref.PitchScale, alpha, now.Unix(),
+			pref.SpeedScale, pref.PitchScale, alpha, isAuto, now.Unix(),
 		)
 		return err
 	})
+}
+
+// InsertTTSUserPrefIfAbsent atomically inserts pref only when (guild_id, user_id) does not exist.
+// Returns true if a new row was inserted.
+func (s *Store) InsertTTSUserPrefIfAbsent(ctx context.Context, pref TTSUserPref) (bool, error) {
+	now := pref.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var alpha sql.NullFloat64
+	if pref.AlphaScale != nil {
+		alpha = sql.NullFloat64{Float64: *pref.AlphaScale, Valid: true}
+	}
+	isAuto := 0
+	if pref.IsAuto {
+		isAuto = 1
+	}
+	var inserted bool
+	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO tts_user_prefs
+			   (guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, is_auto, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			pref.GuildID, pref.UserID, pref.Provider, pref.VoiceID, pref.StyleID,
+			pref.SpeedScale, pref.PitchScale, alpha, isAuto, now.Unix(),
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		inserted = n > 0
+		return nil
+	})
+	return inserted, err
+}
+
+// ListGuildUserPrefs returns all guild-scoped user voice preferences for guildID.
+func (s *Store) ListGuildUserPrefs(ctx context.Context, guildID string) ([]TTSUserPref, error) {
+	rows, err := s.bots.reader.QueryContext(ctx,
+		`SELECT guild_id, user_id, provider, voice_id, style_id, speed_scale, pitch_scale, alpha_scale, is_auto, updated_at
+		 FROM tts_user_prefs
+		 WHERE guild_id = ?;`,
+		guildID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list guild user prefs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []TTSUserPref
+	for rows.Next() {
+		var p TTSUserPref
+		var alpha sql.NullFloat64
+		var isAuto int
+		var updatedAt int64
+		if err := rows.Scan(
+			&p.GuildID, &p.UserID, &p.Provider, &p.VoiceID, &p.StyleID,
+			&p.SpeedScale, &p.PitchScale, &alpha, &isAuto, &updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan guild user pref: %w", err)
+		}
+		if alpha.Valid {
+			v := alpha.Float64
+			p.AlphaScale = &v
+		}
+		p.IsAuto = isAuto != 0
+		p.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // DeleteTTSUserPref deletes an exact (guildID, userID) preference.

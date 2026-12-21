@@ -6,21 +6,35 @@ import (
 	"time"
 )
 
+// ItemVariation describes a purchasable variant or edition of a catalog item.
+type ItemVariation struct {
+	Name   string
+	Price  string
+	Status string
+}
+
 // CatalogItem represents a normalized marketplace item across ItemSource implementations
 // (BOOTH, Jinxxy, Gumroad, Payhip, KonoStore, etc.).
 type CatalogItem struct {
-	SourceID     string
-	ExternalID   string
-	Title        string
-	Price        string
-	ShopID       string
-	ShopName     string
-	ShopURL      string
-	URL          string
-	ThumbnailURL string
-	Tags         []string
-	IsAdult      bool
-	ScrapedAt    time.Time
+	SourceID      string
+	ExternalID    string
+	Title         string
+	Price         string
+	PriceJPY      *int
+	IsOnSale      bool
+	Category      string
+	Description   string
+	ShopID        string
+	ShopName      string
+	ShopURL       string
+	ShopAvatarURL string
+	URL           string
+	ThumbnailURL  string
+	ImageURLs     []string
+	Tags          []string
+	Variations    []ItemVariation
+	IsAdult       bool
+	ScrapedAt     time.Time
 }
 
 // FetchPageResult contains a single page of scraped items and an optional total catalog count.
@@ -35,6 +49,13 @@ type ItemSource interface {
 	DisplayName() string
 	BrandColor() int
 	FetchPage(ctx context.Context, page int) (FetchPageResult, error)
+}
+
+// ItemDetailEnricher is an optional interface implemented by ItemSources that can enrich
+// newly discovered items with richer metadata (multiple images, category, tags, description,
+// variations) before broadcasting.
+type ItemDetailEnricher interface {
+	EnrichItem(ctx context.Context, item CatalogItem) (CatalogItem, error)
 }
 
 // SourceRegistry holds ordered ItemSource implementations for multi-source polling and command wiring.

@@ -13,6 +13,8 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/appemoji"
+	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
@@ -39,6 +41,7 @@ const (
 	customIDVoiceSelectSpeaker  = "tts:voice:select_speaker"
 	customIDVoiceSelectProvider = "tts:voice:select_provider"
 	customIDVoiceEdit           = "tts:voice:edit"
+	customIDVoiceReroll         = "tts:voice:reroll"
 	customIDVoiceToggleProvider = "tts:voice:toggle_provider"
 	customIDVoiceResetGuild     = "tts:voice:reset:guild"
 	customIDVoiceResetGlobal    = "tts:voice:reset:global"
@@ -54,6 +57,7 @@ const (
 	customIDSettingsSelectProvider = "tts:settings:select_provider"
 	customIDSettingsEdit           = "tts:settings:edit"
 	customIDSettingsToggleProvider = "tts:settings:toggle_provider"
+	customIDSettingsOpenProfile    = "tts:settings:open_profile"
 
 	customIDTelemetryWindowCurrent = "tts:telemetry:win:current"
 	customIDTelemetryWindow24h     = "tts:telemetry:win:24h"
@@ -88,17 +92,31 @@ func nextProvider(cur string) string {
 	}
 }
 
-func buildProviderSelectOptions(current string) []discord.StringSelectMenuOption {
+func buildProviderSelectOptions(current string, emojis *appemoji.Registry) []discord.StringSelectMenuOption {
 	return []discord.StringSelectMenuOption{
 		discord.NewStringSelectMenuOption("Open JTalk", speech.ProviderOpenJTalk).
 			WithDescription("超軽量・10 声種（既定）").
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSOpenJTalk, "🌊")).
 			WithDefault(current == speech.ProviderOpenJTalk),
 		discord.NewStringSelectMenuOption("Chibi-TTS", speech.ProviderChibi).
 			WithDescription("軽量ニューラル・ミオ / ヤマト").
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSChibi, "✨")).
 			WithDefault(current == speech.ProviderChibi),
 		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
 			WithDescription("多話者・高表現力（オンデマンド起動）").
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSVoicevox, "🗣️")).
 			WithDefault(current == speech.ProviderVoicevox),
+	}
+}
+
+func providerBadge(provider string, emojis *appemoji.Registry) string {
+	switch provider {
+	case speech.ProviderVoicevox:
+		return emojis.Markdown(appemoji.EmojiTTSVoicevox, "🗣️") + " VOICEVOX"
+	case speech.ProviderChibi:
+		return emojis.Markdown(appemoji.EmojiTTSChibi, "✨") + " Chibi-TTS"
+	default:
+		return emojis.Markdown(appemoji.EmojiTTSOpenJTalk, "🌊") + " Open JTalk"
 	}
 }
 
@@ -122,6 +140,10 @@ func formatVoiceSourceLabel(source string) string {
 		return "このサーバー限定設定"
 	case "global_pref":
 		return "全サーバー共通設定"
+	case "guild_auto_assigned":
+		return "自動割り当て（固定）"
+	case "guild_auto_pending":
+		return "自動割り当て（初回発話時に決定）"
 	case "guild_default_auto":
 		return "サーバー既定（自動振り分け）"
 	default:
@@ -206,7 +228,8 @@ func buildHelpComponents(avatarURL string, isOwner bool) []discord.LayoutCompone
 				"`/dict list` 読み替え辞書の一覧を表示（画面から追加・削除も可能）\n"+
 					"`/dict add <word> <reading>` 単語の読み方を登録・更新\n"+
 					"`/dict remove <word>` 登録済みの単語を検索して削除\n"+
-					"`/settings` サーバーの既定設定を確認・変更（サーバー管理権限が必要）",
+					"`/settings` サーバーの既定設定を確認・変更（サーバー管理権限が必要）\n"+
+					"`/profile` このサーバー専用の名前・アイコン・バナー・自己紹介を設定",
 			),
 		),
 		discord.NewCollapsibleItem(
@@ -443,10 +466,10 @@ func (b *Bot) buildVoiceCardForRequest(req speech.SynthesisRequest, guildCfg sto
 	if req.Provider == speech.ProviderVoicevox {
 		speakerOpts, speakerName, totalSpeakers := b.buildVoicevoxSpeakerSelectOptions(req.StyleID)
 		styleOpts := b.buildVoicevoxStyleSelectOptions(speakerName, req.StyleID)
-		return buildVoiceCardComponents(req, guildCfg, source, label, userAvatar, notice, styleOpts, speakerOpts, totalSpeakers)
+		return buildVoiceCardComponentsWithEmojis(req, guildCfg, source, label, userAvatar, notice, styleOpts, speakerOpts, totalSpeakers, b.emojis)
 	}
 	opts := b.buildVoiceSelectOptions(req.Provider, req.VoiceID, req.StyleID)
-	return buildVoiceCardComponents(req, guildCfg, source, label, userAvatar, notice, opts, nil, 0)
+	return buildVoiceCardComponentsWithEmojis(req, guildCfg, source, label, userAvatar, notice, opts, nil, 0, b.emojis)
 }
 
 func buildVoiceCardComponents(
@@ -460,16 +483,35 @@ func buildVoiceCardComponents(
 	speakerOptions []discord.StringSelectMenuOption,
 	totalSpeakers int,
 ) []discord.LayoutComponent {
+	return buildVoiceCardComponentsWithEmojis(req, guildCfg, source, voiceLabel, userAvatarURL, notice, voiceOptions, speakerOptions, totalSpeakers, nil)
+}
+
+func buildVoiceCardComponentsWithEmojis(
+	req speech.SynthesisRequest,
+	guildCfg store.TTSGuildSettings,
+	source string,
+	voiceLabel string,
+	userAvatarURL string,
+	notice string,
+	voiceOptions []discord.StringSelectMenuOption,
+	speakerOptions []discord.StringSelectMenuOption,
+	totalSpeakers int,
+	emojis *appemoji.Registry,
+) []discord.LayoutComponent {
 	summary := strings.Builder{}
 	if notice != "" {
 		summary.WriteString(notice)
 		summary.WriteString("\n\n")
 	}
+	voiceDisplay := voiceLabel
+	if source == "guild_auto_assigned" {
+		voiceDisplay += "（自動割り当て）"
+	}
 	fmt.Fprintf(&summary,
-		"適用元: **%s**\nエンジン: `%s`\n声: **%s**\n速度: `%.2fx` / サーバー音量: `%d%%`",
+		"適用元: **%s**\nエンジン: %s\n声: **%s**\n速度: `%.2fx` / サーバー音量: `%d%%`",
 		formatVoiceSourceLabel(source),
-		formatProviderName(req.Provider),
-		voiceLabel,
+		providerBadge(req.Provider, emojis),
+		voiceDisplay,
 		req.SpeedScale,
 		guildCfg.VolumePercent,
 	)
@@ -484,7 +526,7 @@ func buildVoiceCardComponents(
 		}
 		fmt.Fprintf(&detail, "声質・声の太さ: `%s`\n", alphaText)
 	}
-	detail.WriteString("適用順位: このサーバー限定 ＞ 全サーバー共通 ＞ サーバー既定")
+	detail.WriteString("適用順位: 手動設定（このサーバー ＞ 全サーバー） ＞ 自動割り当て ＞ サーバー既定")
 
 	toggleLabel := formatProviderName(nextProvider(req.Provider)) + " に切替"
 
@@ -503,7 +545,7 @@ func buildVoiceCardComponents(
 		),
 		discord.NewSmallSeparator(),
 		discord.NewActionRow(
-			discord.NewStringSelectMenu(customIDVoiceSelectProvider, "エンジンを選択...", buildProviderSelectOptions(req.Provider)...),
+			discord.NewStringSelectMenu(customIDVoiceSelectProvider, "エンジンを選択...", buildProviderSelectOptions(req.Provider, emojis)...),
 		),
 	)
 	if req.Provider == speech.ProviderVoicevox && len(speakerOptions) > 0 {
@@ -525,8 +567,13 @@ func buildVoiceCardComponents(
 	}
 	items = append(items, discord.NewActionRow(
 		discord.NewPrimaryButton("詳細設定を編集", customIDVoiceEdit).WithEmoji(discord.NewComponentEmoji("🎛️")),
-		discord.NewSecondaryButton(toggleLabel, customIDVoiceToggleProvider).WithEmoji(discord.NewComponentEmoji("🔁")),
+		discord.NewSecondaryButton("ランダムに引き直す", customIDVoiceReroll).WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSDice, "🎲")),
 		discord.NewOverflowMenu(
+			discord.NewOverflowMenuGroup(
+				discord.NewDefaultMenuActionItem(toggleLabel, customIDVoiceToggleProvider).
+					WithEmoji(discord.NewComponentEmoji("🔁")).
+					WithDescription("次の読み上げエンジンへ切り替え"),
+			).WithLabel("エンジン切替"),
 			discord.NewOverflowMenuGroup(
 				discord.NewDangerMenuActionItem("このサーバー限定をリセット", customIDVoiceResetGuild).
 					WithDescription("このサーバーだけの個別設定を削除"),
@@ -653,10 +700,10 @@ func (b *Bot) buildSettingsCardForConfig(cfg store.TTSGuildSettings, avatarURL s
 	if cfg.DefaultProvider == speech.ProviderVoicevox {
 		speakerOpts, speakerName, totalSpeakers := b.buildVoicevoxSpeakerSelectOptions(cfg.StyleID)
 		styleOpts := b.buildVoicevoxStyleSelectOptions(speakerName, cfg.StyleID)
-		return buildSettingsCardComponents(cfg, label, avatarURL, canManage, notice, styleOpts, speakerOpts, totalSpeakers)
+		return buildSettingsCardComponentsWithEmojis(cfg, label, avatarURL, canManage, notice, styleOpts, speakerOpts, totalSpeakers, b.emojis)
 	}
 	opts := b.buildVoiceSelectOptions(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
-	return buildSettingsCardComponents(cfg, label, avatarURL, canManage, notice, opts, nil, 0)
+	return buildSettingsCardComponentsWithEmojis(cfg, label, avatarURL, canManage, notice, opts, nil, 0, b.emojis)
 }
 
 func buildSettingsCardComponents(
@@ -669,14 +716,28 @@ func buildSettingsCardComponents(
 	speakerOptions []discord.StringSelectMenuOption,
 	totalSpeakers int,
 ) []discord.LayoutComponent {
+	return buildSettingsCardComponentsWithEmojis(cfg, voiceLabel, avatarURL, canManage, notice, voiceOptions, speakerOptions, totalSpeakers, nil)
+}
+
+func buildSettingsCardComponentsWithEmojis(
+	cfg store.TTSGuildSettings,
+	voiceLabel string,
+	avatarURL string,
+	canManage bool,
+	notice string,
+	voiceOptions []discord.StringSelectMenuOption,
+	speakerOptions []discord.StringSelectMenuOption,
+	totalSpeakers int,
+	emojis *appemoji.Registry,
+) []discord.LayoutComponent {
 	summary := strings.Builder{}
 	if notice != "" {
 		summary.WriteString(notice)
 		summary.WriteString("\n\n")
 	}
 	fmt.Fprintf(&summary,
-		"既定エンジン: `%s`\n既定の声: **%s**\n既定速度: `%.2fx` / サーバー音量: `%d%%`\nOpen JTalk 自動振り分け: `%s`\nVC 内チャット併読: `%s`\nVC 参加者のみ読み上げ: `%s`\n一般メンバーの辞書編集: `%s`",
-		formatProviderName(cfg.DefaultProvider),
+		"既定エンジン: %s\n既定の声: **%s**\n既定速度: `%.2fx` / サーバー音量: `%d%%`\nランダム自動割り当て: `%s`\nVC 内チャット併読: `%s`\nVC 参加者のみ読み上げ: `%s`\n一般メンバーの辞書編集: `%s`",
+		providerBadge(cfg.DefaultProvider, emojis),
 		voiceLabel,
 		cfg.SpeedScale,
 		cfg.VolumePercent,
@@ -696,7 +757,7 @@ func buildSettingsCardComponents(
 
 	if canManage {
 		items = append(items, discord.NewActionRow(
-			discord.NewStringSelectMenu(customIDSettingsSelectProvider, "既定エンジンを選択...", buildProviderSelectOptions(cfg.DefaultProvider)...),
+			discord.NewStringSelectMenu(customIDSettingsSelectProvider, "既定エンジンを選択...", buildProviderSelectOptions(cfg.DefaultProvider, emojis)...),
 		))
 		if cfg.DefaultProvider == speech.ProviderVoicevox && len(speakerOptions) > 0 {
 			items = append(items, discord.NewActionRow(
@@ -719,6 +780,13 @@ func buildSettingsCardComponents(
 		items = append(items, discord.NewActionRow(
 			discord.NewPrimaryButton("設定を編集", customIDSettingsEdit).WithEmoji(discord.NewComponentEmoji("⚙️")),
 			discord.NewSecondaryButton(toggleLabel, customIDSettingsToggleProvider).WithEmoji(discord.NewComponentEmoji("🔁")),
+			discord.NewOverflowMenu(
+				discord.NewOverflowMenuGroup(
+					discord.NewDefaultMenuActionItem("サーバー別プロフィール", customIDSettingsOpenProfile).
+						WithEmoji(discord.NewComponentEmoji("🪪")).
+						WithDescription("このサーバー専用の名前・アイコン・自己紹介"),
+				).WithLabel("表示カスタマイズ"),
+			),
 		))
 	} else {
 		items = append(items, discord.NewTextDisplay("-# 設定を変更するには「サーバー管理」権限が必要です。"))
@@ -841,12 +909,33 @@ func buildTelemetryCardComponents(snap speech.TelemetryResponse, window string, 
 	}
 }
 
-func buildVoiceEditModal(req speech.SynthesisRequest, currentScope string) discord.ModalCreate {
+func buildVoiceEditModal(req speech.SynthesisRequest, currentScope string, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
 	speedVal := fmt.Sprintf("%.2f", req.SpeedScale)
 	normPitch := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
 	pitchVal := fmt.Sprintf("%.1f", normPitch)
 
 	comps := []discord.LayoutComponent{
+		discord.NewLabel(
+			"読み上げエンジン",
+			discord.NewRadioGroup(
+				"provider",
+				discord.NewRadioGroupOption(speech.ProviderOpenJTalk, "Open JTalk").WithDefault(req.Provider == speech.ProviderOpenJTalk || (req.Provider != speech.ProviderChibi && req.Provider != speech.ProviderVoicevox)),
+				discord.NewRadioGroupOption(speech.ProviderChibi, "Chibi-TTS").WithDefault(req.Provider == speech.ProviderChibi),
+				discord.NewRadioGroupOption(speech.ProviderVoicevox, "VOICEVOX").WithDefault(req.Provider == speech.ProviderVoicevox),
+			).WithRequired(true),
+		),
+	}
+	if len(voiceOptions) > 0 {
+		opts := voiceOptions
+		if len(opts) > 25 {
+			opts = opts[:25]
+		}
+		comps = append(comps, discord.NewLabel(
+			"声・スタイル",
+			discord.NewStringSelectMenu("voice", "現在の声のまま（変更時のみ選択）", opts...).WithRequired(false),
+		).WithDescription("別エンジンへ変更した場合はその既定の声になります"))
+	}
+	comps = append(comps,
 		discord.NewLabel(
 			"読み上げ速度",
 			discord.NewShortTextInput("speed").WithRequired(true).WithValue(speedVal).WithPlaceholder("例: 1.00"),
@@ -855,27 +944,20 @@ func buildVoiceEditModal(req speech.SynthesisRequest, currentScope string) disco
 			"声の高さ",
 			discord.NewShortTextInput("pitch").WithRequired(true).WithValue(pitchVal).WithPlaceholder("例: 0.0"),
 		).WithDescription("-5.0〜+5.0（標準: 0.0、低い〜高い）"),
-	}
-	if req.Provider == speech.ProviderOpenJTalk {
-		alphaInput := discord.NewShortTextInput("alpha").WithRequired(false).WithPlaceholder("空欄で既定値")
-		if req.AlphaScale != nil {
-			alphaInput = alphaInput.WithValue(fmt.Sprintf("%.3f", *req.AlphaScale))
-		}
-		comps = append(comps, discord.NewLabel("声質・声の太さ", alphaInput).WithDescription("0.40〜0.70（空欄で既定値）"))
-	}
-	comps = append(comps, discord.NewLabel(
-		"設定の適用範囲",
-		discord.NewRadioGroup(
-			"scope",
-			discord.NewRadioGroupOption("global", "全サーバー共通").WithDefault(currentScope != "guild"),
-			discord.NewRadioGroupOption("guild", "このサーバー限定").WithDefault(currentScope == "guild"),
-		).WithRequired(true),
-	))
+		discord.NewLabel(
+			"設定の適用範囲",
+			discord.NewRadioGroup(
+				"scope",
+				discord.NewRadioGroupOption("global", "全サーバー共通").WithDefault(currentScope != "guild"),
+				discord.NewRadioGroupOption("guild", "このサーバー限定").WithDefault(currentScope == "guild"),
+			).WithRequired(true),
+		),
+	)
 
 	return discord.NewModalCreate(customIDModalVoiceEdit, "ボイス詳細設定", comps...)
 }
 
-func buildSettingsEditModal(cfg store.TTSGuildSettings) discord.ModalCreate {
+func buildSettingsEditModal(cfg store.TTSGuildSettings, voiceOptions []discord.StringSelectMenuOption) discord.ModalCreate {
 	comps := []discord.LayoutComponent{
 		discord.NewLabel(
 			"既定エンジン",
@@ -886,6 +968,18 @@ func buildSettingsEditModal(cfg store.TTSGuildSettings) discord.ModalCreate {
 				discord.NewRadioGroupOption(speech.ProviderVoicevox, "VOICEVOX").WithDefault(cfg.DefaultProvider == speech.ProviderVoicevox),
 			).WithRequired(true),
 		),
+	}
+	if len(voiceOptions) > 0 {
+		opts := voiceOptions
+		if len(opts) > 25 {
+			opts = opts[:25]
+		}
+		comps = append(comps, discord.NewLabel(
+			"既定の声・スタイル",
+			discord.NewStringSelectMenu("voice", "現在の声のまま（変更時のみ選択）", opts...).WithRequired(false),
+		))
+	}
+	comps = append(comps,
 		discord.NewLabel(
 			"既定の読み上げ速度",
 			discord.NewShortTextInput("speed").WithRequired(true).WithValue(fmt.Sprintf("%.2f", cfg.SpeedScale)).WithPlaceholder("例: 1.00"),
@@ -898,8 +992,8 @@ func buildSettingsEditModal(cfg store.TTSGuildSettings) discord.ModalCreate {
 			"オプション設定",
 			discord.NewCheckboxGroup(
 				"options",
-				discord.NewCheckboxGroupOption("auto_assign", "未設定ユーザーの声を自動振り分け").
-					WithDescription("Open JTalk 使用時にユーザーごとに声を分散").
+				discord.NewCheckboxGroupOption("auto_assign", "未設定ユーザーの声をランダム自動割り当て").
+					WithDescription("初回発話時に声を抽選して固定（手動設定で上書き可）").
 					WithDefault(cfg.AutoAssignOpenJTalk),
 				discord.NewCheckboxGroupOption("auto_read_tiv", "VC 内チャットも併読する").
 					WithDescription("別チャンネル指定時も VC 内蔵チャットを読み上げ").
@@ -912,7 +1006,7 @@ func buildSettingsEditModal(cfg store.TTSGuildSettings) discord.ModalCreate {
 					WithDefault(cfg.AllowMemberDict),
 			).WithRequired(false),
 		),
-	}
+	)
 	return discord.NewModalCreate(customIDModalSettingsEdit, "サーバー既定 TTS 設定", comps...)
 }
 
@@ -1082,7 +1176,17 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 		if source == "guild_override" {
 			scope = "guild"
 		}
-		_ = e.Modal(buildVoiceEditModal(req, scope))
+		voiceOpts := b.buildVoiceSelectOptions(req.Provider, req.VoiceID, req.StyleID)
+		_ = e.Modal(buildVoiceEditModal(req, scope, voiceOpts))
+
+	case customIDVoiceReroll:
+		updatedReq, guildCfg, newSource, notice, err := b.rerollUserRandomVoice(ctx, guildStr, userStr)
+		if err != nil {
+			b.logger.Error("failed to reroll random voice", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
+			b.replyComponentEphemeral(e, errMsgGenericSave)
+			return
+		}
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(b.buildVoiceCardForRequest(updatedReq, guildCfg, newSource, e.User().EffectiveAvatarURL(), notice)...))
 
 	case customIDVoiceToggleProvider:
 		req, _, source, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
@@ -1156,7 +1260,51 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgGenericLoad)
 			return
 		}
-		_ = e.Modal(buildSettingsEditModal(cfg))
+		voiceOpts := b.buildVoiceSelectOptions(cfg.DefaultProvider, cfg.DefaultVoiceID, cfg.StyleID)
+		_ = e.Modal(buildSettingsEditModal(cfg, voiceOpts))
+
+	case customIDSettingsOpenProfile:
+		if !canManage {
+			b.replyComponentEphemeral(e, errMsgManageRequired)
+			return
+		}
+		_ = e.CreateMessage(discord.NewMessageCreateV2(
+			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, "")...,
+		).WithEphemeral(true))
+
+	case guildprofile.CustomIDEdit(ttsProfilePrefix):
+		if !canManage {
+			b.replyComponentEphemeral(e, errMsgManageRequired)
+			return
+		}
+		_ = e.Modal(guildprofile.BuildEditModal(ttsProfilePrefix))
+
+	case guildprofile.CustomIDAutoBio(ttsProfilePrefix):
+		if !canManage {
+			b.replyComponentEphemeral(e, errMsgManageRequired)
+			return
+		}
+		bio := b.buildAutoBio()
+		notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
+		if err != nil {
+			notice = "⚠️ " + err.Error()
+		}
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
+		))
+
+	case guildprofile.CustomIDReset(ttsProfilePrefix):
+		if !canManage {
+			b.replyComponentEphemeral(e, errMsgManageRequired)
+			return
+		}
+		notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
+		if err != nil {
+			notice = "⚠️ " + err.Error()
+		}
+		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
+			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
+		))
 
 	case customIDSettingsToggleProvider:
 		if !canManage {
@@ -1489,6 +1637,48 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			return
 		}
 
+		targetProvider := req.Provider
+		if prov, ok := e.Data.OptRadioGroupValue("provider"); ok {
+			if !isValidProvider(prov) {
+				b.replyModalEphemeral(e, "⚠️ 無効な読み上げエンジンです。")
+				return
+			}
+			targetProvider = prov
+		}
+
+		voiceID := req.VoiceID
+		styleID := req.StyleID
+		alphaOpt := req.AlphaScale
+		nativePitch := req.PitchScale
+		if targetProvider != req.Provider {
+			normCur := speech.NormalizePitchToScale(req.Provider, req.PitchScale)
+			nativePitch = speech.DenormalizePitchFromScale(targetProvider, normCur)
+			styleID = speech.DefaultStyleID
+			switch targetProvider {
+			case speech.ProviderOpenJTalk:
+				voiceID = speech.DefaultOpenJTalkVoiceID
+			case speech.ProviderChibi:
+				voiceID = speech.DefaultChibiVoiceID
+				alphaOpt = nil
+			case speech.ProviderVoicevox:
+				voiceID = ""
+				alphaOpt = nil
+			}
+		}
+
+		if vals, ok := e.Data.OptStringValues("voice"); ok && len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+			rawVal := strings.TrimSpace(vals[0])
+			if targetProvider == req.Provider {
+				vID, sID, _, parseErr := b.parseVoiceSelection(targetProvider, rawVal)
+				if parseErr != nil {
+					b.replyModalEphemeral(e, "⚠️ "+parseErr.Error())
+					return
+				}
+				voiceID = vID
+				styleID = sID
+			}
+		}
+
 		speedRaw := strings.TrimSpace(e.Data.Text("speed"))
 		speed, err := strconv.ParseFloat(speedRaw, 64)
 		if err != nil || speed < speech.MinSpeedScale || speed > speech.MaxSpeedScale {
@@ -1502,21 +1692,9 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 声の高さは `%.1f` 〜 `+%.1f` の数値で入力してください。", speech.MinNormalizedPitch, speech.MaxNormalizedPitch))
 			return
 		}
-		nativePitch := speech.DenormalizePitchFromScale(req.Provider, normPitch)
+		nativePitch = speech.DenormalizePitchFromScale(targetProvider, normPitch)
 
-		var alphaOpt *float64
-		if req.Provider == speech.ProviderOpenJTalk {
-			alphaRaw := strings.TrimSpace(e.Data.Text("alpha"))
-			if alphaRaw != "" {
-				a, err := strconv.ParseFloat(alphaRaw, 64)
-				if err != nil {
-					b.replyModalEphemeral(e, "⚠️ 声質・声の太さは数値または空欄で入力してください。")
-					return
-				}
-				alphaOpt = &a
-			}
-		}
-		pitch, alphaPtr, err := validateVoiceSetParams(req.Provider, &nativePitch, alphaOpt)
+		pitch, alphaPtr, err := validateVoiceSetParams(targetProvider, &nativePitch, alphaOpt)
 		if err != nil {
 			b.replyModalEphemeral(e, "⚠️ "+err.Error())
 			return
@@ -1536,12 +1714,13 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
 			GuildID:    prefGuildID,
 			UserID:     userStr,
-			Provider:   req.Provider,
-			VoiceID:    req.VoiceID,
-			StyleID:    req.StyleID,
+			Provider:   targetProvider,
+			VoiceID:    voiceID,
+			StyleID:    styleID,
 			SpeedScale: speed,
 			PitchScale: pitch,
 			AlphaScale: alphaPtr,
+			IsAuto:     false,
 		}); err != nil {
 			b.logger.Error("failed to save voice pref from modal", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", err))
 			b.replyModalEphemeral(e, errMsgGenericSave)
@@ -1568,6 +1747,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			b.replyModalEphemeral(e, errMsgGenericLoad)
 			return
 		}
+		origProvider := cfg.DefaultProvider
 		if prov, ok := e.Data.OptRadioGroupValue("provider"); ok {
 			if !isValidProvider(prov) {
 				b.replyModalEphemeral(e, "⚠️ 無効な読み上げエンジンです。")
@@ -1587,6 +1767,18 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 				if cfg.StyleID < 0 {
 					cfg.StyleID = speech.DefaultStyleID
 				}
+			}
+		}
+		if vals, ok := e.Data.OptStringValues("voice"); ok && len(vals) > 0 && strings.TrimSpace(vals[0]) != "" && cfg.DefaultProvider == origProvider {
+			vID, sID, _, parseErr := b.parseVoiceSelection(cfg.DefaultProvider, strings.TrimSpace(vals[0]))
+			if parseErr != nil {
+				b.replyModalEphemeral(e, "⚠️ "+parseErr.Error())
+				return
+			}
+			if cfg.DefaultProvider == speech.ProviderVoicevox {
+				cfg.StyleID = sID
+			} else {
+				cfg.DefaultVoiceID = vID
 			}
 		}
 		speedRaw := strings.TrimSpace(e.Data.Text("speed"))
@@ -1618,6 +1810,37 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		b.invalidateGuildSettings(guildStr)
 		b.pipeline.SetAutoReadVCChat(guildID, cfg.AutoReadTextInVoice)
 		b.respondModalCardUpdate(e, b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), true, "✅ サーバー既定設定を更新しました。"))
+
+	case customID == guildprofile.CustomIDModal(ttsProfilePrefix):
+		if !canManage {
+			b.replyModalEphemeral(e, errMsgManageRequired)
+			return
+		}
+		if err := e.DeferCreateMessage(true); err != nil {
+			return
+		}
+		pCtx, pCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer pCancel()
+		in, err := guildprofile.ParseUpdateFromModal(pCtx, e.Data, nil)
+		if err != nil {
+			_, _ = e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
+			)
+			return
+		}
+		notice, err := guildprofile.ApplyUpdate(pCtx, e.Client().Rest, guildID, in)
+		if err != nil {
+			notice = "⚠️ " + err.Error()
+		}
+		_, _ = e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdateV2(
+				guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
+			),
+		)
 
 	case strings.HasPrefix(customID, customIDModalDictAddPrefix):
 		guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)

@@ -236,8 +236,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.BotsReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&version); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("expected bots.db schema_migrations version 8, got %d", version)
+	if version != 9 {
+		t.Fatalf("expected bots.db schema_migrations version 9, got %d", version)
 	}
 
 	var cacheVersion int
@@ -349,6 +349,38 @@ func TestTTSUserPrefsResolutionAndReset(t *testing.T) {
 	}
 	if n, err := s.DeleteAllTTSUserPrefs(ctx, "g1", "u1"); err != nil || n != 1 {
 		t.Fatalf("DeleteAllTTSUserPrefs got n=%d err=%v", n, err)
+	}
+
+	// Verify IsAuto flag, InsertTTSUserPrefIfAbsent race-safety, priority (manual global > auto guild), and ListGuildUserPrefs.
+	inserted, err := s.InsertTTSUserPrefIfAbsent(ctx, TTSUserPref{
+		GuildID: "g-auto", UserID: "u2", Provider: "openjtalk", VoiceID: "mei_happy", SpeedScale: 1.0, IsAuto: true,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("expected first InsertTTSUserPrefIfAbsent to insert, got inserted=%v err=%v", inserted, err)
+	}
+	inserted2, err := s.InsertTTSUserPrefIfAbsent(ctx, TTSUserPref{
+		GuildID: "g-auto", UserID: "u2", Provider: "openjtalk", VoiceID: "takumi_normal", SpeedScale: 1.0, IsAuto: true,
+	})
+	if err != nil || inserted2 {
+		t.Fatalf("expected second InsertTTSUserPrefIfAbsent ignored, got inserted=%v err=%v", inserted2, err)
+	}
+	resolvedAuto, err := s.ResolveTTSUserPref(ctx, "g-auto", "u2")
+	if err != nil || resolvedAuto == nil || !resolvedAuto.IsAuto || resolvedAuto.VoiceID != "mei_happy" {
+		t.Fatalf("expected auto guild pref retained, got %+v err=%v", resolvedAuto, err)
+	}
+	// Manual global pref must outrank auto-assigned guild pref.
+	if err := s.UpsertTTSUserPref(ctx, TTSUserPref{
+		GuildID: "", UserID: "u2", Provider: "chibi", VoiceID: "mio", SpeedScale: 1.0, IsAuto: false,
+	}); err != nil {
+		t.Fatalf("upsert manual global pref for u2: %v", err)
+	}
+	resolvedManual, err := s.ResolveTTSUserPref(ctx, "g-auto", "u2")
+	if err != nil || resolvedManual == nil || resolvedManual.IsAuto || resolvedManual.GuildID != "" || resolvedManual.VoiceID != "mio" {
+		t.Fatalf("expected manual global pref to beat auto guild pref, got %+v err=%v", resolvedManual, err)
+	}
+	guildPrefs, err := s.ListGuildUserPrefs(ctx, "g-auto")
+	if err != nil || len(guildPrefs) != 1 || guildPrefs[0].UserID != "u2" || !guildPrefs[0].IsAuto {
+		t.Fatalf("unexpected ListGuildUserPrefs: %+v err=%v", guildPrefs, err)
 	}
 }
 

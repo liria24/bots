@@ -6,25 +6,42 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/appemoji"
 	"github.com/liria24/bots/internal/platform/store"
 	"golang.org/x/time/rate"
 )
 
 const (
+	// CustomIDCardOpenSetup opens the guild setup card from a notification card's overflow menu.
+	CustomIDCardOpenSetup = "vrcitems:card_open_setup"
+
 	maxEmbedsPerMessage         = 10
+	maxItemImages               = 10
+	maxCardsPerV2Message        = 3
+	maxV2ComponentsPerMessage   = 40
+	maxV2TextRunesPerMessage    = 3600
 	defaultBroadcastRPS         = 25.0
 	defaultBroadcastWorkers     = 6
 	defaultForbiddenStrikeLimit = 3
 	channelNSFWCacheTTL         = 6 * time.Hour
 	channelNSFWCacheLimit       = 4096
+
+	accentColorFree        = 0x22C55E
+	accentColorSale        = 0xF59E0B
+	accentColorNSFWCaution = 0xEC4899
 )
+
+var saleKeywordPattern = regexp.MustCompile(`(?i)(セール|sale|割引|期間限定価格|\d+\s*%\s*off)`)
 
 // DiscordMessenger abstracts Discord REST calls needed by Broadcaster.
 type DiscordMessenger interface {
@@ -50,6 +67,7 @@ type Broadcaster struct {
 
 	clientMu sync.RWMutex
 	client   DiscordMessenger
+	emojis   *appemoji.Registry
 
 	nsfwMu    sync.RWMutex
 	nsfwCache map[string]channelNSFWCacheEntry
@@ -156,6 +174,21 @@ func (b *Broadcaster) SetClient(c DiscordMessenger) {
 	b.clientMu.Unlock()
 }
 
+// SetEmojis attaches the synced Application Emoji Registry used for card badges and buttons.
+func (b *Broadcaster) SetEmojis(r *appemoji.Registry) {
+	b.clientMu.Lock()
+	b.emojis = r
+	b.clientMu.Unlock()
+}
+
+func (b *Broadcaster) getClientAndEmojis() (DiscordMessenger, *appemoji.Registry) {
+	b.clientMu.RLock()
+	c := b.client
+	e := b.emojis
+	b.clientMu.RUnlock()
+	return c, e
+}
+
 func (b *Broadcaster) getClient() DiscordMessenger {
 	b.clientMu.RLock()
 	c := b.client
@@ -168,7 +201,7 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 	if len(items) == 0 || b.store == nil {
 		return nil
 	}
-	client := b.getClient()
+	client, emojis := b.getClientAndEmojis()
 	if client == nil {
 		return errors.New("vrcitems broadcaster: discord client not ready")
 	}
@@ -212,7 +245,7 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 				if ctx.Err() != nil {
 					return
 				}
-				b.sendToSubscription(ctx, client, sub, source, items, hasCaution)
+				b.sendToSubscription(ctx, client, emojis, sub, source, items, hasCaution)
 			}
 		}()
 	}
@@ -234,6 +267,7 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 func (b *Broadcaster) sendToSubscription(
 	ctx context.Context,
 	client DiscordMessenger,
+	emojis *appemoji.Registry,
 	sub store.Subscription,
 	source ItemSource,
 	items []CatalogItem,
@@ -255,30 +289,11 @@ func (b *Broadcaster) sendToSubscription(
 		}
 	}
 
-	batches := chunkItems(items, maxEmbedsPerMessage)
-	for batchIdx, batch := range batches {
+	messages := BuildItemV2Messages(source, items, channelIsNSFW, sub.ImageMode, emojis)
+	for _, msg := range messages {
 		if err := b.limiter.Wait(ctx); err != nil {
 			return
 		}
-
-		embeds := make([]discord.Embed, 0, len(batch))
-		for _, item := range batch {
-			embeds = append(embeds, BuildItemEmbed(source, item, channelIsNSFW, sub.ImageMode))
-		}
-
-		var content string
-		if batchIdx == 0 {
-			content = fmt.Sprintf("## %s新着アイテム\nVRChatタグ付き商品が%d件追加されました！", source.DisplayName(), len(items))
-		} else {
-			start := batchIdx*maxEmbedsPerMessage + 1
-			end := start + len(batch) - 1
-			content = fmt.Sprintf("続き (%d〜%d件目)", start, end)
-		}
-
-		msg := discord.NewMessageCreate().
-			WithContent(content).
-			WithEmbeds(embeds...)
-
 		if _, err := client.CreateMessage(channelID, msg, rest.WithCtx(ctx)); err != nil {
 			if b.purgeIfMissingTarget(ctx, sub.GuildID, sub.ChannelID, err) {
 				return
@@ -286,7 +301,7 @@ func (b *Broadcaster) sendToSubscription(
 			if b.recordForbiddenStrikeAndMaybePurge(ctx, sub.GuildID, sub.ChannelID, err) {
 				return
 			}
-			b.logger.Error("failed to send vrc-items batch",
+			b.logger.Error("failed to send vrc-items v2 message",
 				slog.String("guild_id", sub.GuildID),
 				slog.String("channel_id", sub.ChannelID),
 				slog.Any("err", err),
@@ -431,6 +446,329 @@ func isMissingDiscordTargetErr(err error) bool {
 	default:
 		return false
 	}
+}
+
+// BuildItemCardContainer constructs a Components V2 card Container for a single CatalogItem.
+// It returns the container, the exact Discord component count, and the approximate text rune count.
+func BuildItemCardContainer(
+	source ItemSource,
+	item CatalogItem,
+	channelIsNSFW bool,
+	imageMode string,
+	emojis *appemoji.Registry,
+) (discord.ContainerComponent, int, int) {
+	isFree := isFreeItem(item)
+	isSale := isSaleItem(item)
+	isCaution := IsNSFWWarning(item)
+
+	accent := source.BrandColor()
+	if accent <= 0 {
+		accent = 0xFC4D50
+	}
+	switch {
+	case isCaution:
+		accent = accentColorNSFWCaution
+	case isSale:
+		accent = accentColorSale
+	case isFree:
+		accent = accentColorFree
+	}
+
+	var badges []string
+	if isFree {
+		badges = append(badges, emojis.Markdown(appemoji.EmojiVRCFree, "🟢")+" 無料")
+	}
+	if isSale {
+		badges = append(badges, emojis.Markdown(appemoji.EmojiVRCSale, "🟡")+" セール")
+	}
+	if isCaution {
+		badges = append(badges, "🔞 R-18")
+	}
+
+	var header strings.Builder
+	title := strings.TrimSpace(item.Title)
+	if title == "" {
+		title = "タイトル不明"
+	}
+	fmt.Fprintf(&header, "### %s", clampTextRunes(title, 180))
+
+	price := strings.TrimSpace(item.Price)
+	if price == "" {
+		price = "価格不明"
+	}
+	shop := strings.TrimSpace(item.ShopName)
+	if shop == "" {
+		shop = "Unknown"
+	}
+	fmt.Fprintf(&header, "\n**%s** ・ %s", price, shop)
+	if len(badges) > 0 {
+		header.WriteString(" ・ ")
+		header.WriteString(strings.Join(badges, " "))
+	}
+
+	var metaParts []string
+	if cat := strings.TrimSpace(item.Category); cat != "" {
+		metaParts = append(metaParts, cat)
+	}
+	if len(item.Tags) > 0 {
+		previewTags := item.Tags
+		if len(previewTags) > 5 {
+			previewTags = previewTags[:5]
+		}
+		metaParts = append(metaParts, strings.Join(previewTags, " / "))
+	}
+	if len(metaParts) > 0 {
+		header.WriteString("\n-# ")
+		header.WriteString(clampTextRunes(strings.Join(metaParts, " ・ "), 160))
+	}
+
+	headerStr := header.String()
+	showImg, suppressedReason := ShouldShowImage(item, channelIsNSFW, imageMode)
+	imgs := collectValidImageURLs(item, maxItemImages)
+
+	sub := make([]discord.ContainerSubComponent, 0, 6)
+	compCount := 1 // Container itself
+	textRunes := utf8.RuneCountInString(headerStr)
+
+	if showImg && len(imgs) > 0 {
+		thumbSize := discord.ThumbnailSizeLargeResponsive
+		if len(imgs) >= 2 {
+			thumbSize = discord.ThumbnailSizeMediumResponsive
+		}
+		sub = append(sub, discord.NewSection(discord.NewTextDisplay(headerStr)).WithAccessory(
+			discord.NewThumbnail(imgs[0]).WithSize(thumbSize),
+		))
+		compCount += 3 // Section + TextDisplay + Thumbnail
+		if len(imgs) >= 2 {
+			galleryImgs := imgs[1:]
+			if len(galleryImgs) > maxItemImages {
+				galleryImgs = galleryImgs[:maxItemImages]
+			}
+			galleryItems := make([]discord.MediaGalleryItem, 0, len(galleryImgs))
+			for _, u := range galleryImgs {
+				galleryItems = append(galleryItems, discord.MediaGalleryItem{
+					Media: discord.UnfurledMediaItem{URL: u},
+				})
+			}
+			sub = append(sub, discord.NewMediaGallery(galleryItems...))
+			compCount++ // MediaGallery counts as 1 component
+		}
+	} else {
+		sub = append(sub, discord.NewTextDisplay(headerStr))
+		compCount++
+		if suppressedReason == "nsfw_caution" {
+			note := "-# ※ 安全保護のため画像を非表示にしています（NSFW チャンネルまたは /mode で変更可）"
+			sub = append(sub, discord.NewTextDisplay(note))
+			compCount++
+			textRunes += utf8.RuneCountInString(note)
+		}
+	}
+
+	if detailBody := buildItemDetailBody(item); detailBody != "" {
+		sub = append(sub, discord.NewCollapsible(
+			discord.NewCollapsibleItem("詳細・対応情報", discord.NewTextDisplay(detailBody)),
+		))
+		compCount += 2 // Collapsible + child TextDisplay (CollapsibleItem itself is not counted)
+		textRunes += utf8.RuneCountInString(detailBody)
+	}
+
+	var menuGroups []discord.OverflowMenuGroup
+	menuItemsCount := 0
+	if isHTTPURL(item.ShopURL) {
+		shopLink := discord.NewLinkMenuActionItem("ショップを見る", item.ShopURL).
+			WithEmoji(discord.NewComponentEmoji("🏪")).
+			WithDescription(clampTextRunes(shop, 100))
+		menuGroups = append(menuGroups, discord.NewOverflowMenuGroup(shopLink).WithLabel("リンク"))
+		menuItemsCount++
+	}
+	setupItem := discord.NewDefaultMenuActionItem("通知設定を確認・変更", CustomIDCardOpenSetup).
+		WithEmoji(discord.NewComponentEmoji("⚙️")).
+		WithDescription("通知チャンネルや画像表示モードを確認")
+	menuGroups = append(menuGroups, discord.NewOverflowMenuGroup(setupItem).WithLabel("設定"))
+	menuItemsCount++
+
+	linkBtn := discord.NewLinkButton(source.DisplayName()+"で開く", item.URL).
+		WithEmoji(emojis.ComponentEmoji(appemoji.EmojiVRCBooth, "🛍️"))
+
+	sub = append(sub,
+		discord.NewSmallSeparator(),
+		discord.NewActionRow(linkBtn, discord.NewOverflowMenu(menuGroups...)),
+	)
+	compCount += 4 + menuItemsCount // Separator + ActionRow + Button + OverflowMenu + MenuActionItems
+
+	return discord.NewContainer(sub...).WithAccentColor(accent), compCount, textRunes
+}
+
+// BuildItemV2Messages packs CatalogItems into Components V2 messages while strictly respecting
+// Discord's per-message 40-component and text-length limits, and suppresses push notifications.
+func BuildItemV2Messages(
+	source ItemSource,
+	items []CatalogItem,
+	channelIsNSFW bool,
+	imageMode string,
+	emojis *appemoji.Registry,
+) []discord.MessageCreate {
+	if len(items) == 0 {
+		return nil
+	}
+
+	type packedCard struct {
+		container discord.ContainerComponent
+		comps     int
+		runes     int
+	}
+	cards := make([]packedCard, 0, len(items))
+	for _, it := range items {
+		c, cnt, rn := BuildItemCardContainer(source, it, channelIsNSFW, imageMode, emojis)
+		cards = append(cards, packedCard{container: c, comps: cnt, runes: rn})
+	}
+
+	var messages []discord.MessageCreate
+	batchHeaderReserve := 0
+	if len(items) > 1 {
+		batchHeaderReserve = 1
+	}
+
+	i := 0
+	msgIdx := 0
+	for i < len(cards) {
+		var batch []discord.LayoutComponent
+		usedComps := batchHeaderReserve
+		usedRunes := 0
+		if len(items) > 1 {
+			usedRunes = 40
+		}
+
+		cardsInBatch := 0
+		for i < len(cards) && cardsInBatch < maxCardsPerV2Message {
+			c := cards[i]
+			if cardsInBatch > 0 && (usedComps+c.comps > maxV2ComponentsPerMessage || usedRunes+c.runes > maxV2TextRunesPerMessage) {
+				break
+			}
+			batch = append(batch, c.container)
+			usedComps += c.comps
+			usedRunes += c.runes
+			cardsInBatch++
+			i++
+		}
+
+		var comps []discord.LayoutComponent
+		if len(items) > 1 {
+			var header string
+			if msgIdx == 0 {
+				header = fmt.Sprintf("## %s 新着アイテム（%d 件）", source.DisplayName(), len(items))
+			} else {
+				start := i - cardsInBatch + 1
+				header = fmt.Sprintf("-# 続き（%d〜%d / %d 件）", start, i, len(items))
+			}
+			comps = append(comps, discord.NewTextDisplay(header))
+		}
+		comps = append(comps, batch...)
+		messages = append(messages, discord.NewMessageCreateV2(comps...).AddFlags(discord.MessageFlagSuppressNotifications))
+		msgIdx++
+	}
+	return messages
+}
+
+func isFreeItem(item CatalogItem) bool {
+	if item.PriceJPY != nil {
+		return *item.PriceJPY == 0
+	}
+	p := strings.ToLower(strings.TrimSpace(item.Price))
+	p = strings.ReplaceAll(p, " ", "")
+	p = strings.ReplaceAll(p, "　", "")
+	p = strings.ReplaceAll(p, ",", "")
+	return p == "¥0" || p == "￥0" || p == "0円" || p == "無料"
+}
+
+func isSaleItem(item CatalogItem) bool {
+	if item.IsOnSale {
+		return true
+	}
+	if saleKeywordPattern.MatchString(item.Title) {
+		return true
+	}
+	for _, t := range item.Tags {
+		if saleKeywordPattern.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectValidImageURLs(item CatalogItem, limit int) []string {
+	var out []string
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if !isHTTPURL(u) || slices.Contains(out, u) {
+			return
+		}
+		out = append(out, u)
+	}
+	if len(item.ImageURLs) > 0 {
+		for _, u := range item.ImageURLs {
+			add(u)
+			if len(out) >= limit {
+				return out
+			}
+		}
+	}
+	add(item.ThumbnailURL)
+	if len(out) > limit {
+		return out[:limit]
+	}
+	return out
+}
+
+func buildItemDetailBody(item CatalogItem) string {
+	var sections []string
+	if desc := strings.TrimSpace(item.Description); desc != "" {
+		sections = append(sections, clampTextRunes(desc, 320))
+	}
+	if len(item.Variations) > 1 {
+		limit := min(len(item.Variations), 8)
+		var b strings.Builder
+		b.WriteString("**バリエーション**\n")
+		for i := 0; i < limit; i++ {
+			v := item.Variations[i]
+			name := strings.TrimSpace(v.Name)
+			if name == "" {
+				name = fmt.Sprintf("バリエーション %d", i+1)
+			}
+			fmt.Fprintf(&b, "• %s: %s", clampTextRunes(name, 40), v.Price)
+			if i < limit-1 {
+				b.WriteByte('\n')
+			}
+		}
+		if len(item.Variations) > limit {
+			fmt.Fprintf(&b, "\n-# 他 %d 件", len(item.Variations)-limit)
+		}
+		sections = append(sections, b.String())
+	}
+	if len(item.Tags) > 5 {
+		sections = append(sections, "**タグ**: "+strings.Join(item.Tags, " / "))
+	}
+	if len(sections) == 0 {
+		return ""
+	}
+	return clampTextRunes(strings.Join(sections, "\n\n"), 700)
+}
+
+func clampTextRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= max-1 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 // BuildItemEmbed builds a Discord Embed for a CatalogItem with safe thumbnail handling.

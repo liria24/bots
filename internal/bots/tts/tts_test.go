@@ -46,13 +46,13 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 
 	cmds := buildSlashCommands(false)
-	if len(cmds) != 7 {
-		t.Fatalf("expected 7 global top-level commands (owner guild mode), got %d", len(cmds))
+	if len(cmds) != 8 {
+		t.Fatalf("expected 8 global top-level commands (owner guild mode), got %d", len(cmds))
 	}
 
 	expectedNames := map[string]bool{
 		"join": false, "leave": false, "skip": false,
-		"voice": false, "dict": false, "settings": false, "help": false,
+		"voice": false, "dict": false, "settings": false, "profile": false, "help": false,
 	}
 	subCmds := make(map[string]map[string]bool)
 	for _, cmd := range cmds {
@@ -114,8 +114,8 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 	}
 
 	globalWithTel := buildSlashCommands(true)
-	if len(globalWithTel) != 8 {
-		t.Fatalf("expected 8 global commands when telemetry fallback is enabled, got %d", len(globalWithTel))
+	if len(globalWithTel) != 9 {
+		t.Fatalf("expected 9 global commands when telemetry fallback is enabled, got %d", len(globalWithTel))
 	}
 	ownerCmds := buildOwnerSlashCommands()
 	if len(ownerCmds) != 1 {
@@ -399,9 +399,9 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}
 
 	modals := []discord.ModalCreate{
-		buildVoiceEditModal(req, "global"),
-		buildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild"),
-		buildSettingsEditModal(cfg),
+		buildVoiceEditModal(req, "global", voiceOpts),
+		buildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
+		buildSettingsEditModal(cfg, voiceOpts),
 		buildDictAddModal(0, true),
 		buildDictAddModal(0, false),
 		buildDictRemoveModal(0),
@@ -1252,7 +1252,7 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveUserSynthesisRequest: %v", err)
 	}
-	if src != "guild_default" || req.Provider != speech.ProviderChibi || req.VoiceID != speech.DefaultChibiVoiceID || req.PitchScale != 0 {
+	if src != "guild_auto_pending" || req.Provider != speech.ProviderChibi || req.VoiceID != speech.DefaultChibiVoiceID || req.PitchScale != 0 {
 		t.Fatalf("unexpected chibi guild default resolution: req=%+v src=%q", req, src)
 	}
 
@@ -1373,7 +1373,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		})
 	}
 
-	voiceModal := buildVoiceEditModal(req, "global")
+	voiceModal := buildVoiceEditModal(req, "global", voiceOpts)
 	voiceModalRaw, err := json.Marshal(voiceModal)
 	if err != nil {
 		t.Fatalf("marshal voice modal: %v", err)
@@ -1381,11 +1381,13 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	if !strings.Contains(string(voiceModalRaw), "-5.0〜+5.0") {
 		t.Fatalf("expected unified pitch hint in voice modal: %s", string(voiceModalRaw))
 	}
-	if strings.Contains(string(voiceModalRaw), `"custom_id":"alpha"`) {
-		t.Fatalf("Chibi voice modal must not include alpha field: %s", string(voiceModalRaw))
+	for _, must := range []string{speech.ProviderOpenJTalk, speech.ProviderChibi, speech.ProviderVoicevox, `"custom_id":"voice"`} {
+		if !strings.Contains(string(voiceModalRaw), must) {
+			t.Fatalf("voice modal missing %s: %s", must, string(voiceModalRaw))
+		}
 	}
 
-	settingsModal := buildSettingsEditModal(cfg)
+	settingsModal := buildSettingsEditModal(cfg, voiceOpts)
 	settingsModalRaw, err := json.Marshal(settingsModal)
 	if err != nil {
 		t.Fatalf("marshal settings modal: %v", err)
@@ -2042,5 +2044,114 @@ func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
 	}
 	if snap.Runtime.Residency.Tier != speech.TierSleep.String() {
 		t.Fatalf("expected sleep tier, got %q", snap.Runtime.Residency.Tier)
+	}
+}
+
+func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	guildID := "g-rand"
+	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID:             guildID,
+		DefaultProvider:     speech.ProviderOpenJTalk,
+		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
+		AutoAssignOpenJTalk: true,
+		StyleID:             speech.DefaultStyleID,
+		SpeedScale:          1.0,
+		VolumePercent:       100,
+		MaxChars:            90,
+		AutoReadTextInVoice: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only lookup before first speech returns guild_auto_pending without persisting.
+	_, _, srcPending, err := b.resolveUserSynthesisRequest(ctx, guildID, "u1")
+	if err != nil || srcPending != "guild_auto_pending" {
+		t.Fatalf("expected guild_auto_pending before first speech, got %q err=%v", srcPending, err)
+	}
+	if saved, _ := st.GetTTSUserPref(ctx, guildID, "u1"); saved != nil {
+		t.Fatalf("expected no DB row persisted on read-only lookup, got %+v", saved)
+	}
+
+	// First 6 distinct users each get unique voices from the 6-voice Open JTalk clear pool!
+	assigned := make(map[string]bool)
+	var u1Voice string
+	for i := 1; i <= 6; i++ {
+		uid := fmt.Sprintf("u%d", i)
+		req, _, src, err := b.resolveOrAssignUserSynthesisRequest(ctx, guildID, uid)
+		if err != nil || src != "guild_auto_assigned" {
+			t.Fatalf("user %s first assignment failed: src=%q err=%v", uid, src, err)
+		}
+		if assigned[req.VoiceID] {
+			t.Fatalf("expected collision-free initial assignment, duplicate %q for %s", req.VoiceID, uid)
+		}
+		assigned[req.VoiceID] = true
+		if uid == "u1" {
+			u1Voice = req.VoiceID
+		}
+	}
+
+	// Subsequent lookups for u1 remain immutable.
+	reqAgain, _, srcAgain, err := b.resolveOrAssignUserSynthesisRequest(ctx, guildID, "u1")
+	if err != nil || srcAgain != "guild_auto_assigned" || reqAgain.VoiceID != u1Voice {
+		t.Fatalf("expected u1 voice immutable (%q), got %q src=%q err=%v", u1Voice, reqAgain.VoiceID, srcAgain, err)
+	}
+
+	// Reroll picks a different voice and keeps IsAuto=true when no manual global pref exists.
+	rerolled, _, srcReroll, notice, err := b.rerollUserRandomVoice(ctx, guildID, "u1")
+	if err != nil || srcReroll != "guild_auto_assigned" || rerolled.VoiceID == u1Voice || !strings.Contains(notice, "引き直しました") {
+		t.Fatalf("unexpected reroll result: voice=%q (was %q) src=%q notice=%q err=%v", rerolled.VoiceID, u1Voice, srcReroll, notice, err)
+	}
+
+	// Manual /voice override sets IsAuto=false and persists across auto_assign=OFF.
+	manualVoice := "chibi:yamato"
+	_, _, srcManual, _, err := b.patchUserVoice(ctx, guildID, "u2", &manualVoice, nil)
+	if err != nil || srcManual != "global_pref" {
+		t.Fatalf("manual patch failed: src=%q err=%v", srcManual, err)
+	}
+	u2Pref, _ := st.GetTTSUserPref(ctx, "", "u2")
+	if u2Pref == nil || u2Pref.IsAuto {
+		t.Fatalf("expected manual override IsAuto=false, got %+v", u2Pref)
+	}
+
+	// Turning auto_assign OFF reverts u1 (IsAuto=true) to guild default, while keeping u2's manual override.
+	cfg, _ := st.GetTTSGuildSettings(ctx, guildID)
+	cfg.AutoAssignOpenJTalk = false
+	_ = st.UpsertTTSGuildSettings(ctx, cfg)
+	b.invalidateGuildSettings(guildID)
+
+	u1Off, _, srcU1Off, err := b.resolveUserSynthesisRequest(ctx, guildID, "u1")
+	if err != nil || srcU1Off != "guild_default" || u1Off.VoiceID != speech.DefaultOpenJTalkVoiceID {
+		t.Fatalf("expected u1 auto pref ignored when auto_assign=OFF, got voice=%q src=%q err=%v", u1Off.VoiceID, srcU1Off, err)
+	}
+	u2Off, _, srcU2Off, err := b.resolveUserSynthesisRequest(ctx, guildID, "u2")
+	if err != nil || srcU2Off != "global_pref" || u2Off.Provider != speech.ProviderChibi || u2Off.VoiceID != "yamato" {
+		t.Fatalf("expected u2 manual override preserved when auto_assign=OFF, got req=%+v src=%q err=%v", u2Off, srcU2Off, err)
+	}
+
+	// Reroll for a user with a manual global pref writes a manual guild override (IsAuto=false) so other guilds stay intact.
+	u2Reroll, _, srcU2Reroll, _, err := b.rerollUserRandomVoice(ctx, guildID, "u2")
+	if err != nil || srcU2Reroll != "guild_override" || u2Reroll.Provider != speech.ProviderOpenJTalk {
+		t.Fatalf("expected guild_override on reroll with manual global pref, got req=%+v src=%q err=%v", u2Reroll, srcU2Reroll, err)
+	}
+	u2GlobalStill, _ := st.GetTTSUserPref(ctx, "", "u2")
+	if u2GlobalStill == nil || u2GlobalStill.Provider != speech.ProviderChibi || u2GlobalStill.VoiceID != "yamato" {
+		t.Fatalf("expected u2 global pref untouched, got %+v", u2GlobalStill)
+	}
+
+	// Card renders (自動割り当て) indicator and reroll button.
+	card := buildVoiceCardComponents(rerolled, cfg, "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0)
+	rawCard, _ := json.Marshal(card)
+	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), customIDVoiceReroll) {
+		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/disgo/sharding"
 	"github.com/liria24/bots/internal/platform"
+	"github.com/liria24/bots/internal/platform/appemoji"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/vrcitems"
@@ -45,6 +46,7 @@ type Bot struct {
 	safety      *vrcitems.SafetyFilter
 	broadcaster *vrcitems.Broadcaster
 	onboarding  *vrcitems.OnboardingManager
+	emojis      *appemoji.Registry
 	sources     []vrcitems.ItemSource
 	sourceMap   map[string]vrcitems.ItemSource
 	alertFn     vrcitems.AlertFunc
@@ -90,6 +92,8 @@ func NewBot(
 
 	safety := vrcitems.NewSafetyFilter(st, cfg.StaticBlockedShops, cfg.StaticBlockedItems)
 	broadcaster := vrcitems.NewBroadcaster(st, logger)
+	emojis := appemoji.NewRegistry(logger)
+	broadcaster.SetEmojis(emojis)
 	return &Bot{
 		cfg:         cfg,
 		store:       st,
@@ -97,6 +101,7 @@ func NewBot(
 		safety:      safety,
 		broadcaster: broadcaster,
 		onboarding:  onboarding,
+		emojis:      emojis,
 		sources:     sources,
 		sourceMap:   sourceMap,
 		pollers:     make(map[string]*vrcitems.Poller, len(sources)),
@@ -163,6 +168,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.onGuildChannelUpdate),
 		bot.WithEventListenerFunc(b.handleCommand),
 		bot.WithEventListenerFunc(b.handleComponent),
+		bot.WithEventListenerFunc(b.handleModalSubmit),
 	}
 
 	useSharding := b.cfg.UseShardManager || b.cfg.ShardCount > 1
@@ -209,6 +215,9 @@ func (b *Bot) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("vrc-items GetCurrentApplication: %w", err)
 	}
+	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+	_ = b.emojis.Sync(syncCtx, client.Rest, app.ID, appemoji.VRCItemsSpecs())
+	syncCancel()
 	if _, err := client.Rest.SetGlobalCommands(app.ID, buildSlashCommandsForSources(b.sources), rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("vrc-items SetGlobalCommands: %w", err)
 	}

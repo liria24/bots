@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -152,6 +153,139 @@ func AssignOpenJTalkVoiceForUser(userID string) (voiceID string, pitchScale floa
 	voice := bundledOpenJTalkVoices[sum%uint64(len(bundledOpenJTalkVoices))]
 	pitch := autoAssignPitchOffsets[(sum>>16)%uint64(len(autoAssignPitchOffsets))]
 	return voice.ID, pitch
+}
+
+// RandomVoiceCandidate identifies a curated clear-speaking voice candidate for lazy random assignment.
+type RandomVoiceCandidate struct {
+	Provider   string
+	VoiceID    string
+	StyleID    int
+	PitchScale float64
+}
+
+var (
+	randomOpenJTalkPool = []RandomVoiceCandidate{
+		{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", PitchScale: 0.0},
+		{Provider: ProviderOpenJTalk, VoiceID: "mei_happy", PitchScale: 0.0},
+		{Provider: ProviderOpenJTalk, VoiceID: "mei_bashful", PitchScale: 0.0},
+		{Provider: ProviderOpenJTalk, VoiceID: "takumi_normal", PitchScale: 0.0},
+		{Provider: ProviderOpenJTalk, VoiceID: "takumi_happy", PitchScale: 0.0},
+		{Provider: ProviderOpenJTalk, VoiceID: "nitech_jp_atr503_m001", PitchScale: 0.0},
+	}
+	randomChibiPool = []RandomVoiceCandidate{
+		{Provider: ProviderChibi, VoiceID: "mio", PitchScale: 0.0},
+		{Provider: ProviderChibi, VoiceID: "yamato", PitchScale: 0.0},
+		{Provider: ProviderChibi, VoiceID: "mio", PitchScale: -1.5},
+		{Provider: ProviderChibi, VoiceID: "yamato", PitchScale: -1.5},
+		{Provider: ProviderChibi, VoiceID: "mio", PitchScale: 1.5},
+		{Provider: ProviderChibi, VoiceID: "yamato", PitchScale: 1.5},
+	}
+	// Bundled 0.vvm clear styles only so lazy random assignment stays within 1 VVM slot.
+	randomVoicevoxBaseStyleIDs = []int{3, 2, 8, 10, 1, 0}
+
+	clearVoicevoxStyleHints = []string{"ノーマル", "あまあま", "普通", "楽々", "元気", "楽しい", "のんびり"}
+	excludedVoicevoxHints   = []string{"ささやき", "ヒソヒソ", "泣き", "怒り", "悲しみ", "セクシー", "ツンツン", "ヘロヘロ", "なみだめ", "絶叫", "ボソボソ"}
+)
+
+// IsClearVoicevoxStyleName reports whether styleName is suitable for general VC auto-assignment.
+func IsClearVoicevoxStyleName(styleName string) bool {
+	name := strings.TrimSpace(styleName)
+	for _, bad := range excludedVoicevoxHints {
+		if strings.Contains(name, bad) {
+			return false
+		}
+	}
+	for _, good := range clearVoicevoxStyleHints {
+		if strings.Contains(name, good) {
+			return true
+		}
+	}
+	return false
+}
+
+// RandomVoicePool returns curated clear-style candidates scoped to a single provider
+// so random assignment never wakes multiple engines or extra VVM slots unnecessarily.
+func RandomVoicePool(provider string, cat *SpeakerCatalog) []RandomVoiceCandidate {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case ProviderChibi:
+		out := make([]RandomVoiceCandidate, len(randomChibiPool))
+		copy(out, randomChibiPool)
+		return out
+	case ProviderVoicevox:
+		var out []RandomVoiceCandidate
+		for _, id := range randomVoicevoxBaseStyleIDs {
+			if cat == nil {
+				out = append(out, RandomVoiceCandidate{Provider: ProviderVoicevox, StyleID: id})
+				continue
+			}
+			if _, ok := cat.Lookup(id); ok {
+				out = append(out, RandomVoiceCandidate{Provider: ProviderVoicevox, StyleID: id})
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+		if cat != nil {
+			for _, st := range cat.All() {
+				if IsClearVoicevoxStyleName(st.StyleName) {
+					out = append(out, RandomVoiceCandidate{Provider: ProviderVoicevox, StyleID: st.ID})
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+		return []RandomVoiceCandidate{{Provider: ProviderVoicevox, StyleID: DefaultStyleID}}
+	default:
+		out := make([]RandomVoiceCandidate, len(randomOpenJTalkPool))
+		copy(out, randomOpenJTalkPool)
+		return out
+	}
+}
+
+// PickRandomVoiceCandidate chooses uniformly among candidates with the lowest usage count
+// in usedCounts, excluding exclude when more than one candidate exists.
+func PickRandomVoiceCandidate(
+	pool []RandomVoiceCandidate,
+	usedCounts map[RandomVoiceCandidate]int,
+	exclude *RandomVoiceCandidate,
+	rng *rand.Rand,
+) (RandomVoiceCandidate, bool) {
+	if len(pool) == 0 {
+		return RandomVoiceCandidate{}, false
+	}
+	eligible := make([]RandomVoiceCandidate, 0, len(pool))
+	for _, c := range pool {
+		if exclude != nil && len(pool) > 1 && c == *exclude {
+			continue
+		}
+		eligible = append(eligible, c)
+	}
+	if len(eligible) == 0 {
+		eligible = pool
+	}
+
+	minCount := -1
+	var best []RandomVoiceCandidate
+	for _, c := range eligible {
+		cnt := usedCounts[c]
+		if minCount < 0 || cnt < minCount {
+			minCount = cnt
+			best = []RandomVoiceCandidate{c}
+		} else if cnt == minCount {
+			best = append(best, c)
+		}
+	}
+	if len(best) == 1 {
+		return best[0], true
+	}
+	var idx int
+	if rng != nil {
+		idx = rng.IntN(len(best))
+	} else {
+		idx = rand.IntN(len(best))
+	}
+	return best[idx], true
 }
 
 // Style describes a VOICEVOX speaker style dynamically synced from voicevox-go.

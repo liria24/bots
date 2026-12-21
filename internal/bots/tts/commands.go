@@ -15,9 +15,12 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/guildguard"
+	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
+
+const ttsProfilePrefix = "tts"
 
 const (
 	errMsgGuildOnly         = "このボットは許可されたサーバー内でのみ利用できます。"
@@ -195,7 +198,7 @@ func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreat
 				},
 				discord.ApplicationCommandOptionBool{
 					Name:        "auto_assign",
-					Description: "未設定ユーザーの声を自動で振り分ける（Open JTalk）",
+					Description: "未設定ユーザーの声を初回発話時にランダムで自動割り当てする",
 					Required:    false,
 				},
 				discord.ApplicationCommandOptionBool{
@@ -215,6 +218,7 @@ func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreat
 				},
 			},
 		},
+		guildprofile.BuildCommand(),
 		discord.SlashCommandCreate{
 			Name:        "help",
 			Description: "使い方・コマンド一覧・ライセンス表記を表示",
@@ -247,11 +251,27 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 		b.handleDictCommand(e, data)
 	case "settings":
 		b.handleSettingsCommand(e, data)
+	case "profile":
+		b.handleProfileCommand(e)
 	case "telemetry":
 		b.handleTelemetryCommand(e, data)
 	case "help":
 		_ = e.CreateMessage(buildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
 	}
+}
+
+func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
+	if !hasManageGuild(e.Member()) {
+		b.replyEphemeral(e, "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。")
+		return
+	}
+	_ = e.CreateMessage(discord.NewMessageCreateV2(
+		guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, "")...,
+	).WithEphemeral(true))
+}
+
+func (b *Bot) buildAutoBio() string {
+	return guildprofile.ClampBio("Discord ボイスチャンネル読み上げ Bot（Open JTalk / Chibi-TTS / VOICEVOX）\n/join で接続・/voice で声設定・/dict で読み替え辞書・/help で一覧")
 }
 
 func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
@@ -491,6 +511,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		SpeedScale: req.SpeedScale,
 		PitchScale: req.PitchScale,
 		AlphaScale: req.AlphaScale,
+		IsAuto:     false,
 	}
 
 	var parts []string

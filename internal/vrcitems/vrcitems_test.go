@@ -304,8 +304,20 @@ func TestNSFWSafetyAndBlocklistAnd404Purge(t *testing.T) {
 		t.Fatalf("Broadcast: %v", err)
 	}
 
-	if len(api.sentMessages[111]) != 2 {
-		t.Fatalf("expected 12 items batched into 2 messages on channel 111, got %d", len(api.sentMessages[111]))
+	if len(api.sentMessages[111]) != 4 {
+		t.Fatalf("expected 12 items packed into 4 V2 messages (3 cards each) on channel 111, got %d", len(api.sentMessages[111]))
+	}
+	for idx, m := range api.sentMessages[111] {
+		if !m.Flags.Has(discord.MessageFlagIsComponentsV2) || !m.Flags.Has(discord.MessageFlagSuppressNotifications) {
+			t.Fatalf("msg[%d] must set IS_COMPONENTS_V2 and SUPPRESS_NOTIFICATIONS, got flags=%v", idx, m.Flags)
+		}
+		if m.Content != "" || len(m.Embeds) != 0 {
+			t.Fatalf("V2 msg[%d] must not set Content or Embeds", idx)
+		}
+		total, maxOverflow := inspectV2MessageComponents(t, m.Components)
+		if total > 40 || maxOverflow > 8 {
+			t.Fatalf("msg[%d] exceeds V2 limits: total=%d overflow=%d", idx, total, maxOverflow)
+		}
 	}
 	if sub2, err := st.GetSubscription(ctx, "g2"); err != nil || sub2 != nil {
 		t.Fatalf("expected g2 purged immediately on 404/10003, got sub=%+v err=%v", sub2, err)
@@ -591,8 +603,153 @@ func TestSafetyNormalizationBroadcasterEfficiencyAnd403Strikes(t *testing.T) {
 	msgs101 := api.sentMessages[101]
 	api.mu.Unlock()
 	lastMsg := msgs101[len(msgs101)-1]
-	if lastMsg.Embeds[0].Image == nil || lastMsg.Embeds[0].Image.URL == "" {
-		t.Fatal("expected thumbnail shown in NSFW channel updated via GuildChannelUpdate")
+	rawLast, _ := json.Marshal(lastMsg.Components)
+	if !lastMsg.Flags.Has(discord.MessageFlagIsComponentsV2) || !containsString(string(rawLast), "https://img.example/r18.png") {
+		t.Fatalf("expected thumbnail shown in V2 card for NSFW channel updated via GuildChannelUpdate, got %s", string(rawLast))
+	}
+}
+
+func containsString(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+func inspectV2MessageComponents(t *testing.T, comps []discord.LayoutComponent) (total int, maxOverflow int) {
+	t.Helper()
+	raw, err := json.Marshal(comps)
+	if err != nil {
+		t.Fatalf("marshal components: %v", err)
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatalf("unmarshal components: %v", err)
+	}
+	var walk func(any)
+	walk = func(node any) {
+		switch v := node.(type) {
+		case []any:
+			for _, elem := range v {
+				walk(elem)
+			}
+		case map[string]any:
+			if tv, ok := v["type"].(float64); ok {
+				total++
+				if int(tv) == int(discord.ComponentTypeSection) && v["accessory"] == nil {
+					t.Fatalf("Section missing accessory: %+v", v)
+				}
+				if int(tv) == int(discord.ComponentTypeOverflowMenu) {
+					cnt := 0
+					if groups, ok := v["groups"].([]any); ok {
+						for _, g := range groups {
+							if gm, ok := g.(map[string]any); ok {
+								if gc, ok := gm["components"].([]any); ok {
+									cnt += len(gc)
+								}
+							}
+						}
+					}
+					if cnt > maxOverflow {
+						maxOverflow = cnt
+					}
+				}
+			}
+			for _, child := range v {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return total, maxOverflow
+}
+
+func TestVRCItemsComponentsV2RichCardPolicies(t *testing.T) {
+	src := &fakeSource{id: "booth"}
+	zero := 0
+	freeItem := CatalogItem{
+		SourceID:     "booth",
+		ExternalID:   "free-1",
+		Title:        "無料シェーダー",
+		Price:        "¥ 0",
+		PriceJPY:     &zero,
+		Category:     "3Dツール",
+		Description:  "とても便利な無料シェーダーです。",
+		ShopName:     "Free Lab",
+		ShopURL:      "https://free-lab.booth.pm/",
+		URL:          "https://booth.pm/ja/items/1",
+		ThumbnailURL: "https://img.example/1.jpg",
+		ImageURLs:    []string{"https://img.example/1.jpg", "https://img.example/2.jpg", "https://img.example/3.jpg"},
+		Tags:         []string{"VRChat", "Shader", "無料", "改変", "Unity", "lilToon"},
+		Variations: []ItemVariation{
+			{Name: "通常版", Price: "¥ 0"},
+			{Name: "応援版", Price: "¥ 500"},
+		},
+	}
+
+	// SFW card has free accent color, thumbnail Section, MediaGallery, Collapsible, and OverflowMenu.
+	freeContainer, cnt, _ := BuildItemCardContainer(src, freeItem, false, ImageModeSafe, nil)
+	if freeContainer.AccentColor != accentColorFree {
+		t.Fatalf("expected free accent color %#x, got %#x", accentColorFree, freeContainer.AccentColor)
+	}
+	rawFree, _ := json.Marshal(freeContainer)
+	sFree := string(rawFree)
+	for _, want := range []string{`"type":9`, `"type":11`, `"type":12`, `"type":24`, `"type":25`, CustomIDCardOpenSetup, "https://img.example/2.jpg"} {
+		if !containsString(sFree, want) {
+			t.Fatalf("free V2 card missing %s: %s", want, sFree)
+		}
+	}
+	if cnt > maxV2ComponentsPerMessage {
+		t.Fatalf("free card component count exceeds 40: %d", cnt)
+	}
+
+	// Sale item uses sale accent color.
+	saleItem := freeItem
+	saleItem.PriceJPY = nil
+	saleItem.Price = "¥ 1,000"
+	saleItem.IsOnSale = true
+	saleContainer, _, _ := BuildItemCardContainer(src, saleItem, false, ImageModeSafe, nil)
+	if saleContainer.AccentColor != accentColorSale {
+		t.Fatalf("expected sale accent color %#x, got %#x", accentColorSale, saleContainer.AccentColor)
+	}
+
+	// NSFW caution item in non-NSFW safe mode suppresses Section/Thumbnail/MediaGallery.
+	cautionItem := freeItem
+	cautionItem.IsAdult = true
+	cautionSafeMsgs := BuildItemV2Messages(src, []CatalogItem{cautionItem}, false, ImageModeSafe, nil)
+	rawCautionSafe, _ := json.Marshal(cautionSafeMsgs[0].Components)
+	sc := string(rawCautionSafe)
+	if containsString(sc, `"type":9`) || containsString(sc, `"type":11`) || containsString(sc, `"type":12`) || containsString(sc, "https://img.example/") {
+		t.Fatalf("expected NSFW caution images suppressed in non-NSFW safe mode, got %s", sc)
+	}
+
+	// text_only mode suppresses all images even for SFW items.
+	textOnlyMsgs := BuildItemV2Messages(src, []CatalogItem{freeItem}, true, ImageModeTextOnly, nil)
+	rawTextOnly, _ := json.Marshal(textOnlyMsgs[0].Components)
+	stOnly := string(rawTextOnly)
+	if containsString(stOnly, `"type":9`) || containsString(stOnly, `"type":11`) || containsString(stOnly, `"type":12`) {
+		t.Fatalf("expected images suppressed in text_only mode, got %s", stOnly)
+	}
+	if total, overflow := inspectV2MessageComponents(t, textOnlyMsgs[0].Components); total > 40 || overflow > 8 {
+		t.Fatalf("text_only exceeds limits: total=%d overflow=%d", total, overflow)
+	}
+	if !textOnlyMsgs[0].Flags.Has(discord.MessageFlagSuppressNotifications) {
+		t.Fatal("expected MessageFlagSuppressNotifications set")
+	}
+
+	// Setup card must also be Components V2.
+	setupMsg := BuildSetupCardMessage()
+	if !setupMsg.Flags.Has(discord.MessageFlagIsComponentsV2) || setupMsg.Content != "" || len(setupMsg.Embeds) != 0 {
+		t.Fatalf("setup card must be pure Components V2: flags=%v content=%q embeds=%d", setupMsg.Flags, setupMsg.Content, len(setupMsg.Embeds))
+	}
+	if total, overflow := inspectV2MessageComponents(t, setupMsg.Components); total > 40 || overflow > 8 {
+		t.Fatalf("setup card exceeds limits: total=%d overflow=%d", total, overflow)
 	}
 }
 

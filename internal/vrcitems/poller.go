@@ -28,6 +28,10 @@ const (
 	defaultFetchTimeout        = 45 * time.Second
 	defaultBroadcastTimeout    = 2 * time.Minute
 	defaultCommitTimeout       = 15 * time.Second
+	maxEnrichItemsPerCycle     = 20
+	enrichConcurrency          = 3
+	enrichPerItemTimeout       = 5 * time.Second
+	enrichTotalTimeout         = 15 * time.Second
 )
 
 // KnownRing is an O(1) bounded in-memory ring set of 64-bit FNV-1a hashes of external IDs
@@ -488,6 +492,14 @@ func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duratio
 		return summary, p.computeInterval(len(allNew), 0, false), nil
 	}
 
+	// Enrich newly discovered active items with detail metadata (multi-images, category,
+	// description, variations, tags) before broadcasting, falling back gracefully per item.
+	if len(filtered) > 0 {
+		if enricher, ok := p.source.(ItemDetailEnricher); ok {
+			p.enrichItems(enricher, filtered)
+		}
+	}
+
 	// Broadcast in batches while honoring stopCtx between batches so shutdown halts unsent
 	// batches promptly and commits only already-delivered items before the store closes.
 	itemsToCommit := allNew
@@ -547,6 +559,47 @@ func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duratio
 
 	p.recordCachedSummary(summary)
 	return summary, p.computeInterval(len(allNew), 0, false), nil
+}
+
+func (p *Poller) enrichItems(enricher ItemDetailEnricher, items []CatalogItem) {
+	limit := min(len(items), maxEnrichItemsPerCycle)
+	if limit <= 0 {
+		return
+	}
+	totalCtx, totalCancel := context.WithTimeout(p.stopCtx, enrichTotalTimeout)
+	defer totalCancel()
+
+	workers := min(enrichConcurrency, limit)
+	jobs := make(chan int, limit)
+	for i := 0; i < limit; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if totalCtx.Err() != nil {
+					return
+				}
+				itemCtx, itemCancel := context.WithTimeout(totalCtx, enrichPerItemTimeout)
+				enriched, err := enricher.EnrichItem(itemCtx, items[idx])
+				itemCancel()
+				if err != nil {
+					p.logger.Debug("item detail enrichment failed; using listing data",
+						slog.String("external_id", items[idx].ExternalID),
+						slog.Any("err", err),
+					)
+					continue
+				}
+				items[idx] = enriched
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func prefixUpToID(items []CatalogItem, targetID string) []CatalogItem {
