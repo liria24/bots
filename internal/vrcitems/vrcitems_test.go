@@ -703,20 +703,76 @@ func TestVRCItemsComponentsV2RichCardPolicies(t *testing.T) {
 		},
 	}
 
-	// SFW card has free accent color, thumbnail Section, MediaGallery, Collapsible, and OverflowMenu.
+	// SFW card has free accent color, full-width TextDisplay header, MediaGallery with thumbnail first, Collapsible, and OverflowMenu.
 	freeContainer, cnt, _ := BuildItemCardContainer(src, freeItem, false, ImageModeSafe, nil)
 	if freeContainer.AccentColor != accentColorFree {
 		t.Fatalf("expected free accent color %#x, got %#x", accentColorFree, freeContainer.AccentColor)
 	}
 	rawFree, _ := json.Marshal(freeContainer)
 	sFree := string(rawFree)
-	for _, want := range []string{`"type":9`, `"type":11`, `"type":12`, `"type":24`, `"type":25`, CustomIDCardOpenSetup, "https://img.example/2.jpg"} {
+	for _, want := range []string{`"type":10`, `"type":12`, `"type":24`, `"type":25`, CustomIDCardOpenSetup} {
 		if !containsString(sFree, want) {
 			t.Fatalf("free V2 card missing %s: %s", want, sFree)
 		}
 	}
+	for _, forbid := range []string{`"type":9`, `"type":11`} {
+		if containsString(sFree, forbid) {
+			t.Fatalf("free V2 card must not use top-right Section/Thumbnail (%s): %s", forbid, sFree)
+		}
+	}
+	extractGalleryURLs := func(t *testing.T, raw []byte) []string {
+		t.Helper()
+		var parsed struct {
+			Components []struct {
+				Type  int `json:"type"`
+				Items []struct {
+					Media struct {
+						URL string `json:"url"`
+					} `json:"media"`
+				} `json:"items"`
+			} `json:"components"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("unmarshal card container: %v", err)
+		}
+		for _, c := range parsed.Components {
+			if c.Type == int(discord.ComponentTypeMediaGallery) {
+				urls := make([]string, 0, len(c.Items))
+				for _, it := range c.Items {
+					urls = append(urls, it.Media.URL)
+				}
+				return urls
+			}
+		}
+		return nil
+	}
+	gotGallery := extractGalleryURLs(t, rawFree)
+	wantGallery := []string{"https://img.example/1.jpg", "https://img.example/2.jpg", "https://img.example/3.jpg"}
+	if len(gotGallery) != len(wantGallery) {
+		t.Fatalf("expected gallery URLs %v, got %v", wantGallery, gotGallery)
+	}
+	for i := range wantGallery {
+		if gotGallery[i] != wantGallery[i] {
+			t.Fatalf("gallery URL[%d] mismatch: want %q, got %q (all=%v)", i, wantGallery[i], gotGallery[i], gotGallery)
+		}
+	}
 	if cnt > maxV2ComponentsPerMessage {
 		t.Fatalf("free card component count exceeds 40: %d", cnt)
+	}
+
+	// Single-image item also renders inside MediaGallery without Section/Thumbnail.
+	singleImgItem := freeItem
+	singleImgItem.ImageURLs = nil
+	singleImgItem.ThumbnailURL = "https://img.example/only.jpg"
+	singleContainer, _, _ := BuildItemCardContainer(src, singleImgItem, false, ImageModeSafe, nil)
+	rawSingle, _ := json.Marshal(singleContainer)
+	sSingle := string(rawSingle)
+	if containsString(sSingle, `"type":9`) || containsString(sSingle, `"type":11`) {
+		t.Fatalf("single-image card must not use top-right Section/Thumbnail: %s", sSingle)
+	}
+	gotSingle := extractGalleryURLs(t, rawSingle)
+	if len(gotSingle) != 1 || gotSingle[0] != "https://img.example/only.jpg" {
+		t.Fatalf("expected single-image gallery [https://img.example/only.jpg], got %v", gotSingle)
 	}
 
 	// Sale item uses sale accent color.

@@ -548,38 +548,23 @@ func buildItemCardContainer(
 	compCount := 1 // Container itself
 	textRunes := utf8.RuneCountInString(headerStr)
 
+	sub = append(sub, discord.NewTextDisplay(headerStr))
+	compCount++
+
 	if showImg && len(imgs) > 0 {
-		thumbSize := discord.ThumbnailSizeLargeResponsive
-		if len(imgs) >= 2 {
-			thumbSize = discord.ThumbnailSizeMediumResponsive
+		galleryItems := make([]discord.MediaGalleryItem, 0, len(imgs))
+		for _, u := range imgs {
+			galleryItems = append(galleryItems, discord.MediaGalleryItem{
+				Media: discord.UnfurledMediaItem{URL: u},
+			})
 		}
-		sub = append(sub, discord.NewSection(discord.NewTextDisplay(headerStr)).WithAccessory(
-			discord.NewThumbnail(imgs[0]).WithSize(thumbSize),
-		))
-		compCount += 3 // Section + TextDisplay + Thumbnail
-		if len(imgs) >= 2 {
-			galleryImgs := imgs[1:]
-			if len(galleryImgs) > maxItemImages {
-				galleryImgs = galleryImgs[:maxItemImages]
-			}
-			galleryItems := make([]discord.MediaGalleryItem, 0, len(galleryImgs))
-			for _, u := range galleryImgs {
-				galleryItems = append(galleryItems, discord.MediaGalleryItem{
-					Media: discord.UnfurledMediaItem{URL: u},
-				})
-			}
-			sub = append(sub, discord.NewMediaGallery(galleryItems...))
-			compCount++ // MediaGallery counts as 1 component
-		}
-	} else {
-		sub = append(sub, discord.NewTextDisplay(headerStr))
+		sub = append(sub, discord.NewMediaGallery(galleryItems...))
+		compCount++ // MediaGallery counts as 1 component
+	} else if suppressedReason == "nsfw_caution" {
+		note := "-# ※ 安全保護のため画像を非表示にしています（NSFW チャンネルまたは /mode で変更可）"
+		sub = append(sub, discord.NewTextDisplay(note))
 		compCount++
-		if suppressedReason == "nsfw_caution" {
-			note := "-# ※ 安全保護のため画像を非表示にしています（NSFW チャンネルまたは /mode で変更可）"
-			sub = append(sub, discord.NewTextDisplay(note))
-			compCount++
-			textRunes += utf8.RuneCountInString(note)
-		}
+		textRunes += utf8.RuneCountInString(note)
 	}
 
 	if detailBody := buildItemDetailBody(item); detailBody != "" {
