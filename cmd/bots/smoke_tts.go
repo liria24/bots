@@ -231,11 +231,15 @@ func runSmokeTTS() error {
 		return fmt.Errorf("expected voicevox-go UID %d (parent euid=%d), got %d", wantUID, euid, child.UID)
 	}
 
-	// Verify /v1/status reports jemalloc allocator.
+	// Verify /v1/status reports jemalloc allocator and applied residency policy.
 	sup := ttsBot.VoicevoxSupervisor()
 	if sup == nil {
 		return errors.New("expected non-nil VoicevoxSupervisor")
 	}
+	if err := ttsBot.Residency().ApplyCurrentPolicy(ctx); err != nil {
+		return fmt.Errorf("apply residency policy: %w", err)
+	}
+	expectedPolicy := ttsBot.Residency().CurrentPolicy()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/status", nil)
 	if err != nil {
 		return err
@@ -250,13 +254,29 @@ func runSmokeTTS() error {
 		return fmt.Errorf("GET /v1/status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(statusBody)))
 	}
 	var stResp struct {
-		Allocator string `json:"allocator"`
+		Allocator           string  `json:"allocator"`
+		BaseSlots           int     `json:"base_slots"`
+		MaxSlots            int     `json:"max_slots"`
+		BaseIdleTTLSeconds  float64 `json:"base_idle_ttl_seconds"`
+		BurstIdleTTLSeconds float64 `json:"burst_idle_ttl_seconds"`
+		MaxRSSMB            int     `json:"max_rss_mb"`
+		PurgeOnEvict        bool    `json:"purge_on_evict"`
+		FreeOSMemOnIdle     bool    `json:"free_os_mem_on_idle"`
 	}
 	if err := json.Unmarshal(statusBody, &stResp); err != nil {
 		return fmt.Errorf("decode /v1/status: %w (%s)", err, string(statusBody))
 	}
 	if !strings.Contains(strings.ToLower(stResp.Allocator), "jemalloc") {
 		return fmt.Errorf("expected jemalloc allocator in /v1/status, got %q (body: %s)", stResp.Allocator, string(statusBody))
+	}
+	if stResp.BaseSlots != expectedPolicy.BaseSlots ||
+		stResp.MaxSlots != expectedPolicy.MaxSlots ||
+		stResp.BaseIdleTTLSeconds != expectedPolicy.BaseIdleTTLSeconds ||
+		stResp.BurstIdleTTLSeconds != expectedPolicy.BurstIdleTTLSeconds ||
+		stResp.MaxRSSMB != expectedPolicy.MaxRSSMB ||
+		stResp.PurgeOnEvict != expectedPolicy.PurgeOnEvict ||
+		stResp.FreeOSMemOnIdle != expectedPolicy.FreeOSMemOnIdle {
+		return fmt.Errorf("unexpected /v1/status pool policy: got=%+v want=%+v (body: %s)", stResp, expectedPolicy, string(statusBody))
 	}
 
 	envCheck := "skipped (EACCES)"
@@ -270,8 +290,8 @@ func runSmokeTTS() error {
 			}
 		}
 	}
-	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, env=%s)\n",
-		len(vvBlob), child.PID, child.UID, stResp.Allocator, envCheck)
+	fmt.Printf("smoke-tts: voicevox OK (%d opus bytes, pid=%d, uid=%d, allocator=%s, max_slots=%d, base_idle_ttl=%.0fs, env=%s)\n",
+		len(vvBlob), child.PID, child.UID, stResp.Allocator, stResp.MaxSlots, stResp.BaseIdleTTLSeconds, envCheck)
 
 	// 4. Leave all VCs -> voicevox-go and ojt-worker must exit cleanly after stop grace.
 	if !ttsBot.Pipeline().Leave(ctx, snowflake.ID(1)) {

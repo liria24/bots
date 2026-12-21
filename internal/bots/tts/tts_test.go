@@ -1660,3 +1660,69 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 		t.Fatalf("expected zero leaked epoch map entries, got %d", leaks)
 	}
 }
+
+func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var unloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/v1/pool/policy":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/unload":
+			unloads.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBot(Config{
+		VoicevoxMode:         speech.VoicevoxModeRemote,
+		VoicevoxURL:          srv.URL,
+		ChibiModelsDir:       t.TempDir(),
+		SingleEngineMode:     true,
+		SingleEngineCooldown: 10 * time.Millisecond,
+	}, st, guildguard.New(nil, nil), nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	if err := b.voicevox.Prewarm(ctx, []int{3}, false); err != nil {
+		t.Fatalf("voicevox Prewarm: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	// Simulate 2 active VCs -> mutual exclusion turns OFF.
+	b.Residency().OnSessionsChanged(2)
+	if b.Residency().ShouldEnforceSingleEngine() {
+		t.Fatal("expected single-engine OFF at 2 VCs")
+	}
+	_ = b.Chibi().Prewarm(ctx)
+	if got := unloads.Load(); got != 0 {
+		t.Fatalf("expected 0 unloads with 2 active VCs, got %d", got)
+	}
+
+	// Join 2 guilds via Pipeline and leave 1 -> onSessionLeft notifies ResidencyController.
+	b.Pipeline().SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
+	_ = b.Pipeline().Join(ctx, snowflake.ID(1), snowflake.ID(10), snowflake.ID(100), map[snowflake.ID]struct{}{snowflake.ID(42): {}}, nil)
+	_ = b.Pipeline().Join(ctx, snowflake.ID(2), snowflake.ID(20), snowflake.ID(200), map[snowflake.ID]struct{}{snowflake.ID(43): {}}, nil)
+	if b.Residency().ShouldEnforceSingleEngine() {
+		t.Fatal("expected single-engine OFF after joining 2 guilds")
+	}
+	b.Pipeline().Leave(ctx, snowflake.ID(2))
+	if !b.Residency().ShouldEnforceSingleEngine() {
+		t.Fatal("expected single-engine re-enabled after dropping back to 1 guild via Leave")
+	}
+}

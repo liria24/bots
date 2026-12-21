@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,6 +29,9 @@ const (
 	// DefaultPrewarmCooldown suppresses duplicate TYPING_START prewarms for the same style_id.
 	DefaultPrewarmCooldown = 30 * time.Second
 )
+
+// ErrPolicyUnsupported is returned when voicevox-go does not expose PUT /v1/pool/policy (e.g. v0.4.0).
+var ErrPolicyUnsupported = errors.New("speech: voicevox server does not support /v1/pool/policy")
 
 // PrewarmLease represents an in-flight cooldown reservation that can be rolled back on failure.
 type PrewarmLease struct {
@@ -136,20 +140,22 @@ func drainAndCloseBody(body io.ReadCloser) {
 // VoicevoxClient communicates with liry24/voicevox-go via its 1-RTT POST /v1/tts Opus endpoint,
 // dynamic GET /speakers catalog sync, and smart /v1/prewarm + /v1/unload lifecycle hooks.
 type VoicevoxClient struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
-	supervisor *VoicevoxSupervisor
-	wakeup     *WakeupGate
-	catalog    *SpeakerCatalog
-	prewarm    *PrewarmTracker
-	store      *store.Store
-	maxCache   int64
-	catalogTTL time.Duration
-	logger     *slog.Logger
-	nowFn      func() time.Time
-	beforeLoad func(ctx context.Context)
-	syncSF     singleflight.Group
+	baseURL      string
+	apiKey       string
+	httpClient   *http.Client
+	supervisor   *VoicevoxSupervisor
+	wakeup       *WakeupGate
+	catalog      *SpeakerCatalog
+	prewarm      *PrewarmTracker
+	store        *store.Store
+	maxCache     int64
+	catalogTTL   time.Duration
+	logger       *slog.Logger
+	nowFn        func() time.Time
+	beforeLoad   func(ctx context.Context)
+	onModelUsed  func(modelKey string)
+	policyWarned atomic.Bool
+	syncSF       singleflight.Group
 
 	activityMu   sync.Mutex
 	inFlight     int
@@ -223,6 +229,14 @@ func WithVoicevoxClock(now func() time.Time) VoicevoxOption {
 func WithVoicevoxBeforeLoad(fn func(ctx context.Context)) VoicevoxOption {
 	return func(c *VoicevoxClient) {
 		c.beforeLoad = fn
+	}
+}
+
+// WithVoicevoxOnModelUsed registers a callback notified with a model key (X-VV-Model-Id,
+// speaker UUID, or style ID fallback) after each synthesis or prewarm.
+func WithVoicevoxOnModelUsed(fn func(modelKey string)) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		c.onModelUsed = fn
 	}
 }
 
@@ -368,21 +382,21 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 		}
 	}
 
-	opusBlob, err := c.postV1TTS(ctx, norm)
+	opusBlob, modelID, err := c.postV1TTS(ctx, norm)
 	if err != nil {
 		if c.supervisor != nil {
 			if ctx.Err() == nil && isEmbeddedRetryable(err) {
 				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
 					return nil, recErr
 				}
-				opusBlob, err = c.postV1TTS(ctx, norm)
+				opusBlob, modelID, err = c.postV1TTS(ctx, norm)
 			}
 		} else if c.wakeup != nil && isRemoteRetryable(err) {
 			c.wakeup.MarkPossiblySleeping()
 			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
 				return nil, wakeErr
 			}
-			opusBlob, err = c.postV1TTS(ctx, norm)
+			opusBlob, modelID, err = c.postV1TTS(ctx, norm)
 		}
 		if err != nil {
 			return nil, err
@@ -395,11 +409,28 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	if c.prewarm != nil {
 		c.prewarm.RecordActivity(norm.StyleID)
 	}
+	c.notifyModelUsed(modelID, norm.StyleID)
 	c.SyncCatalogIfNeeded()
 	return opusBlob, nil
 }
 
-func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) ([]byte, error) {
+func (c *VoicevoxClient) notifyModelUsed(modelID string, styleID int) {
+	if c.onModelUsed == nil {
+		return
+	}
+	key := strings.TrimSpace(modelID)
+	if key == "" && c.catalog != nil {
+		if st, ok := c.catalog.Lookup(styleID); ok && st.SpeakerUUID != "" {
+			key = st.SpeakerUUID
+		}
+	}
+	if key == "" {
+		key = fmt.Sprintf("style:%d", styleID)
+	}
+	c.onModelUsed(key)
+}
+
+func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) ([]byte, string, error) {
 	payload := v1TTSRequest{
 		Text:            norm.Text,
 		StyleID:         norm.StyleID,
@@ -412,12 +443,12 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("voicevox marshal /v1/tts: %w", err)
+		return nil, "", fmt.Errorf("voicevox marshal /v1/tts: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/tts", bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/x-opus-le32, application/x-length-prefixed-opus, application/x-opus-framed")
@@ -425,13 +456,13 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, &voicevoxTransportError{op: "/v1/tts", err: err}
+		return nil, "", &voicevoxTransportError{op: "/v1/tts", err: err}
 	}
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, &voicevoxHTTPError{
+		return nil, "", &voicevoxHTTPError{
 			op:     "/v1/tts",
 			status: resp.StatusCode,
 			body:   strings.TrimSpace(string(body)),
@@ -440,10 +471,14 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 
 	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
+	opusBlob, err := normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)
+	if err != nil {
+		return nil, "", err
+	}
+	return opusBlob, resp.Header.Get("X-VV-Model-Id"), nil
 }
 
 const (
@@ -650,6 +685,9 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 			c.prewarm.RecordActivity(id)
 		}
 	}
+	for _, id := range styleIDs {
+		c.notifyModelUsed("", id)
+	}
 	c.SyncCatalogIfNeeded()
 	return nil
 }
@@ -726,6 +764,50 @@ func (c *VoicevoxClient) UnloadAll(ctx context.Context) error {
 	}
 	if c.prewarm != nil {
 		c.prewarm.Reset()
+	}
+	return nil
+}
+
+// UpdatePoolPolicy pushes a dynamic residency policy to PUT /v1/pool/policy ONLY when
+// voicevox-go is already running (embedded) or recently awake (remote). Never wakes a sleeping server.
+func (c *VoicevoxClient) UpdatePoolPolicy(ctx context.Context, policy VoicevoxPoolPolicy) error {
+	if c == nil || c.baseURL == "" {
+		return nil
+	}
+	if c.supervisor != nil {
+		if !c.supervisor.IsRunning() {
+			return nil
+		}
+	} else if c.wakeup != nil && !c.wakeup.IsRecentlyAwake() {
+		return nil
+	}
+
+	bodyBytes, err := json.Marshal(policy)
+	if err != nil {
+		return fmt.Errorf("voicevox marshal /v1/pool/policy: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/v1/pool/policy", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyAuth(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("voicevox PUT /v1/pool/policy: %w", err)
+	}
+	defer drainAndCloseBody(resp.Body)
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		if c.policyWarned.CompareAndSwap(false, true) {
+			c.logger.Debug("voicevox server does not support PUT /v1/pool/policy; ignoring dynamically", slog.Int("status", resp.StatusCode))
+		}
+		return ErrPolicyUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("voicevox PUT /v1/pool/policy HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

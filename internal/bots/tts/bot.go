@@ -77,6 +77,7 @@ type Bot struct {
 	voicevox      *speech.VoicevoxClient
 	chibi         *speech.ChibiProvider
 	openjtalk     *speech.OpenJTalkProvider
+	residency     *speech.ResidencyController
 	router        *speech.Router
 	dictCache     *speech.DictCache
 	settingsCache *ttsSettingsCache
@@ -349,13 +350,27 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		vv     *speech.VoicevoxClient
 		chibi  *speech.ChibiProvider
 	)
+	residency := speech.NewResidencyController(speech.ResidencyControllerConfig{
+		BaseMaxRSSMB: cfg.VoicevoxMaxRSSMB,
+		ApplyPolicy: func(ctx context.Context, policy speech.VoicevoxPoolPolicy) error {
+			if vv == nil {
+				return nil
+			}
+			return vv.UpdatePoolPolicy(ctx, policy)
+		},
+		Logger: l,
+	})
 	vvOpts := []speech.VoicevoxOption{
 		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
 		speech.WithSpeakerCatalog(catalog),
 		speech.WithPrewarmTracker(prewarm),
+		speech.WithVoicevoxOnModelUsed(residency.RecordVoicevoxModel),
 	}
 	if cfg.SingleEngineMode {
 		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(_ context.Context) {
+			if !residency.ShouldEnforceSingleEngine() {
+				return
+			}
 			if chibi != nil {
 				chibi.TryUnloadIfIdleFor(cooldown)
 			}
@@ -376,6 +391,11 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 			StopGrace:       cfg.VoicevoxStopGrace,
 			LogLevel:        cfg.LogLevel,
 			OnExit:          prewarm.Reset,
+			OnReady: func(ctx context.Context) {
+				if err := residency.ApplyCurrentPolicy(ctx); err != nil {
+					l.Debug("failed to apply initial residency policy to voicevox-go", slog.Any("err", err))
+				}
+			},
 		}, l)
 		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
 		vv = speech.NewVoicevoxClient("", nil, st, l, vvOpts...)
@@ -406,7 +426,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	}
 	if cfg.SingleEngineMode {
 		chibiCfg.BeforeLoad = func(ctx context.Context) {
-			if vv == nil {
+			if vv == nil || !residency.ShouldEnforceSingleEngine() {
 				return
 			}
 			uCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -430,6 +450,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		voicevox:          vv,
 		chibi:             chibi,
 		openjtalk:         ojt,
+		residency:         residency,
 		router:            router,
 		dictCache:         dictCache,
 		settingsCache:     newTTSSettingsCache(),
@@ -445,9 +466,11 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 			vvSup.CancelScheduledStop()
 			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
+			residency.OnSessionsChanged(pipeline.ActiveSessionCount())
 		})
 		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
 			b.cancelAllPrewarms()
+			residency.OnSessionsChanged(0)
 			vvSup.ScheduleStop()
 			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
@@ -456,9 +479,11 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
 			ojt.CancelScheduledStop()
 			chibi.CancelScheduledUnload()
+			residency.OnSessionsChanged(pipeline.ActiveSessionCount())
 		})
 		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
 			b.cancelAllPrewarms()
+			residency.OnSessionsChanged(0)
 			ojt.ScheduleStop()
 			chibi.ScheduleUnload()
 			if err := b.voicevox.UnloadAll(ctx); err != nil {
@@ -468,6 +493,7 @@ func NewBot(cfg Config, st *store.Store, guard *guildguard.Guard, logger *slog.L
 	}
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
+		residency.OnSessionsChanged(pipeline.ActiveSessionCount())
 		if b.store == nil {
 			return
 		}
@@ -498,6 +524,9 @@ func (b *Bot) Chibi() *speech.ChibiProvider { return b.chibi }
 
 // OpenJTalk returns the local Open JTalk provider managed by this Bot.
 func (b *Bot) OpenJTalk() *speech.OpenJTalkProvider { return b.openjtalk }
+
+// Residency returns the dynamic RAM ResidencyController managed by this Bot.
+func (b *Bot) Residency() *speech.ResidencyController { return b.residency }
 
 // SyncEmbeddedCatalogOnStartup runs `voicevox-go --dump-speakers` (zero ONNX RAM) only when
 // the catalog is empty or the (vvm_tier, binary fingerprint) changed since the last sync.
@@ -683,6 +712,7 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 	b.pipeline.Shutdown(ctx)
 	b.cancelAllPrewarms()
+	b.residency.Close()
 	b.router.Shutdown(ctx)
 	// Close Chibi before Open JTalk so Chibi stops borrowing the shared OpusEncoder pool before disposal.
 	_ = b.chibi.Close()
