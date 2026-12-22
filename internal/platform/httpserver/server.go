@@ -26,12 +26,51 @@ import (
 
 const oauthStateCookieName = "vrcitems_oauth_state"
 
+type callbackPageData struct {
+	Title          string
+	Status         string // "success", "info", "error"
+	Heading        string
+	Message        string
+	HintBefore     string
+	HintCode       string
+	HintAfter      string
+	ActionURL      string
+	ActionLabel    string
+	ActionExternal bool
+}
+
 var callbackPageTmpl = template.Must(template.New("oauth_callback").Parse(`<!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><title>{{.Title}}</title></head>
-<body style="font-family:sans-serif;max-width:600px;margin:48px auto;padding:0 16px;line-height:1.6;">
-<h1>{{.Heading}}</h1>
-<p>{{.Message}}</p>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} - vrc-items</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--border:#e5e7eb;--text:#111827;--muted:#4b5563;--hint-bg:#f3f4f6;--accent:#fc4d50;--accent-hover:#e13f42;--ok:#16a34a;--ok-bg:#dcfce7;--info:#2563eb;--info-bg:#dbeafe;--err:#dc2626;--err-bg:#fee2e2}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1117;--card:#181b23;--border:#2a2f3a;--text:#f3f4f6;--muted:#9ca3af;--hint-bg:#222631;--ok:#4ade80;--ok-bg:#143523;--info:#60a5fa;--info-bg:#172b4d;--err:#f87171;--err-bg:#3b181b}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;line-height:1.65}
+main{width:100%;max-width:480px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:32px 28px;box-shadow:0 8px 30px rgba(0,0,0,.06);text-align:center}
+.badge{width:56px;height:56px;margin:0 auto 18px;border-radius:999px;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:700}
+.badge.success{background:var(--ok-bg);color:var(--ok)}
+.badge.info{background:var(--info-bg);color:var(--info)}
+.badge.error{background:var(--err-bg);color:var(--err)}
+h1{margin:0 0 12px;font-size:22px;line-height:1.35;letter-spacing:-.01em}
+p{margin:0;color:var(--muted);font-size:15px}
+.hint{margin:20px 0 0;padding:12px 14px;border-radius:10px;background:var(--hint-bg);color:var(--muted);font-size:13px;line-height:1.55}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em;padding:1px 6px;border-radius:6px;background:rgba(127,127,127,.16);color:var(--text)}
+.btn{display:inline-flex;align-items:center;justify-content:center;margin-top:22px;padding:12px 22px;border-radius:10px;background:var(--accent);color:#fff;font-size:15px;font-weight:600;text-decoration:none;transition:background-color .15s ease}
+.btn:hover{background:var(--accent-hover)}
+</style>
+</head>
+<body>
+<main>
+  <div class="badge {{.Status}}" aria-hidden="true">{{if eq .Status "success"}}✓{{else if eq .Status "info"}}i{{else}}!{{end}}</div>
+  <h1>{{.Heading}}</h1>
+  <p>{{.Message}}</p>
+  {{if or .HintBefore .HintCode .HintAfter}}<div class="hint">{{.HintBefore}}{{if .HintCode}}<code>{{.HintCode}}</code>{{end}}{{.HintAfter}}</div>{{end}}
+  {{if and .ActionURL .ActionLabel}}<a class="btn" href="{{.ActionURL}}"{{if .ActionExternal}} target="_blank" rel="noopener noreferrer"{{end}}>{{.ActionLabel}}</a>{{end}}
+</main>
 </body>
 </html>`))
 
@@ -363,17 +402,37 @@ func (s *Server) handleServiceAdmins(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInstallVRCItems(w http.ResponseWriter, r *http.Request) {
 	if s.onboarding == nil || !s.onboarding.IsOAuthConfigured() {
-		writeJSONError(w, http.StatusServiceUnavailable, "oauth_unconfigured", "vrc-items OAuth onboarding is not configured")
+		s.logger.Warn("vrc-items install requested while oauth is unconfigured")
+		s.renderCallbackPage(w, http.StatusServiceUnavailable, callbackPageData{
+			Title:   "準備中です",
+			Status:  "info",
+			Heading: "ただいま招待リンクを準備中です",
+			Message: "しばらく時間をおいてから、もう一度お試しください。",
+		})
 		return
 	}
 	state, err := s.onboarding.SignState()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "state_error", "failed to generate OAuth state")
+		s.logger.Error("failed to sign oauth state", slog.Any("err", err))
+		s.renderCallbackPage(w, http.StatusInternalServerError, callbackPageData{
+			Title:       "エラー",
+			Status:      "error",
+			Heading:     "招待ページを開けませんでした",
+			Message:     "一時的なエラーが発生しました。もう一度お試しください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度試す",
+		})
 		return
 	}
 	authURL, err := s.onboarding.BuildAuthorizeURL(state)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "oauth_unconfigured", err.Error())
+		s.logger.Error("failed to build authorize url", slog.Any("err", err))
+		s.renderCallbackPage(w, http.StatusServiceUnavailable, callbackPageData{
+			Title:   "準備中です",
+			Status:  "info",
+			Heading: "ただいま招待リンクを準備中です",
+			Message: "しばらく時間をおいてから、もう一度お試しください。",
+		})
 		return
 	}
 
@@ -392,19 +451,40 @@ func (s *Server) handleInstallVRCItems(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	if s.onboarding == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "oauth_unconfigured", "onboarding manager not initialized")
+		s.logger.Warn("vrc-items oauth callback hit while onboarding manager is nil")
+		s.renderCallbackPage(w, http.StatusServiceUnavailable, callbackPageData{
+			Title:   "準備中です",
+			Status:  "info",
+			Heading: "ただいま設定サービスを準備中です",
+			Message: "しばらく時間をおいてから、もう一度お試しください。",
+		})
 		return
 	}
 
 	q := r.URL.Query()
 	if errParam := q.Get("error"); errParam != "" {
-		s.renderCallbackHTML(w, http.StatusBadRequest, "招待キャンセル", "連携がキャンセルされました", "Discord の認証画面でキャンセルされました。必要に応じて再度招待リンクからやり直してください。")
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "追加キャンセル",
+			Status:      "info",
+			Heading:     "追加がキャンセルされました",
+			Message:     "Discord の画面でキャンセルされました。また追加したいときは下のボタンからいつでも始められます。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
 		return
 	}
 
 	// Verify optional iss parameter if supplied by authorization server.
 	if iss := strings.TrimSpace(q.Get("iss")); iss != "" && iss != "https://discord.com" && iss != "https://discord.com/api" {
-		s.renderCallbackHTML(w, http.StatusBadRequest, "認証エラー", "不正な issuer です", "Discord 以外からのリダイレクトは拒否されました。")
+		s.logger.Warn("vrc-items oauth callback rejected unexpected iss", slog.String("iss", iss))
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "確認エラー",
+			Status:      "error",
+			Heading:     "リクエストを確認できませんでした",
+			Message:     "安全のため手続きを中断しました。下のボタンからもう一度追加をやり直してください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
 		return
 	}
 
@@ -421,33 +501,141 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 	if cErr != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
-		s.renderCallbackHTML(w, http.StatusBadRequest, "セキュリティ検証失敗", "CSRF 検証に失敗しました", "状態トークンが一致しません。招待リンクからもう一度やり直してください。")
+		s.logger.Warn("vrc-items oauth callback state cookie mismatch", slog.Any("cookie_err", cErr))
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "有効期限切れ",
+			Status:      "error",
+			Heading:     "手続きの有効期限が切れました",
+			Message:     "ページを開き直したか、別のブラウザからアクセスした可能性があります。お手数ですがもう一度お試しください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
 		return
 	}
 	if err := s.onboarding.VerifyState(state); err != nil {
-		s.renderCallbackHTML(w, http.StatusBadRequest, "有効期限切れ", "状態トークンが無効または期限切れです", "もう一度招待リンクを開いてやり直してください。")
+		s.logger.Warn("vrc-items oauth callback invalid state", slog.Any("err", err))
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "有効期限切れ",
+			Status:      "error",
+			Heading:     "手続きの有効期限が切れました",
+			Message:     "少し時間が経ったため、手続きを最初からやり直してください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
 		return
 	}
 
 	code := strings.TrimSpace(q.Get("code"))
 	if code == "" {
-		s.renderCallbackHTML(w, http.StatusBadRequest, "コード欠落", "認可コードが見つかりません", "もう一度招待リンクからやり直してください。")
+		s.logger.Warn("vrc-items oauth callback missing code")
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "確認エラー",
+			Status:      "error",
+			Heading:     "認証情報を確認できませんでした",
+			Message:     "お手数ですが、下のボタンからもう一度追加をやり直してください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
 		return
 	}
 
-	res, err := s.onboarding.HandleOAuthCallback(r.Context(), code)
+	rawGuildID := strings.TrimSpace(q.Get("guild_id"))
+	guildID, gErr := snowflake.Parse(rawGuildID)
+	if rawGuildID == "" || gErr != nil || guildID == 0 {
+		s.logger.Warn("vrc-items oauth callback missing or invalid guild_id", slog.String("guild_id", rawGuildID))
+		s.renderCallbackPage(w, http.StatusBadRequest, callbackPageData{
+			Title:       "確認エラー",
+			Status:      "error",
+			Heading:     "追加先のサーバーを確認できませんでした",
+			Message:     "お手数ですが、下のボタンからもう一度サーバーを選んで追加してください。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度追加する",
+		})
+		return
+	}
+
+	res, err := s.onboarding.HandleOAuthCallback(r.Context(), code, guildID)
 	if err != nil {
-		if errors.Is(err, vrcitems.ErrUnsupportedChannelType) {
-			s.renderCallbackHTML(w, http.StatusBadRequest, "チャンネル種別エラー", "テキストチャンネル以外は選択できません", "Forum / Media / Voice チャンネルは通知先として指定できません。Discord 上のセットアップカードまたは `/setup` からテキスト／アナウンスチャンネルを再選択してください。")
+		if errors.Is(err, vrcitems.ErrGuildManagePermissionRequired) {
+			s.logger.Warn("vrc-items oauth callback rejected non-manager", slog.String("guild_id", guildID.String()), slog.String("user_id", res.InstallerUserID.String()))
+			s.renderCallbackPage(w, http.StatusForbidden, callbackPageData{
+				Title:      "権限が必要です",
+				Status:     "error",
+				Heading:    "このサーバーでの設定権限を確認できませんでした",
+				Message:    "初期設定はサーバーの管理者または「サーバーを管理」権限を持つメンバーが行えます。",
+				HintBefore: "権限をお持ちの方にサーバー内で ",
+				HintCode:   "/setup",
+				HintAfter:  " を実行していただいてください。",
+			})
 			return
 		}
-		s.logger.Error("vrc-items oauth callback failed", slog.Any("err", err))
-		s.renderCallbackHTML(w, http.StatusBadGateway, "登録エラー", "連携処理中にエラーが発生しました", "しばらく待ってからサーバー上で `/setup` を実行してください。")
+		s.logger.Error("vrc-items oauth callback failed", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		s.renderCallbackPage(w, http.StatusBadGateway, callbackPageData{
+			Title:       "設定エラー",
+			Status:      "error",
+			Heading:     "設定の準備中にエラーが発生しました",
+			Message:     "Bot の追加自体は完了している場合があります。少し待ってから Discord で確認してください。",
+			HintBefore:  "案内が届かない場合は、サーバー内で ",
+			HintCode:    "/setup",
+			HintAfter:   " を実行して通知先を設定できます。",
+			ActionURL:   "/install/vrc-items",
+			ActionLabel: "もう一度試す",
+		})
 		return
 	}
 
-	s.renderCallbackHTML(w, http.StatusOK, "登録完了", "vrc-items の登録が完了しました",
-		"通知先チャンネルの登録が完了し、一時 Webhook は自動クリーンアップされました。このページを閉じて Discord へお戻りください（Guild ID: "+res.GuildID.String()+"）。")
+	if res.DMDelivered {
+		actionURL := "https://discord.com/channels/@me"
+		if res.DMChannelID != 0 {
+			actionURL = "https://discord.com/channels/@me/" + res.DMChannelID.String()
+		}
+		s.renderCallbackPage(w, http.StatusOK, callbackPageData{
+			Title:          "追加完了",
+			Status:         "success",
+			Heading:        "vrc-items を追加しました！",
+			Message:        "Discord のダイレクトメッセージ（DM）に初期設定の案内をお送りしました。通知先チャンネルを選んでボタンを押すだけで設定が完了します。",
+			HintBefore:     "DM が見当たらない場合は、サーバー内で ",
+			HintCode:       "/setup",
+			HintAfter:      " を実行しても設定できます。",
+			ActionURL:      actionURL,
+			ActionLabel:    "Discord の DM を開く",
+			ActionExternal: true,
+		})
+		return
+	}
+
+	if res.DMFallbackToGuild && res.FallbackChannelID != 0 {
+		chLabel := "サーバー内のテキストチャンネル"
+		if name := strings.TrimSpace(res.FallbackChannelName); name != "" {
+			chLabel = "サーバー内の #" + name
+		}
+		s.renderCallbackPage(w, http.StatusOK, callbackPageData{
+			Title:          "追加完了",
+			Status:         "success",
+			Heading:        "vrc-items を追加しました！",
+			Message:        "DM の受信設定がオフになっていたため、" + chLabel + " に初期設定メニューをお送りしました。",
+			HintBefore:     "別のチャンネルで設定したい場合は、サーバー内で ",
+			HintCode:       "/setup",
+			HintAfter:      " を実行してください。",
+			ActionURL:      "https://discord.com/channels/" + res.GuildID.String() + "/" + res.FallbackChannelID.String(),
+			ActionLabel:    "Discord でチャンネルを開く",
+			ActionExternal: true,
+		})
+		return
+	}
+
+	s.renderCallbackPage(w, http.StatusOK, callbackPageData{
+		Title:          "追加完了",
+		Status:         "success",
+		Heading:        "vrc-items を追加しました！",
+		Message:        "Discord へ戻り、通知を届けるチャンネルを選んで初期設定を完了してください。",
+		HintBefore:     "サーバー内で ",
+		HintCode:       "/setup",
+		HintAfter:      " を実行すると、設定メニューが表示されます。",
+		ActionURL:      "https://discord.com/channels/" + res.GuildID.String(),
+		ActionLabel:    "Discord でサーバーを開く",
+		ActionExternal: true,
+	})
 }
 
 func (s *Server) authenticateOIDC(w http.ResponseWriter, r *http.Request) (oidc.VerifiedIdentity, bool) {
@@ -470,15 +658,16 @@ func (s *Server) authenticateOIDC(w http.ResponseWriter, r *http.Request) (oidc.
 	return id, true
 }
 
-func (s *Server) renderCallbackHTML(w http.ResponseWriter, status int, title, heading, message string) {
+func (s *Server) renderCallbackPage(w http.ResponseWriter, status int, data callbackPageData) {
+	if data.Status == "" {
+		data.Status = "info"
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = callbackPageTmpl.Execute(w, map[string]string{
-		"Title":   title,
-		"Heading": heading,
-		"Message": message,
-	})
+	_ = callbackPageTmpl.Execute(w, data)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

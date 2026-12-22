@@ -69,16 +69,16 @@ func buildSlashCommandsForSources(sources []vrcitems.ItemSource) []discord.Appli
 		},
 		discord.SlashCommandCreate{
 			Name:        "mode",
-			Description: "サムネイル画像の表示モード（NSFW安全保護）を変更します",
+			Description: "画像の表示方法（安全保護設定）を変更します",
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{
 					Name:        "policy",
-					Description: "表示ポリシー",
+					Description: "表示方法",
 					Required:    true,
 					Choices: []discord.ApplicationCommandOptionChoiceString{
-						{Name: "安全保護（既定: 警戒ワードは非NSFW chで非表示）", Value: vrcitems.ImageModeSafe},
-						{Name: "画像常時表示（NSFWチャンネル推奨）", Value: vrcitems.ImageModeAlways},
-						{Name: "タイトル・リンクのみ（画像非表示）", Value: vrcitems.ImageModeTextOnly},
+						{Name: "安全保護（おすすめ: R-18 等の画像は通常のチャンネルで自動非表示）", Value: vrcitems.ImageModeSafe},
+						{Name: "画像を常に表示（年齢制限チャンネル向け）", Value: vrcitems.ImageModeAlways},
+						{Name: "画像を表示しない（タイトルとリンクのみ）", Value: vrcitems.ImageModeTextOnly},
 					},
 				},
 			},
@@ -203,7 +203,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			b.editDeferred(e, "⛔ 通知設定を変更するには「サーバー管理」権限が必要です。")
 			return
 		}
-		card := vrcitems.BuildSetupCardMessage()
+		card := vrcitems.BuildSetupCardMessageWithOptions(discordx.SelfAvatarURL(e.Client()), "")
 		_, _ = e.Client().Rest.UpdateInteractionResponse(
 			e.ApplicationID(),
 			e.Token(),
@@ -218,11 +218,11 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			return
 		}
 
-		chText := "未設定（`/setup` または招待リンクから設定できます）"
-		modeText := vrcitems.ImageModeSafe
+		chText := "未設定（`/setup` から設定できます）"
+		modeText := vrcitems.FormatImageModeLabel(vrcitems.ImageModeSafe)
 		if subCfg != nil {
 			chText = fmt.Sprintf("<#%s>", subCfg.ChannelID)
-			modeText = subCfg.ImageMode
+			modeText = vrcitems.FormatImageModeLabel(subCfg.ImageMode)
 		}
 		var sourceLines []string
 		for _, src := range b.sources {
@@ -237,10 +237,10 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 					totalItems = formatComma(*state.TotalCount) + " 件"
 				}
 			}
-			sourceLines = append(sourceLines, fmt.Sprintf("- **%s** (`%s`): 最終巡回 %s / 対象 %s", src.DisplayName(), src.ID(), lastCheck, totalItems))
+			sourceLines = append(sourceLines, fmt.Sprintf("- **%s**: 最終巡回 %s / 対象 %s", src.DisplayName(), lastCheck, totalItems))
 		}
 		b.editDeferred(e, fmt.Sprintf(
-			"**通知先チャンネル**: %s\n**画像表示モード**: `%s`\n**監視ソース状態**:\n%s",
+			"**通知先チャンネル**: %s\n**画像表示モード**: %s\n**監視ソース状態**:\n%s",
 			chText, modeText, strings.Join(sourceLines, "\n"),
 		))
 
@@ -329,7 +329,7 @@ func (b *Bot) handleVRCItemsCommand(e *events.ApplicationCommandInteractionCreat
 			b.editDeferred(e, "⚠️ 先に `/setup` で通知チャンネルを登録してください。")
 			return
 		}
-		b.editDeferred(e, fmt.Sprintf("✅ 画像表示モードを `%s` に変更しました。", policy))
+		b.editDeferred(e, fmt.Sprintf("✅ 画像表示モードを「%s」に変更しました。", vrcitems.FormatImageModeLabel(policy)))
 	}
 }
 
@@ -424,7 +424,18 @@ func (b *Bot) profileHandler(deniedMsg string) *guildprofile.Handler {
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
+	if e.GuildID() == nil {
+		if e.Channel().Type() == discord.ChannelTypeDM && vrcitems.IsDMSetupCustomID(e.Data.CustomID()) {
+			b.handleDMSetupComponent(e)
+		}
+		return
+	}
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
+		return
+	}
+	avatarURL := discordx.SelfAvatarURL(e.Client())
+	if btn, ok := e.Data.(discord.ButtonInteractionData); ok && btn.CustomID() == vrcitems.CustomIDWelcomeOpenHelp {
+		_ = e.CreateMessage(discord.NewMessageCreateV2(buildHelpComponents(avatarURL)...).WithEphemeral(true))
 		return
 	}
 	if !hasManageGuild(e.Member()) {
@@ -441,9 +452,15 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	}
 
 	switch d := e.Data.(type) {
+	case discord.ButtonInteractionData:
+		if d.CustomID() == vrcitems.CustomIDWelcomeOpenSetup {
+			card := vrcitems.BuildSetupCardMessageWithOptions(avatarURL, "")
+			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
+		}
+
 	case discord.MenuActionItemInteractionData:
 		if vrcitems.IsCardOpenSetupCustomID(d.CustomID()) {
-			card := vrcitems.BuildSetupCardMessage()
+			card := vrcitems.BuildSetupCardMessageWithOptions(avatarURL, "")
 			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
 		}
 
@@ -481,6 +498,32 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			_, _ = e.Client().Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("❌ 保存に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
 			return
 		}
+
+		inPlaceConfirm := !e.Message.Flags.Has(discord.MessageFlagEphemeral) && e.Channel().ID() == chID
+		if inPlaceConfirm {
+			if b.onboarding != nil {
+				b.onboarding.CancelPendingOnboarding(guildID)
+			}
+			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(vrcitems.BuildInstallConfirmComponents(chID, mode, avatarURL)...),
+			); uErr != nil {
+				b.logger.Warn("failed to update setup card into install confirm", slog.String("guild_id", guildID.String()), slog.Any("err", uErr))
+			}
+			return
+		}
+
+		if existing == nil || existing.ChannelID != chID.String() {
+			if _, postErr := e.Client().Rest.CreateMessage(chID, vrcitems.BuildInstallConfirmMessage(chID, mode, avatarURL), rest.WithCtx(ctx)); postErr != nil {
+				if vrcitems.IsForbiddenDiscordErr(postErr) || vrcitems.IsMissingDiscordTargetErr(postErr) {
+					restoreSubscription(ctx, b.store, guildID.String(), existing)
+					_, _ = e.Client().Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⚠️ 選択したチャンネルにメッセージを送信できませんでした。Bot に「チャンネルを見る」「メッセージを送信」「埋め込みリンク」権限を付与するか、別のチャンネルを選んでください。").WithEphemeral(true))
+					return
+				}
+				b.logger.Warn("failed to post install confirmation card", slog.String("guild_id", guildID.String()), slog.String("channel_id", chID.String()), slog.Any("err", postErr))
+			}
+		}
 		if b.onboarding != nil {
 			b.onboarding.CancelPendingOnboarding(guildID)
 		}
@@ -491,7 +534,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			discord.NewMessageUpdateV2(
 				discord.NewContainer(
 					discord.NewTextDisplay("### ✅ 通知先チャンネルを設定しました"),
-					discord.NewTextDisplay(fmt.Sprintf("通知先: <#%s>\n画像表示モード: `%s`", chID.String(), mode)),
+					discord.NewTextDisplay(fmt.Sprintf("通知先: <#%s>\n画像表示モード: **%s**", chID.String(), vrcitems.FormatImageModeLabel(mode))),
 				).WithAccentColor(0x22C55E),
 			),
 		); uErr != nil {
@@ -516,8 +559,220 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("先に上のメニューから通知先チャンネルを選択してください。").WithEphemeral(true))
 			return
 		}
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(fmt.Sprintf("✅ 画像表示モードを `%s` に設定しました。", policy)).WithEphemeral(true))
+		_ = e.CreateMessage(discord.NewMessageCreate().WithContent(fmt.Sprintf("✅ 画像表示モードを「%s」に設定しました。", vrcitems.FormatImageModeLabel(policy))).WithEphemeral(true))
 	}
+}
+
+type dmSetupRestClient interface {
+	vrcitems.GuildManagerVerifier
+	guildChannelGetter
+	GetGuildChannels(guildID snowflake.ID, opts ...rest.RequestOpt) ([]discord.GuildChannel, error)
+	CreateMessage(channelID snowflake.ID, messageCreate discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error)
+}
+
+func (b *Bot) handleDMSetupComponent(e *events.ComponentInteractionCreate) {
+	if err := e.DeferUpdateMessage(); err != nil {
+		return
+	}
+	action, ok := vrcitems.ParseDMSetupCustomID(e.Data.CustomID())
+	if !ok {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rc := e.Client().Rest
+	guild, err := vrcitems.VerifyGuildManager(ctx, rc, action.GuildID, e.User().ID)
+	if err != nil {
+		if errors.Is(err, vrcitems.ErrGuildManagePermissionRequired) {
+			_, _ = rc.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⛔ このサーバーの通知設定を変更するには「サーバー管理」権限が必要です。").WithEphemeral(true))
+			return
+		}
+		if vrcitems.IsMissingDiscordTargetErr(err) {
+			_, _ = rc.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(
+					discord.NewContainer(
+						discord.NewTextDisplay("### 初期設定を続けられませんでした"),
+						discord.NewTextDisplay("対象のサーバーが見つかりませんでした。Bot がサーバーから削除された可能性があります。"),
+					).WithAccentColor(0xF59E0B),
+				),
+			)
+			return
+		}
+		b.logger.Warn("failed to verify guild manager for dm setup", slog.String("guild_id", action.GuildID.String()), slog.String("user_id", e.User().ID.String()), slog.Any("err", err))
+		_, _ = rc.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⚠️ サーバー情報の確認に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
+		return
+	}
+
+	guildName := ""
+	if guild != nil {
+		guildName = guild.Name
+	}
+	avatarURL := discordx.SelfAvatarURL(e.Client())
+
+	switch action.Kind {
+	case vrcitems.DMSetupActionChannel:
+		d, ok := e.Data.(discord.StringSelectMenuInteractionData)
+		if !ok || len(d.Values) == 0 {
+			return
+		}
+		chID, parseErr := snowflake.Parse(d.Values[0])
+		if parseErr != nil || chID == 0 {
+			return
+		}
+		channels, chErr := rc.GetGuildChannels(action.GuildID, rest.WithCtx(ctx))
+		if chErr != nil {
+			b.logger.Warn("failed to list guild channels for dm setup", slog.String("guild_id", action.GuildID.String()), slog.Any("err", chErr))
+			_, _ = rc.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⚠️ チャンネル一覧の取得に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
+			return
+		}
+		comps := vrcitems.BuildDMSetupCardComponents(vrcitems.DMSetupCardState{
+			GuildID:           action.GuildID,
+			GuildName:         guildName,
+			Channels:          vrcitems.CollectNotificationChannelOptions(channels),
+			SelectedChannelID: chID,
+			ImageMode:         action.ImageMode,
+			Page:              action.Page,
+			AvatarURL:         avatarURL,
+		})
+		_, _ = rc.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdateV2(comps...))
+
+	case vrcitems.DMSetupActionMode:
+		d, ok := e.Data.(discord.StringSelectMenuInteractionData)
+		if !ok || len(d.Values) == 0 {
+			return
+		}
+		mode := d.Values[0]
+		if !vrcitems.IsValidImageMode(mode) {
+			return
+		}
+		channels, chErr := rc.GetGuildChannels(action.GuildID, rest.WithCtx(ctx))
+		if chErr != nil {
+			b.logger.Warn("failed to list guild channels for dm setup mode", slog.String("guild_id", action.GuildID.String()), slog.Any("err", chErr))
+			_, _ = rc.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⚠️ チャンネル一覧の取得に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
+			return
+		}
+		comps := vrcitems.BuildDMSetupCardComponents(vrcitems.DMSetupCardState{
+			GuildID:           action.GuildID,
+			GuildName:         guildName,
+			Channels:          vrcitems.CollectNotificationChannelOptions(channels),
+			SelectedChannelID: action.ChannelID,
+			ImageMode:         mode,
+			Page:              action.Page,
+			AvatarURL:         avatarURL,
+		})
+		_, _ = rc.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdateV2(comps...))
+
+	case vrcitems.DMSetupActionPrev, vrcitems.DMSetupActionNext:
+		channels, chErr := rc.GetGuildChannels(action.GuildID, rest.WithCtx(ctx))
+		if chErr != nil {
+			b.logger.Warn("failed to list guild channels for dm setup pagination", slog.String("guild_id", action.GuildID.String()), slog.Any("err", chErr))
+			_, _ = rc.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("⚠️ チャンネル一覧の取得に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
+			return
+		}
+		comps := vrcitems.BuildDMSetupCardComponents(vrcitems.DMSetupCardState{
+			GuildID:           action.GuildID,
+			GuildName:         guildName,
+			Channels:          vrcitems.CollectNotificationChannelOptions(channels),
+			SelectedChannelID: action.ChannelID,
+			ImageMode:         action.ImageMode,
+			Page:              action.Page,
+			AvatarURL:         avatarURL,
+		})
+		_, _ = rc.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdateV2(comps...))
+
+	case vrcitems.DMSetupActionConfirm:
+		comps, _ := b.confirmDMSetup(ctx, rc, action.GuildID, guildName, action.ChannelID, action.ImageMode, avatarURL)
+		_, _ = rc.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdateV2(comps...))
+	}
+}
+
+func (b *Bot) confirmDMSetup(
+	ctx context.Context,
+	rc dmSetupRestClient,
+	guildID snowflake.ID,
+	guildName string,
+	channelID snowflake.ID,
+	imageMode string,
+	avatarURL string,
+) ([]discord.LayoutComponent, bool) {
+	if !vrcitems.IsValidImageMode(imageMode) {
+		imageMode = vrcitems.ImageModeSafe
+	}
+	renderRetryCard := func(notice string) []discord.LayoutComponent {
+		var opts []vrcitems.DMChannelOption
+		page := 0
+		if channels, err := rc.GetGuildChannels(guildID, rest.WithCtx(ctx)); err == nil {
+			opts = vrcitems.CollectNotificationChannelOptions(channels)
+			for idx, opt := range opts {
+				if opt.ID == channelID {
+					page = idx / 25
+					break
+				}
+			}
+		}
+		return vrcitems.BuildDMSetupCardComponents(vrcitems.DMSetupCardState{
+			GuildID:           guildID,
+			GuildName:         guildName,
+			Channels:          opts,
+			SelectedChannelID: channelID,
+			ImageMode:         imageMode,
+			Page:              page,
+			AvatarURL:         avatarURL,
+			Notice:            notice,
+		})
+	}
+
+	if err := validateGuildNotificationChannel(ctx, rc, guildID, channelID); err != nil {
+		return renderRetryCard(err.Error()), false
+	}
+
+	var existing *store.Subscription
+	sources := b.sourceIDs()
+	if b.store != nil {
+		existing, _ = b.store.GetSubscription(ctx, guildID.String())
+		if existing != nil && len(existing.Sources) > 0 {
+			sources = slices.Clone(existing.Sources)
+		}
+		if _, err := b.store.UpsertSubscription(ctx, store.Subscription{
+			GuildID:   guildID.String(),
+			ChannelID: channelID.String(),
+			Sources:   sources,
+			ImageMode: imageMode,
+		}); err != nil {
+			b.logger.Error("failed to upsert subscription from dm setup", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			return renderRetryCard("❌ 保存に失敗しました。時間をおいて再度お試しください。"), false
+		}
+	}
+
+	notice := ""
+	if _, postErr := rc.CreateMessage(channelID, vrcitems.BuildInstallConfirmMessage(channelID, imageMode, avatarURL), rest.WithCtx(ctx)); postErr != nil {
+		if vrcitems.IsForbiddenDiscordErr(postErr) || vrcitems.IsMissingDiscordTargetErr(postErr) {
+			restoreSubscription(ctx, b.store, guildID.String(), existing)
+			return renderRetryCard("⚠️ 選択したチャンネルにメッセージを送信できませんでした。Bot に「チャンネルを見る」「メッセージを送信」「埋め込みリンク」権限を付与するか、別のチャンネルを選んでください。"), false
+		}
+		b.logger.Warn("failed to post install confirmation card from dm setup", slog.String("guild_id", guildID.String()), slog.String("channel_id", channelID.String()), slog.Any("err", postErr))
+		notice = "※ チャンネルへの完了メッセージ送信に失敗しました。Bot の送信権限をご確認ください。"
+	}
+
+	if b.onboarding != nil {
+		b.onboarding.CancelPendingOnboarding(guildID)
+	}
+	return vrcitems.BuildDMSetupCompleteComponents(guildName, guildID, channelID, imageMode, avatarURL, notice), true
+}
+
+func restoreSubscription(ctx context.Context, st store.VRCItemsStore, guildID string, prev *store.Subscription) {
+	if st == nil {
+		return
+	}
+	if prev == nil {
+		_, _ = st.DeleteSubscriptionByGuild(ctx, guildID)
+		return
+	}
+	_, _ = st.UpsertSubscription(ctx, *prev)
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
@@ -560,7 +815,7 @@ func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
 				discord.NewTextDisplay(
 					"`/setup` 通知チャンネル設定カードを表示（サーバー管理権限が必要）\n"+
 						"`/status` 通知チャンネル・最終巡回時刻・総件数を確認\n"+
-						"`/mode` 非 NSFW チャンネルでの画像安全保護モードを切替\n"+
+						"`/mode` 画像の表示方法（安全保護設定）を変更\n"+
 						"`/check` 手動チェックを実行（3分キャッシュ・サーバー管理権限が必要）\n"+
 						"`/unregister` このサーバーへの通知配信を解除",
 				),
@@ -569,7 +824,7 @@ func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
 				"サーバー設定",
 				discord.NewTextDisplay(
 					"`/profile` このサーバー専用の名前・アイコン・バナー・自己紹介を設定\n"+
-						"※ 専用招待リンクから通知先チャンネルを選ぶだけでコマンド不要で導入できます。",
+						"※ 専用招待リンクから追加すると、DM に初期設定メニューが届きます。後から `/setup` でいつでも変更できます。",
 				),
 			),
 		),
@@ -599,7 +854,7 @@ func validateGuildNotificationChannel(ctx context.Context, rc guildChannelGetter
 		return errors.New("⚠️ 無効なチャンネル指定です。")
 	}
 	if rc == nil {
-		return errors.New("⚠️ Discord REST クライアントが初期化されていません。")
+		return errors.New("⚠️ 一時的なエラーが発生しました。時間をおいて再度お試しください。")
 	}
 	ch, err := rc.GetChannel(chID, rest.WithCtx(ctx))
 	if err != nil {
@@ -610,7 +865,7 @@ func validateGuildNotificationChannel(ctx context.Context, rc guildChannelGetter
 		return errors.New("⚠️ このサーバーに属するチャンネルのみ選択できます。")
 	}
 	if !vrcitems.IsAllowedNotificationChannelType(ch.Type()) {
-		return errors.New("⚠️ テキストチャンネルまたはアナウンスチャンネルのみ選択できます（Forum/Media 等は非対応）。")
+		return errors.New("⚠️ テキストチャンネルまたはアナウンスチャンネルのみ選択できます。")
 	}
 	return nil
 }

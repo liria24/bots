@@ -352,10 +352,8 @@ func (s *Source) EnrichItem(ctx context.Context, item vrcitems.CatalogItem) (vrc
 		if enriched.ShopID == "" && strings.TrimSpace(detail.Shop.Subdomain) != "" {
 			enriched.ShopID = strings.TrimSpace(detail.Shop.Subdomain)
 		}
-		if enriched.ShopAvatarURL == "" {
-			if sa := resolveBoothURLParsed(parsedBase, detail.Shop.ThumbnailURL); isValidHTTPURL(sa) {
-				enriched.ShopAvatarURL = sa
-			}
+		if sa := resolveBoothURLParsed(parsedBase, detail.Shop.ThumbnailURL); isValidHTTPURL(sa) {
+			enriched.ShopAvatarURL = sa
 		}
 	}
 

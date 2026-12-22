@@ -373,7 +373,7 @@ func (b *Broadcaster) resolveChannelNSFW(ctx context.Context, client DiscordMess
 }
 
 func (b *Broadcaster) purgeIfMissingTarget(ctx context.Context, guildID, channelID string, err error) bool {
-	if !isMissingDiscordTargetErr(err) {
+	if !IsMissingDiscordTargetErr(err) {
 		return false
 	}
 	b.logger.Warn("purging missing Discord target (404 / 10003 / 10004)",
@@ -399,7 +399,7 @@ func (b *Broadcaster) clearForbiddenStrike(channelID string) {
 }
 
 func (b *Broadcaster) recordForbiddenStrikeAndMaybePurge(ctx context.Context, guildID, channelID string, err error) bool {
-	if !isForbiddenDiscordErr(err) {
+	if !IsForbiddenDiscordErr(err) {
 		return false
 	}
 	b.strikeMu.Lock()
@@ -437,7 +437,8 @@ func (b *Broadcaster) recordForbiddenStrikeAndMaybePurge(ctx context.Context, gu
 	return true
 }
 
-func isForbiddenDiscordErr(err error) bool {
+// IsForbiddenDiscordErr reports whether err is a Discord HTTP 403 or missing-permission API error.
+func IsForbiddenDiscordErr(err error) bool {
 	var rErr *rest.Error
 	if !errors.As(err, &rErr) {
 		return false
@@ -453,7 +454,8 @@ func isForbiddenDiscordErr(err error) bool {
 	}
 }
 
-func isMissingDiscordTargetErr(err error) bool {
+// IsMissingDiscordTargetErr reports whether err is a Discord HTTP 404, Unknown Channel, or Unknown Guild error.
+func IsMissingDiscordTargetErr(err error) bool {
 	var rErr *rest.Error
 	if !errors.As(err, &rErr) {
 		return false

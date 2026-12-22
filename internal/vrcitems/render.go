@@ -131,8 +131,22 @@ func buildItemCardContainer(
 	compCount := 1 // Container itself
 	textRunes := utf8.RuneCountInString(headerStr)
 
-	sub = append(sub, discord.NewTextDisplay(headerStr))
-	compCount++
+	effectiveMode := cmp.Or(imageMode, ImageModeSafe)
+	shopAvatarURL := strings.TrimSpace(item.ShopAvatarURL)
+	showShopAvatar := isHTTPURL(shopAvatarURL) &&
+		effectiveMode != ImageModeTextOnly &&
+		(channelIsNSFW || effectiveMode == ImageModeAlways || !isCaution)
+
+	if showShopAvatar {
+		thumb := discord.NewThumbnail(shopAvatarURL).
+			WithSize(discord.ThumbnailSizeSmall).
+			WithDescription(clampTextRunes(shop, 100))
+		sub = append(sub, discord.NewSection(discord.NewTextDisplay(headerStr)).WithAccessory(thumb))
+		compCount += 3 // Section + TextDisplay + Thumbnail
+	} else {
+		sub = append(sub, discord.NewTextDisplay(headerStr))
+		compCount++
+	}
 
 	if showImg && len(imgs) > 0 {
 		galleryItems := make([]discord.MediaGalleryItem, 0, len(imgs))
@@ -144,7 +158,7 @@ func buildItemCardContainer(
 		sub = append(sub, discord.NewMediaGallery(galleryItems...))
 		compCount++ // MediaGallery counts as 1 component
 	} else if suppressedReason == "nsfw_caution" {
-		note := "-# ※ 安全保護のため画像を非表示にしています（NSFW チャンネルまたは /mode で変更可）"
+		note := "-# ※ 安全保護のため画像を非表示にしています（年齢制限チャンネルまたは /mode で変更可）"
 		sub = append(sub, discord.NewTextDisplay(note))
 		compCount++
 		textRunes += utf8.RuneCountInString(note)

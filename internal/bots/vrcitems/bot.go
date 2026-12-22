@@ -316,6 +316,9 @@ func (b *Bot) Shutdown(ctx context.Context) error {
 
 func (b *Bot) onReady(e *events.Ready) {
 	b.logger.Info("vrc-items logged in", slog.String("user", e.User.Tag()))
+	if b.onboarding != nil {
+		b.onboarding.SetBotAvatarURL(e.User.EffectiveAvatarURL())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	b.refreshAggregatedPresence(ctx)

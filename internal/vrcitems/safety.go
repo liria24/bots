@@ -60,6 +60,56 @@ func IsValidImageMode(mode string) bool {
 	}
 }
 
+// FormatImageModeLabel returns a natural Japanese short label for an image display mode.
+func FormatImageModeLabel(mode string) string {
+	switch mode {
+	case ImageModeAlways:
+		return "画像を常に表示"
+	case ImageModeTextOnly:
+		return "画像を表示しない"
+	default:
+		return "安全保護"
+	}
+}
+
+// FormatImageModeSummary returns a natural Japanese description for an image display mode.
+func FormatImageModeSummary(mode string) string {
+	switch mode {
+	case ImageModeAlways:
+		return "画像を常に表示（年齢制限チャンネル向け）"
+	case ImageModeTextOnly:
+		return "画像を表示しない（タイトル・リンクのみ）"
+	default:
+		return "安全保護（R-18 等の画像は通常のチャンネルで自動非表示）"
+	}
+}
+
+// EncodeImageModeShort maps an image mode to a compact 1-character code for stateless custom IDs.
+func EncodeImageModeShort(mode string) string {
+	switch mode {
+	case ImageModeAlways:
+		return "a"
+	case ImageModeTextOnly:
+		return "t"
+	default:
+		return "s"
+	}
+}
+
+// DecodeImageModeShort maps a compact 1-character code back to an ImageMode constant.
+func DecodeImageModeShort(code string) (string, bool) {
+	switch code {
+	case "s":
+		return ImageModeSafe, true
+	case "a":
+		return ImageModeAlways, true
+	case "t":
+		return ImageModeTextOnly, true
+	default:
+		return "", false
+	}
+}
+
 var nsfwCautionKeywordsCompact = func() []string {
 	out := make([]string, 0, len(nsfwCautionKeywords))
 	for _, kw := range nsfwCautionKeywords {

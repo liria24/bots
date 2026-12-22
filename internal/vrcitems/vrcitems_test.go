@@ -40,8 +40,12 @@ type fakeDiscordAPI struct {
 	sentMessages    map[snowflake.ID][]discord.MessageCreate
 	channels        map[snowflake.ID]discord.Channel
 	guildChannels   map[snowflake.ID][]discord.GuildChannel
-	deletedWebhooks []string
+	guilds          map[snowflake.ID]*discord.RestGuild
+	members         map[snowflake.ID]*discord.Member
+	oauthUser       *discord.OAuth2User
 	tokenResp       *discord.AccessTokenResponse
+	dmChannelID     snowflake.ID
+	createDMErr     error
 	failChannel404  map[snowflake.ID]bool
 	failChannel403  map[snowflake.ID]bool
 	getChannelCalls atomic.Int32
@@ -52,6 +56,8 @@ func newFakeDiscordAPI() *fakeDiscordAPI {
 		sentMessages:   make(map[snowflake.ID][]discord.MessageCreate),
 		channels:       make(map[snowflake.ID]discord.Channel),
 		guildChannels:  make(map[snowflake.ID][]discord.GuildChannel),
+		guilds:         make(map[snowflake.ID]*discord.RestGuild),
+		members:        make(map[snowflake.ID]*discord.Member),
 		failChannel404: make(map[snowflake.ID]bool),
 		failChannel403: make(map[snowflake.ID]bool),
 	}
@@ -102,14 +108,60 @@ func (f *fakeDiscordAPI) GetGuildChannels(guildID snowflake.ID, _ ...rest.Reques
 }
 
 func (f *fakeDiscordAPI) GetAccessToken(_ snowflake.ID, _ string, _ string, _ string, _ ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.tokenResp, nil
 }
 
-func (f *fakeDiscordAPI) DeleteWebhookWithToken(webhookID snowflake.ID, webhookToken string, _ ...rest.RequestOpt) error {
+func (f *fakeDiscordAPI) GetCurrentUser(_ string, _ ...rest.RequestOpt) (*discord.OAuth2User, error) {
 	f.mu.Lock()
-	f.deletedWebhooks = append(f.deletedWebhooks, fmt.Sprintf("%s:%s", webhookID.String(), webhookToken))
+	defer f.mu.Unlock()
+	if f.oauthUser != nil {
+		return f.oauthUser, nil
+	}
+	return &discord.OAuth2User{User: discord.User{ID: 4242}}, nil
+}
+
+func (f *fakeDiscordAPI) GetGuild(guildID snowflake.ID, _ bool, _ ...rest.RequestOpt) (*discord.RestGuild, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if g, ok := f.guilds[guildID]; ok {
+		return g, nil
+	}
+	return nil, &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusNotFound},
+		Code:     rest.JSONErrorCodeUnknownGuild,
+		Message:  "Unknown Guild",
+	}
+}
+
+func (f *fakeDiscordAPI) GetMember(_ snowflake.ID, userID snowflake.ID, _ ...rest.RequestOpt) (*discord.Member, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.members[userID]; ok {
+		return m, nil
+	}
+	return nil, &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusNotFound},
+		Code:     rest.JSONErrorCodeMissingAccess,
+		Message:  "Unknown Member",
+	}
+}
+
+func (f *fakeDiscordAPI) CreateDMChannel(_ snowflake.ID, _ ...rest.RequestOpt) (*discord.DMChannel, error) {
+	f.mu.Lock()
+	err := f.createDMErr
+	id := f.dmChannelID
 	f.mu.Unlock()
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	if id == 0 {
+		id = 9001
+	}
+	var dm discord.DMChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","type":1}`, id)), &dm)
+	return &dm, nil
 }
 
 func makeTextChannel(id, guildID snowflake.ID, nsfw bool) discord.GuildTextChannel {
@@ -325,7 +377,7 @@ func TestNSFWSafetyAndBlocklistAnd404Purge(t *testing.T) {
 	}
 }
 
-func TestOnboardingPathADeletesTempWebhookAndCancelsDebounce(t *testing.T) {
+func TestOnboardingPathADeliversDMSetupCardAndCancelsDebounce(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -334,115 +386,178 @@ func TestOnboardingPathADeletesTempWebhookAndCancelsDebounce(t *testing.T) {
 	defer st.Close(ctx)
 
 	api := newFakeDiscordAPI()
-	api.channels[555] = makeTextChannel(555, 777, false)
-	api.channels[666] = makeForumChannel(666, 777)
-	api.guildChannels[777] = []discord.GuildChannel{makeTextChannel(555, 777, false)}
-
-	var tok discord.AccessTokenResponse
-	if err := json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}
-	}`), &tok); err != nil {
-		t.Fatalf("unmarshal token: %v", err)
+	ch555 := makeTextChannel(555, 777, false)
+	api.channels[555] = ch555
+	api.guildChannels[777] = []discord.GuildChannel{ch555}
+	api.guilds[777] = &discord.RestGuild{
+		Guild: discord.Guild{
+			ID:              777,
+			Name:            "VRChat テストサーバー",
+			OwnerID:         4242,
+			SystemChannelID: func() *snowflake.ID { id := snowflake.ID(555); return &id }(),
+		},
+		Roles: []discord.Role{
+			{ID: 777, Permissions: discord.PermissionViewChannel},
+			{ID: 1001, Permissions: discord.PermissionManageGuild},
+		},
 	}
-	api.tokenResp = &tok
+	api.oauthUser = &discord.OAuth2User{User: discord.User{ID: 4242, Username: "owner"}}
+	api.dmChannelID = 9001
+	api.tokenResp = &discord.AccessTokenResponse{AccessToken: "ephemeral-access-token"}
 
 	mgr := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil,
 		WithDebounceDelay(80*time.Millisecond),
 	)
 	defer mgr.Shutdown()
 	mgr.SetRestClient(api)
+	mgr.SetBotAvatarURL("https://cdn.discordapp.com/avatars/999/icon.png")
+
+	authURL, err := mgr.BuildAuthorizeURL("state-1")
+	if err != nil {
+		t.Fatalf("BuildAuthorizeURL: %v", err)
+	}
+	if !strings.Contains(authURL, "identify") || strings.Contains(authURL, "webhook.incoming") {
+		t.Fatalf("expected authorize URL to use identify without webhook.incoming, got %s", authURL)
+	}
 
 	// Simulate GUILD_CREATE arriving before OAuth callback.
-	ch555 := snowflake.ID(555)
-	mgr.ScheduleGuildOnboarding(777, &ch555)
+	ch555ID := snowflake.ID(555)
+	mgr.ScheduleGuildOnboarding(777, &ch555ID)
 
-	res, err := mgr.HandleOAuthCallback(ctx, "auth-code-1")
+	res, err := mgr.HandleOAuthCallback(ctx, "auth-code-1", 777)
 	if err != nil {
 		t.Fatalf("HandleOAuthCallback: %v", err)
 	}
-	if !res.TempWebhookCleanedUp {
-		t.Fatal("expected temporary incoming webhook to be deleted immediately")
-	}
-	if len(api.deletedWebhooks) != 1 || api.deletedWebhooks[0] != "888:wh-tok" {
-		t.Fatalf("expected webhook 888 deleted, got %+v", api.deletedWebhooks)
+	if !res.DMDelivered || res.DMChannelID != 9001 || res.DMFallbackToGuild || res.GuildName != "VRChat テストサーバー" {
+		t.Fatalf("unexpected OAuthResult: %+v", res)
 	}
 
-	// Wait past Path B debounce window -> MUST NOT send duplicate setup card.
+	api.mu.Lock()
+	dmMsgs := api.sentMessages[9001]
+	api.mu.Unlock()
+	if len(dmMsgs) != 1 {
+		t.Fatalf("expected 1 DM setup card, got %d", len(dmMsgs))
+	}
+	if !dmMsgs[0].Flags.Has(discord.MessageFlagIsComponentsV2) || dmMsgs[0].Content != "" || len(dmMsgs[0].Embeds) != 0 {
+		t.Fatalf("DM setup card must be pure Components V2: flags=%v", dmMsgs[0].Flags)
+	}
+	if total, overflow := inspectV2MessageComponents(t, dmMsgs[0].Components); total > 40 || overflow > 8 {
+		t.Fatalf("DM setup card exceeds V2 limits: total=%d overflow=%d", total, overflow)
+	}
+
+	// Wait past Path B debounce window -> MUST NOT send duplicate setup card in guild channel.
 	time.Sleep(150 * time.Millisecond)
 	api.mu.Lock()
-	msgs := api.sentMessages[555]
+	guildMsgs := api.sentMessages[555]
 	api.mu.Unlock()
-	if len(msgs) != 1 {
-		t.Fatalf("expected only 1 confirmation message (no duplicate setup card), got %d", len(msgs))
+	if len(guildMsgs) != 0 {
+		t.Fatalf("expected no duplicate fallback setup card in guild channel, got %d", len(guildMsgs))
 	}
 
-	// Forum channel selected via OAuth must be rejected while still cleaning up temporary webhook.
-	var forumTok discord.AccessTokenResponse
-	_ = json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"889","token":"wh-tok2","channel_id":"666","guild_id":"777"}
-	}`), &forumTok)
-	api.tokenResp = &forumTok
-	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-2"); !errors.Is(err, ErrUnsupportedChannelType) {
-		t.Fatalf("expected ErrUnsupportedChannelType for forum channel, got %v", err)
-	}
-	if len(api.deletedWebhooks) != 2 {
-		t.Fatal("expected temporary webhook deleted even when channel type is rejected")
+	// Non-manager user attempting callback with forged guild_id must be rejected.
+	api.oauthUser = &discord.OAuth2User{User: discord.User{ID: 7777, Username: "outsider"}}
+	api.members[7777] = &discord.Member{User: discord.User{ID: 7777}, RoleIDs: nil}
+	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-2", 777); !errors.Is(err, ErrGuildManagePermissionRequired) {
+		t.Fatalf("expected ErrGuildManagePermissionRequired for non-manager, got %v", err)
 	}
 
-	// Channel belonging to a different guild than OAuth webhook guild must be rejected.
-	api.channels[556] = makeTextChannel(556, 8888, false)
-	var mismatchTok discord.AccessTokenResponse
-	_ = json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"890","token":"wh-tok3","channel_id":"556","guild_id":"777"}
-	}`), &mismatchTok)
-	api.tokenResp = &mismatchTok
-	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-3"); !errors.Is(err, ErrChannelGuildMismatch) {
-		t.Fatalf("expected ErrChannelGuildMismatch, got %v", err)
+	// Member with ManageGuild role IS allowed; DM failure falls back to guild text channel.
+	api.oauthUser = &discord.OAuth2User{User: discord.User{ID: 8888, Username: "manager"}}
+	api.members[8888] = &discord.Member{User: discord.User{ID: 8888}, RoleIDs: []snowflake.ID{1001}}
+	api.createDMErr = &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusForbidden},
+		Code:     rest.JSONErrorCodeCannotSendMessagesToThisUser,
+		Message:  "Cannot send messages to this user",
+	}
+	resFallback, err := mgr.HandleOAuthCallback(ctx, "auth-code-3", 777)
+	if err != nil {
+		t.Fatalf("HandleOAuthCallback fallback: %v", err)
+	}
+	if resFallback.DMDelivered || !resFallback.DMFallbackToGuild || resFallback.FallbackChannelID != 555 || resFallback.FallbackChannelName != "updates" {
+		t.Fatalf("expected guild fallback result, got %+v", resFallback)
+	}
+	api.mu.Lock()
+	fallbackMsgs := api.sentMessages[555]
+	api.mu.Unlock()
+	if len(fallbackMsgs) != 1 || !fallbackMsgs[0].Flags.Has(discord.MessageFlagIsComponentsV2) {
+		t.Fatalf("expected 1 V2 fallback setup card in channel 555, got %d", len(fallbackMsgs))
 	}
 
-	// Re-setup via OAuth must preserve existing ImageMode and Sources!
-	if _, err := st.UpsertSubscription(ctx, store.Subscription{
-		GuildID:   "777",
-		ChannelID: "555",
-		Sources:   []string{"booth", "jinxxy"},
-		ImageMode: ImageModeTextOnly,
-	}); err != nil {
-		t.Fatalf("seed subscription: %v", err)
+	// Verify existing subscription pre-selection & pagination on >25 channels.
+	var many []discord.GuildChannel
+	var cat discord.GuildCategoryChannel
+	_ = json.Unmarshal([]byte(`{"id":"100","guild_id":"777","type":4,"name":"お知らせ","position":1}`), &cat)
+	many = append(many, cat)
+	for i := 0; i < 30; i++ {
+		var ch discord.GuildTextChannel
+		_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%d","guild_id":"777","type":0,"name":"ch-%02d","position":%d,"parent_id":"100"}`, 2000+i, i, i)), &ch)
+		many = append(many, ch)
 	}
-	var resetupTok discord.AccessTokenResponse
-	_ = json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"891","token":"wh-tok4","channel_id":"555","guild_id":"777"}
-	}`), &resetupTok)
-	api.tokenResp = &resetupTok
-	if _, err := mgr.HandleOAuthCallback(ctx, "auth-code-4"); err != nil {
-		t.Fatalf("re-setup HandleOAuthCallback: %v", err)
+	var uncat discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(`{"id":"1500","guild_id":"777","type":0,"name":"general","position":0}`), &uncat)
+	many = append(many, uncat)
+
+	sorted := CollectNotificationChannelOptions(many)
+	if len(sorted) != 31 || sorted[0].ID != 1500 || sorted[1].ID != 2000 || sorted[1].CategoryName != "お知らせ" {
+		t.Fatalf("unexpected sorted channel options: len=%d first=%+v second=%+v", len(sorted), sorted[0], sorted[1])
 	}
-	subAfter, err := st.GetSubscription(ctx, "777")
-	if err != nil || subAfter == nil {
-		t.Fatalf("GetSubscription after re-setup: %v", err)
+	dmPaged := BuildDMSetupCardMessage(DMSetupCardState{
+		GuildID:           777,
+		GuildName:         "Large Guild",
+		Channels:          sorted,
+		SelectedChannelID: 2028,
+		ImageMode:         ImageModeTextOnly,
+		Page:              1,
+		AvatarURL:         "https://cdn.discordapp.com/avatars/999/icon.png",
+	})
+	if total, overflow := inspectV2MessageComponents(t, dmPaged.Components); total > 40 || overflow > 8 {
+		t.Fatalf("paged DM card exceeds V2 limits: total=%d overflow=%d", total, overflow)
 	}
-	if subAfter.ImageMode != ImageModeTextOnly || len(subAfter.Sources) != 2 || subAfter.Sources[1] != "jinxxy" {
-		t.Fatalf("expected existing ImageMode & Sources preserved, got %+v", subAfter)
+	for _, cid := range []string{
+		BuildDMChannelSelectCustomID(777, ImageModeSafe, 1),
+		BuildDMModeSelectCustomID(777, 2028, 1),
+		BuildDMPageCustomID(false, 777, 2028, ImageModeAlways, 0),
+		BuildDMPageCustomID(true, 777, 2028, ImageModeTextOnly, 2),
+		BuildDMConfirmCustomID(777, 2028, ImageModeTextOnly),
+	} {
+		if _, ok := ParseDMSetupCustomID(cid); !ok || !IsDMSetupCustomID(cid) {
+			t.Fatalf("ParseDMSetupCustomID failed round-trip for %q", cid)
+		}
+	}
+
+	// Verify BuildInstallConfirmMessage with and without avatar URL, zero dev jargon.
+	for _, av := range []string{"", "https://cdn.discordapp.com/avatars/999/icon.png"} {
+		confirm := BuildInstallConfirmMessage(555, ImageModeSafe, av)
+		if !confirm.Flags.Has(discord.MessageFlagIsComponentsV2) || confirm.Content != "" || len(confirm.Embeds) != 0 {
+			t.Fatalf("install confirm must be pure V2 (avatar=%q)", av)
+		}
+		if total, overflow := inspectV2MessageComponents(t, confirm.Components); total > 40 || overflow > 8 {
+			t.Fatalf("install confirm exceeds V2 limits: total=%d overflow=%d", total, overflow)
+		}
+		rawConfirm, _ := json.Marshal(confirm.Components)
+		sc := string(rawConfirm)
+		for _, forbidden := range []string{"Bot トークン", "画像表示ポリシー", "Webhook", "webhook"} {
+			if strings.Contains(sc, forbidden) {
+				t.Fatalf("install confirm leaked developer term %q: %s", forbidden, sc)
+			}
+		}
+		if av == "" && strings.Contains(sc, `"type":9`) {
+			t.Fatalf("install confirm without avatar must not emit Section: %s", sc)
+		}
+		if av != "" && !strings.Contains(sc, `"type":9`) {
+			t.Fatalf("install confirm with avatar should emit Section: %s", sc)
+		}
+	}
+
+	// Empty channel list must not emit an empty StringSelectMenu.
+	emptyDM := BuildDMSetupCardMessage(DMSetupCardState{
+		GuildID:   777,
+		GuildName: "No Channels Guild",
+		Channels:  nil,
+	})
+	rawEmptyDM, _ := json.Marshal(emptyDM.Components)
+	if strings.Contains(string(rawEmptyDM), `"type":3`) {
+		t.Fatalf("empty channel DM card must not emit StringSelectMenu: %s", string(rawEmptyDM))
 	}
 }
 
@@ -761,19 +876,47 @@ func TestVRCItemsComponentsV2RichCardPolicies(t *testing.T) {
 		t.Fatalf("free card component count exceeds 40: %d", cnt)
 	}
 
-	// Single-image item also renders inside MediaGallery without Section/Thumbnail.
+	// Single-image item also renders inside MediaGallery without Section/Thumbnail when ShopAvatarURL is empty.
 	singleImgItem := freeItem
 	singleImgItem.ImageURLs = nil
 	singleImgItem.ThumbnailURL = "https://img.example/only.jpg"
+	singleImgItem.ShopAvatarURL = ""
 	singleContainer, _, _ := BuildItemCardContainer(src, singleImgItem, false, ImageModeSafe, nil)
 	rawSingle, _ := json.Marshal(singleContainer)
 	sSingle := string(rawSingle)
 	if containsString(sSingle, `"type":9`) || containsString(sSingle, `"type":11`) {
-		t.Fatalf("single-image card must not use top-right Section/Thumbnail: %s", sSingle)
+		t.Fatalf("single-image card without ShopAvatarURL must not use top-right Section/Thumbnail: %s", sSingle)
 	}
 	gotSingle := extractGalleryURLs(t, rawSingle)
 	if len(gotSingle) != 1 || gotSingle[0] != "https://img.example/only.jpg" {
 		t.Fatalf("expected single-image gallery [https://img.example/only.jpg], got %v", gotSingle)
+	}
+
+	// Item WITH ShopAvatarURL renders Section + Small Thumbnail with shop icon while keeping ALL product images in MediaGallery.
+	shopIconItem := freeItem
+	shopIconItem.ShopAvatarURL = "https://img.example/shop-avatar.png"
+	shopContainer, shopCnt, _ := BuildItemCardContainer(src, shopIconItem, false, ImageModeSafe, nil)
+	rawShop, _ := json.Marshal(shopContainer)
+	sShop := string(rawShop)
+	for _, want := range []string{`"type":9`, `"type":11`, `"type":12`, "https://img.example/shop-avatar.png"} {
+		if !containsString(sShop, want) {
+			t.Fatalf("card with ShopAvatarURL missing %s: %s", want, sShop)
+		}
+	}
+	gotShopGallery := extractGalleryURLs(t, rawShop)
+	if len(gotShopGallery) != len(wantGallery) || gotShopGallery[0] != wantGallery[0] {
+		t.Fatalf("expected product gallery preserved with ShopAvatarURL: want %v got %v", wantGallery, gotShopGallery)
+	}
+	if shopCnt > maxV2ComponentsPerMessage {
+		t.Fatalf("card with ShopAvatarURL exceeds 40 components: %d", shopCnt)
+	}
+	// Three full cards WITH ShopAvatarURL in one batch must stay strictly <= 40 components.
+	threeMsgs := BuildItemV2Messages(src, []CatalogItem{shopIconItem, shopIconItem, shopIconItem}, false, ImageModeSafe, nil)
+	if len(threeMsgs) != 1 {
+		t.Fatalf("expected 3 full cards with ShopAvatarURL packed into 1 message, got %d", len(threeMsgs))
+	}
+	if total, overflow := inspectV2MessageComponents(t, threeMsgs[0].Components); total > 40 || overflow > 8 {
+		t.Fatalf("3 cards with ShopAvatarURL exceed V2 limits: total=%d overflow=%d", total, overflow)
 	}
 
 	// Sale item uses sale accent color.
@@ -786,22 +929,22 @@ func TestVRCItemsComponentsV2RichCardPolicies(t *testing.T) {
 		t.Fatalf("expected sale accent color %#x, got %#x", accentColorSale, saleContainer.AccentColor)
 	}
 
-	// NSFW caution item in non-NSFW safe mode suppresses Section/Thumbnail/MediaGallery.
-	cautionItem := freeItem
+	// NSFW caution item in non-NSFW safe mode suppresses Section/Thumbnail/MediaGallery including ShopAvatarURL.
+	cautionItem := shopIconItem
 	cautionItem.IsAdult = true
 	cautionSafeMsgs := BuildItemV2Messages(src, []CatalogItem{cautionItem}, false, ImageModeSafe, nil)
 	rawCautionSafe, _ := json.Marshal(cautionSafeMsgs[0].Components)
 	sc := string(rawCautionSafe)
 	if containsString(sc, `"type":9`) || containsString(sc, `"type":11`) || containsString(sc, `"type":12`) || containsString(sc, "https://img.example/") {
-		t.Fatalf("expected NSFW caution images suppressed in non-NSFW safe mode, got %s", sc)
+		t.Fatalf("expected NSFW caution images and shop avatar suppressed in non-NSFW safe mode, got %s", sc)
 	}
 
-	// text_only mode suppresses all images even for SFW items.
-	textOnlyMsgs := BuildItemV2Messages(src, []CatalogItem{freeItem}, true, ImageModeTextOnly, nil)
+	// text_only mode suppresses all images including ShopAvatarURL even for SFW items.
+	textOnlyMsgs := BuildItemV2Messages(src, []CatalogItem{shopIconItem}, true, ImageModeTextOnly, nil)
 	rawTextOnly, _ := json.Marshal(textOnlyMsgs[0].Components)
 	stOnly := string(rawTextOnly)
-	if containsString(stOnly, `"type":9`) || containsString(stOnly, `"type":11`) || containsString(stOnly, `"type":12`) {
-		t.Fatalf("expected images suppressed in text_only mode, got %s", stOnly)
+	if containsString(stOnly, `"type":9`) || containsString(stOnly, `"type":11`) || containsString(stOnly, `"type":12`) || containsString(stOnly, "shop-avatar.png") {
+		t.Fatalf("expected images and shop avatar suppressed in text_only mode, got %s", stOnly)
 	}
 	if total, overflow := inspectV2MessageComponents(t, textOnlyMsgs[0].Components); total > 40 || overflow > 8 {
 		t.Fatalf("text_only exceeds limits: total=%d overflow=%d", total, overflow)
@@ -1350,7 +1493,10 @@ func TestBroadcasterUpdateChannelNSFWIgnoresUnsubscribedAndClampsMetadata(t *tes
 
 type hookedOnboardingRest struct {
 	getAccessTokenFn func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error)
-	deleteWebhookFn  func(snowflake.ID, string, ...rest.RequestOpt) error
+	getCurrentUserFn func(string, ...rest.RequestOpt) (*discord.OAuth2User, error)
+	getGuildFn       func(snowflake.ID, bool, ...rest.RequestOpt) (*discord.RestGuild, error)
+	getMemberFn      func(snowflake.ID, snowflake.ID, ...rest.RequestOpt) (*discord.Member, error)
+	createDMFn       func(snowflake.ID, ...rest.RequestOpt) (*discord.DMChannel, error)
 	getChannelFn     func(snowflake.ID, ...rest.RequestOpt) (discord.Channel, error)
 	getGuildChannels func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error)
 	createMessageFn  func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error)
@@ -1360,8 +1506,20 @@ func (h *hookedOnboardingRest) GetAccessToken(clientID snowflake.ID, clientSecre
 	return h.getAccessTokenFn(clientID, clientSecret, code, redirectURI, opts...)
 }
 
-func (h *hookedOnboardingRest) DeleteWebhookWithToken(webhookID snowflake.ID, webhookToken string, opts ...rest.RequestOpt) error {
-	return h.deleteWebhookFn(webhookID, webhookToken, opts...)
+func (h *hookedOnboardingRest) GetCurrentUser(bearerToken string, opts ...rest.RequestOpt) (*discord.OAuth2User, error) {
+	return h.getCurrentUserFn(bearerToken, opts...)
+}
+
+func (h *hookedOnboardingRest) GetGuild(guildID snowflake.ID, withCounts bool, opts ...rest.RequestOpt) (*discord.RestGuild, error) {
+	return h.getGuildFn(guildID, withCounts, opts...)
+}
+
+func (h *hookedOnboardingRest) GetMember(guildID, userID snowflake.ID, opts ...rest.RequestOpt) (*discord.Member, error) {
+	return h.getMemberFn(guildID, userID, opts...)
+}
+
+func (h *hookedOnboardingRest) CreateDMChannel(userID snowflake.ID, opts ...rest.RequestOpt) (*discord.DMChannel, error) {
+	return h.createDMFn(userID, opts...)
 }
 
 func (h *hookedOnboardingRest) GetChannel(channelID snowflake.ID, opts ...rest.RequestOpt) (discord.Channel, error) {
@@ -1376,7 +1534,7 @@ func (h *hookedOnboardingRest) CreateMessage(channelID snowflake.ID, msg discord
 	return h.createMessageFn(channelID, msg, opts...)
 }
 
-func TestOnboardingOAuthCallbackParallelizesAndDetachesNotifications(t *testing.T) {
+func TestOnboardingOAuthCallbackParallelizesDiscordLookups(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1384,171 +1542,71 @@ func TestOnboardingOAuthCallbackParallelizesAndDetachesNotifications(t *testing.
 	}
 	defer st.Close(ctx)
 
-	var textTok discord.AccessTokenResponse
-	if err := json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}
-	}`), &textTok); err != nil {
-		t.Fatalf("unmarshal text token: %v", err)
-	}
-
-	deleteStarted := make(chan struct{})
-	getChannelStarted := make(chan struct{})
-	confirmStarted := make(chan struct{})
-	releaseConfirm := make(chan struct{})
-	var webhookDeleted, confirmDone atomic.Bool
+	userStarted := make(chan struct{})
+	guildStarted := make(chan struct{})
+	channelsStarted := make(chan struct{})
+	var dmSent atomic.Bool
 
 	rc := &hookedOnboardingRest{
 		getAccessTokenFn: func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
-			return &textTok, nil
+			return &discord.AccessTokenResponse{AccessToken: "at"}, nil
 		},
-		deleteWebhookFn: func(snowflake.ID, string, ...rest.RequestOpt) error {
-			close(deleteStarted)
+		getCurrentUserFn: func(string, ...rest.RequestOpt) (*discord.OAuth2User, error) {
+			close(userStarted)
 			select {
-			case <-getChannelStarted:
+			case <-guildStarted:
 			case <-time.After(2 * time.Second):
-				return errors.New("DeleteWebhookWithToken did not overlap with GetChannel")
+				return nil, errors.New("GetCurrentUser did not overlap with GetGuild")
 			}
-			webhookDeleted.Store(true)
-			return nil
+			select {
+			case <-channelsStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("GetCurrentUser did not overlap with GetGuildChannels")
+			}
+			return &discord.OAuth2User{User: discord.User{ID: 4242}}, nil
 		},
-		getChannelFn: func(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
-			close(getChannelStarted)
+		getGuildFn: func(guildID snowflake.ID, _ bool, _ ...rest.RequestOpt) (*discord.RestGuild, error) {
+			close(guildStarted)
 			select {
-			case <-deleteStarted:
+			case <-userStarted:
 			case <-time.After(2 * time.Second):
-				return nil, errors.New("GetChannel did not overlap with DeleteWebhookWithToken")
+				return nil, errors.New("GetGuild did not overlap with GetCurrentUser")
 			}
-			return makeTextChannel(id, 777, false), nil
+			return &discord.RestGuild{Guild: discord.Guild{ID: guildID, Name: "Parallel Guild", OwnerID: 4242}}, nil
+		},
+		getMemberFn: func(snowflake.ID, snowflake.ID, ...rest.RequestOpt) (*discord.Member, error) {
+			return nil, errors.New("unexpected GetMember call for guild owner")
 		},
 		getGuildChannels: func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error) {
-			return nil, nil
+			close(channelsStarted)
+			select {
+			case <-userStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("GetGuildChannels did not overlap with GetCurrentUser")
+			}
+			return []discord.GuildChannel{makeTextChannel(555, 777, false)}, nil
+		},
+		createDMFn: func(snowflake.ID, ...rest.RequestOpt) (*discord.DMChannel, error) {
+			var dm discord.DMChannel
+			_ = json.Unmarshal([]byte(`{"id":"9001","type":1}`), &dm)
+			return &dm, nil
 		},
 		createMessageFn: func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error) {
-			close(confirmStarted)
-			<-releaseConfirm
-			confirmDone.Store(true)
+			dmSent.Store(true)
 			return &discord.Message{}, nil
 		},
 	}
 
 	mgr := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil)
+	defer mgr.Shutdown()
 	mgr.SetRestClient(rc)
 
-	reqCtx, reqCancel := context.WithCancel(ctx)
-	res, err := mgr.HandleOAuthCallback(reqCtx, "auth-code-parallel")
+	res, err := mgr.HandleOAuthCallback(ctx, "auth-code-parallel", 777)
 	if err != nil {
 		t.Fatalf("HandleOAuthCallback failed: %v", err)
 	}
-	if !res.TempWebhookCleanedUp || !webhookDeleted.Load() {
-		t.Fatal("expected temporary webhook deleted before HandleOAuthCallback returned")
-	}
-	sub, err := st.GetSubscription(ctx, "777")
-	if err != nil || sub == nil || sub.ChannelID != "555" {
-		t.Fatalf("expected subscription persisted before HandleOAuthCallback returned, got sub=%+v err=%v", sub, err)
-	}
-
-	// Cancelling the request context immediately after callback return must not abort confirmation delivery.
-	reqCancel()
-
-	select {
-	case <-confirmStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("confirmation CreateMessage did not start")
-	}
-	if confirmDone.Load() {
-		t.Fatal("confirmation CreateMessage finished before release")
-	}
-
-	shutdownDone := make(chan struct{})
-	go func() {
-		mgr.Shutdown()
-		close(shutdownDone)
-	}()
-
-	select {
-	case <-shutdownDone:
-		t.Fatal("Shutdown returned before in-flight confirmation CreateMessage completed")
-	case <-time.After(30 * time.Millisecond):
-	}
-
-	close(releaseConfirm)
-	select {
-	case <-shutdownDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Shutdown timed out waiting for confirmation CreateMessage")
-	}
-	if !confirmDone.Load() {
-		t.Fatal("expected confirmation CreateMessage to complete before Shutdown returned")
-	}
-
-	// Unsupported channel (forum) must also delete the temp webhook before returning and detach fallback card delivery.
-	var forumTok discord.AccessTokenResponse
-	if err := json.Unmarshal([]byte(`{
-		"access_token":"at",
-		"token_type":"Bearer",
-		"expires_in":3600,
-		"refresh_token":"rt",
-		"scope":"bot applications.commands webhook.incoming",
-		"webhook":{"id":"889","token":"wh-tok2","channel_id":"666","guild_id":"777"}
-	}`), &forumTok); err != nil {
-		t.Fatalf("unmarshal forum token: %v", err)
-	}
-
-	fallbackStarted := make(chan struct{})
-	releaseFallback := make(chan struct{})
-	var forumWebhookDeleted, fallbackSent atomic.Bool
-
-	rcForum := &hookedOnboardingRest{
-		getAccessTokenFn: func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
-			return &forumTok, nil
-		},
-		deleteWebhookFn: func(snowflake.ID, string, ...rest.RequestOpt) error {
-			forumWebhookDeleted.Store(true)
-			return nil
-		},
-		getChannelFn: func(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
-			return makeForumChannel(id, 777), nil
-		},
-		getGuildChannels: func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error) {
-			close(fallbackStarted)
-			<-releaseFallback
-			return []discord.GuildChannel{makeTextChannel(555, 777, false)}, nil
-		},
-		createMessageFn: func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error) {
-			fallbackSent.Store(true)
-			return &discord.Message{}, nil
-		},
-	}
-
-	mgr2 := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil)
-	mgr2.SetRestClient(rcForum)
-
-	forumRes, err := mgr2.HandleOAuthCallback(ctx, "auth-code-forum")
-	if !errors.Is(err, ErrUnsupportedChannelType) {
-		t.Fatalf("expected ErrUnsupportedChannelType, got %v", err)
-	}
-	if !forumRes.TempWebhookCleanedUp || !forumRes.ChannelRejected || !forumWebhookDeleted.Load() {
-		t.Fatalf("expected temp webhook deleted and channel rejected, got res=%+v deleted=%v", forumRes, forumWebhookDeleted.Load())
-	}
-
-	select {
-	case <-fallbackStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("fallback setup card task did not start")
-	}
-	if fallbackSent.Load() {
-		t.Fatal("fallback setup card was sent before GetGuildChannels was released")
-	}
-
-	close(releaseFallback)
-	mgr2.Shutdown()
-	if !fallbackSent.Load() {
-		t.Fatal("expected fallback setup card to complete before Shutdown returned")
+	if !res.DMDelivered || res.DMChannelID != 9001 || !dmSent.Load() {
+		t.Fatalf("expected DM delivered synchronously after parallel lookups, got res=%+v dmSent=%v", res, dmSent.Load())
 	}
 }
 
