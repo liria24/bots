@@ -1,0 +1,6 @@
+# Enforce LF line endings across all platforms (including Windows with core.autocrlf=true)
+* text=auto eol=lf
+
+# Keep Windows batch scripts as CRLF if ever added
+*.bat text eol=crlf
+*.cmd text eol=crlf
