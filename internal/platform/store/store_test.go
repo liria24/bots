@@ -52,14 +52,12 @@ func TestConcurrentReadWriteNoBusyError(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
 
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			for i := 0; i < 20; i++ {
+	for w := range 4 {
+		wg.Go(func() {
+			for i := range 20 {
 				if _, err := s.SaveBotStatus(ctx, BotStatusEntry{
 					BotName:      "liria",
-					Message:      fmt.Sprintf("w%d-%d", worker, i),
+					Message:      fmt.Sprintf("w%d-%d", w, i),
 					ActivityType: 0,
 					SetBy:        "owner",
 				}); err != nil {
@@ -67,20 +65,18 @@ func TestConcurrentReadWriteNoBusyError(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 
-	for r := 0; r < 6; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 30; i++ {
+	for range 6 {
+		wg.Go(func() {
+			for range 30 {
 				if _, err := s.ListBotStatuses(ctx, "liria", 5); err != nil {
 					errs <- err
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -653,57 +649,6 @@ func TestTTSAudioCacheWindowLRUAndDecayedLFU(t *testing.T) {
 	}
 	if hit, err := s.GetAudioCache(ctx, "k1", tDecay.Add(2*time.Minute)); err != nil || hit != nil {
 		t.Fatalf("expected decayed old k1 evicted after 28 days, got %+v err=%v", hit, err)
-	}
-}
-
-func TestTTSDictionaryCRUD(t *testing.T) {
-	s := openTestStore(t)
-	ctx := context.Background()
-
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   "w",
-		Reading:   "わら",
-		IsRegex:   false,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert literal short: %v", err)
-	}
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   "VRChat",
-		Reading:   "ブイアールチャット",
-		IsRegex:   false,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert literal long: %v", err)
-	}
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   `(?i)ww+`,
-		Reading:   "わらわら",
-		IsRegex:   true,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert regex: %v", err)
-	}
-
-	cnt, err := s.CountTTSDictionary(ctx, "g1")
-	if err != nil || cnt != 3 {
-		t.Fatalf("expected count 3, got %d err=%v", cnt, err)
-	}
-	list, err := s.ListTTSDictionary(ctx, "g1")
-	if err != nil || len(list) != 3 {
-		t.Fatalf("expected 3 entries, got %+v err=%v", list, err)
-	}
-	// Literals ordered longest-first, then regex.
-	if list[0].Pattern != "VRChat" || list[1].Pattern != "w" || !list[2].IsRegex {
-		t.Fatalf("unexpected ordering: %+v", list)
-	}
-
-	deleted, err := s.DeleteTTSDictionaryEntry(ctx, "g1", "w")
-	if err != nil || !deleted {
-		t.Fatalf("expected deleted=true, got %v err=%v", deleted, err)
 	}
 }
 

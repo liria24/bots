@@ -2,6 +2,7 @@ package speech
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -57,9 +58,10 @@ type reliableVoiceGateway struct {
 	stateMu sync.Mutex
 	state   voice.State
 
-	seqMu sync.Mutex
-	ssrc  uint32
-	seq   int
+	seqMu               sync.Mutex
+	ssrc                uint32
+	seq                 int
+	daveProtocolVersion atomic.Int32
 
 	connMu   sync.Mutex
 	conn     *websocket.Conn
@@ -92,7 +94,7 @@ func newReliableVoiceGateway(
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	return &reliableVoiceGateway{
+	gw := &reliableVoiceGateway{
 		logger:               logger.With(slog.String("component", "reliable-voice-gateway")),
 		daveSession:          daveSession,
 		eventHandlerFunc:     eventHandlerFunc,
@@ -106,6 +108,12 @@ func newReliableVoiceGateway(
 		lifetimeCtx:          ctx,
 		lifetimeCancel:       cancel,
 	}
+	gw.daveProtocolVersion.Store(-1)
+	return gw
+}
+
+func (g *reliableVoiceGateway) DaveProtocolVersion() int {
+	return int(g.daveProtocolVersion.Load())
 }
 
 func (g *reliableVoiceGateway) SSRC() uint32 {
@@ -143,6 +151,7 @@ func (g *reliableVoiceGateway) resetSeqSSRC() {
 	g.ssrc = 0
 	g.seq = -1
 	g.seqMu.Unlock()
+	g.daveProtocolVersion.Store(-1)
 }
 
 func (g *reliableVoiceGateway) getState() voice.State {
@@ -224,10 +233,7 @@ func (g *reliableVoiceGateway) open(ctx context.Context, state voice.State) erro
 	g.setStateAndMaybeResetResume(state)
 	g.setStatus(voice.StatusConnecting)
 
-	scheme := g.scheme
-	if scheme == "" {
-		scheme = "wss"
-	}
+	scheme := cmp.Or(g.scheme, "wss")
 	dialer := g.dialer
 	if dialer == nil {
 		dialer = websocket.DefaultDialer
@@ -729,6 +735,7 @@ func (g *reliableVoiceGateway) listen(conn *websocket.Conn, ready func(error)) {
 
 		case voice.OpcodeSessionDescription:
 			if d, ok := msg.D.(voice.GatewayMessageDataSessionDescription); ok {
+				g.daveProtocolVersion.Store(int32(d.DaveProtocolVersion))
 				// Let conn.handleMessage run SetSecretKey BEFORE DAVE().Ready() flips true (DAVE v0 safety).
 				if g.eventHandlerFunc != nil {
 					g.eventHandlerFunc(g, msg.Op, msg.Seq, msg.D)
@@ -752,8 +759,13 @@ func (g *reliableVoiceGateway) listen(conn *websocket.Conn, ready func(error)) {
 			}
 
 		case voice.OpcodeDavePrepareTransition:
-			if d, ok := msg.D.(voice.GatewayMessageDataDaveProtocolPrepareTransition); ok && g.daveSession != nil {
-				g.daveSession.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+			if d, ok := msg.D.(voice.GatewayMessageDataDaveProtocolPrepareTransition); ok {
+				if d.ProtocolVersion == 0 {
+					g.daveProtocolVersion.Store(0)
+				}
+				if g.daveSession != nil {
+					g.daveSession.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+				}
 			}
 
 		case voice.OpcodeDaveExecuteTransition:
@@ -762,8 +774,11 @@ func (g *reliableVoiceGateway) listen(conn *websocket.Conn, ready func(error)) {
 			}
 
 		case voice.OpcodeDavePrepareEpoch:
-			if d, ok := msg.D.(voice.GatewayMessageDataDaveProtocolPrepareEpoch); ok && g.daveSession != nil {
-				g.daveSession.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+			if d, ok := msg.D.(voice.GatewayMessageDataDaveProtocolPrepareEpoch); ok {
+				g.daveProtocolVersion.Store(int32(d.ProtocolVersion))
+				if g.daveSession != nil {
+					g.daveSession.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+				}
 			}
 
 		case voice.OpcodeDaveMLSExternalSenderPackage:

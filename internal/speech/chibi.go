@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,22 +81,10 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	modelsDir := strings.TrimSpace(cfg.ModelsDir)
-	if modelsDir == "" {
-		modelsDir = DefaultChibiModelsDir
-	}
-	ttsFile := strings.TrimSpace(cfg.TTSModelFile)
-	if ttsFile == "" {
-		ttsFile = DefaultChibiTTSFile
-	}
-	yomiFile := strings.TrimSpace(cfg.YomiModelFile)
-	if yomiFile == "" {
-		yomiFile = DefaultChibiYomiFile
-	}
-	wordsFile := strings.TrimSpace(cfg.WordsFile)
-	if wordsFile == "" {
-		wordsFile = DefaultChibiWordsFile
-	}
+	modelsDir := cmp.Or(strings.TrimSpace(cfg.ModelsDir), DefaultChibiModelsDir)
+	ttsFile := cmp.Or(strings.TrimSpace(cfg.TTSModelFile), DefaultChibiTTSFile)
+	yomiFile := cmp.Or(strings.TrimSpace(cfg.YomiModelFile), DefaultChibiYomiFile)
+	wordsFile := cmp.Or(strings.TrimSpace(cfg.WordsFile), DefaultChibiWordsFile)
 	idleTTL := cfg.IdleTTL
 	if idleTTL <= 0 {
 		idleTTL = DefaultChibiIdleTTL
@@ -538,6 +527,26 @@ func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
 	}
 	return false
 }
+
+// ScheduleIdleStop implements IdleManagedProvider.
+func (p *ChibiProvider) ScheduleIdleStop(_ context.Context) {
+	p.ScheduleUnload()
+}
+
+// CancelIdleStop implements IdleManagedProvider.
+func (p *ChibiProvider) CancelIdleStop() {
+	p.CancelScheduledUnload()
+}
+
+// TryEvictIfIdleFor implements EvictableEngine without waking unloaded models.
+func (p *ChibiProvider) TryEvictIfIdleFor(_ context.Context, minIdle time.Duration) bool {
+	return p.TryUnloadIfIdleFor(minIdle)
+}
+
+var (
+	_ IdleManagedProvider = (*ChibiProvider)(nil)
+	_ EvictableEngine     = (*ChibiProvider)(nil)
+)
 
 // Close marks the provider closed, unmaps any loaded models (or defers until in-flight calls finish),
 // and closes its OpusEncoder if owned by this provider.

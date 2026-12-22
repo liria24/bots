@@ -285,7 +285,7 @@ func truncateRunes(s string, maxRunes int) string {
 
 // DictCache caches compiled per-guild DictRules in memory and invalidates on edits.
 type DictCache struct {
-	store  *store.Store
+	store  store.TTSConfigStore
 	logger *slog.Logger
 
 	mu      sync.RWMutex
@@ -294,7 +294,7 @@ type DictCache struct {
 }
 
 // NewDictCache creates a DictCache backed by st.
-func NewDictCache(st *store.Store, logger *slog.Logger) *DictCache {
+func NewDictCache(st store.TTSConfigStore, logger *slog.Logger) *DictCache {
 	if logger == nil {
 		logger = slog.Default()
 	}

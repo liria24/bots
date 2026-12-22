@@ -3,12 +3,9 @@ package speech
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -262,10 +259,12 @@ type TelemetryResponse struct {
 
 // TelemetryCollectorConfig configures TelemetryCollector.
 type TelemetryCollectorConfig struct {
-	Store               *store.Store
+	Store               store.TelemetryStore
 	Residency           *ResidencyController
 	VoicevoxSupervisor  *VoicevoxSupervisor
 	OpenJTalkSupervisor *OpenJTalkSupervisor
+	VoicevoxMetrics     ProcessMetricsSource
+	OpenJTalkMetrics    ProcessMetricsSource
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	SampleInterval      time.Duration
@@ -277,10 +276,10 @@ type TelemetryCollectorConfig struct {
 // TelemetryCollector tracks lock-free per-provider TTS metrics, samples RSS strictly without
 // waking sleeping subprocesses, flushes active hourly rollups to SQLite, and emits silent-when-idle logs.
 type TelemetryCollector struct {
-	store          *store.Store
+	store          store.TelemetryStore
 	residency      *ResidencyController
-	vvSup          *VoicevoxSupervisor
-	ojtSup         *OpenJTalkSupervisor
+	vvMetrics      ProcessMetricsSource
+	ojtMetrics     ProcessMetricsSource
 	logger         *slog.Logger
 	nowFn          func() time.Time
 	sampleInterval time.Duration
@@ -343,11 +342,20 @@ func NewTelemetryCollector(cfg TelemetryCollectorConfig) *TelemetryCollector {
 		providers[name] = &providerCounters{}
 	}
 
+	vvMetrics := cfg.VoicevoxMetrics
+	if vvMetrics == nil && cfg.VoicevoxSupervisor != nil {
+		vvMetrics = cfg.VoicevoxSupervisor
+	}
+	ojtMetrics := cfg.OpenJTalkMetrics
+	if ojtMetrics == nil && cfg.OpenJTalkSupervisor != nil {
+		ojtMetrics = cfg.OpenJTalkSupervisor
+	}
+
 	c := &TelemetryCollector{
 		store:          cfg.Store,
 		residency:      cfg.Residency,
-		vvSup:          cfg.VoicevoxSupervisor,
-		ojtSup:         cfg.OpenJTalkSupervisor,
+		vvMetrics:      vvMetrics,
+		ojtMetrics:     ojtMetrics,
 		logger:         logger.With(slog.String("component", "tts-telemetry")),
 		nowFn:          nowFn,
 		sampleInterval: sampleInterval,
@@ -452,66 +460,45 @@ func (c *TelemetryCollector) SampleOnce(ctx context.Context) {
 		updateAtomicMaxFloat64(&c.peakParentRSS, parentRSS)
 	}
 
-	if c.vvSup != nil && c.vvSup.IsRunning() {
-		pid := c.vvSup.PID()
-		var childRSS float64
-		if pid > 0 {
-			if r, err := c.readRSS(pid); err == nil && r > 0 {
-				childRSS = r
-			}
-		}
-
-		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://unix/v1/status", nil)
-		if err == nil {
-			resp, doErr := c.vvSup.HTTPClient().Do(req)
-			if doErr == nil {
-				if resp.StatusCode == http.StatusOK {
-					var st vvStatusTelemetry
-					if decErr := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&st); decErr == nil {
-						if childRSS <= 0 && st.RSSMB > 0 {
-							childRSS = st.RSSMB
-						}
-						c.liveVVSlots.Store(int64(st.LoadedSlots))
-						c.sampleMu.Lock()
-						if pid != c.lastVVPID || st.Evictions < c.lastVVEvictions {
-							c.lastVVPID = pid
-							c.lastVVEvictions = st.Evictions
-						} else if delta := st.Evictions - c.lastVVEvictions; delta > 0 {
-							c.windowEvictions.Add(int64(delta))
-							c.lastVVEvictions = st.Evictions
-						}
-						c.sampleMu.Unlock()
-					}
+	if c.vvMetrics != nil {
+		m := c.vvMetrics.RuntimeMetrics(ctx, c.readRSS)
+		if m.Running {
+			if m.HasEvictions {
+				c.liveVVSlots.Store(int64(m.LoadedSlots))
+				c.sampleMu.Lock()
+				if m.PID != c.lastVVPID || m.Evictions < c.lastVVEvictions {
+					c.lastVVPID = m.PID
+					c.lastVVEvictions = m.Evictions
+				} else if delta := m.Evictions - c.lastVVEvictions; delta > 0 {
+					c.windowEvictions.Add(int64(delta))
+					c.lastVVEvictions = m.Evictions
 				}
-				drainAndCloseBody(resp.Body)
+				c.sampleMu.Unlock()
 			}
+			if m.RSSMB > 0 {
+				c.liveVoicevoxRSS.Store(math.Float64bits(m.RSSMB))
+				updateAtomicMaxFloat64(&c.peakVoicevoxRSS, m.RSSMB)
+			}
+		} else {
+			c.liveVoicevoxRSS.Store(0)
+			c.liveVVSlots.Store(0)
+			c.sampleMu.Lock()
+			c.lastVVPID = 0
+			c.lastVVEvictions = 0
+			c.sampleMu.Unlock()
 		}
-		cancel()
-
-		if childRSS > 0 {
-			c.liveVoicevoxRSS.Store(math.Float64bits(childRSS))
-			updateAtomicMaxFloat64(&c.peakVoicevoxRSS, childRSS)
-		}
-	} else {
-		c.liveVoicevoxRSS.Store(0)
-		c.liveVVSlots.Store(0)
-		c.sampleMu.Lock()
-		c.lastVVPID = 0
-		c.lastVVEvictions = 0
-		c.sampleMu.Unlock()
 	}
 
-	if c.ojtSup != nil && c.ojtSup.IsRunning() {
-		pid := c.ojtSup.PID()
-		if pid > 0 {
-			if r, err := c.readRSS(pid); err == nil && r > 0 {
-				c.liveOJTRSS.Store(math.Float64bits(r))
-				updateAtomicMaxFloat64(&c.peakOJTRSS, r)
+	if c.ojtMetrics != nil {
+		m := c.ojtMetrics.RuntimeMetrics(ctx, c.readRSS)
+		if m.Running {
+			if m.RSSMB > 0 {
+				c.liveOJTRSS.Store(math.Float64bits(m.RSSMB))
+				updateAtomicMaxFloat64(&c.peakOJTRSS, m.RSSMB)
 			}
+		} else {
+			c.liveOJTRSS.Store(0)
 		}
-	} else {
-		c.liveOJTRSS.Store(0)
 	}
 }
 
@@ -691,8 +678,8 @@ func (c *TelemetryCollector) Snapshot(ctx context.Context) (TelemetryResponse, e
 		resSnap = ResidencySnapshot{Tier: TierSleep.String()}
 	}
 
-	vvRunning := c.vvSup != nil && c.vvSup.IsRunning()
-	ojtRunning := c.ojtSup != nil && c.ojtSup.IsRunning()
+	vvRunning := c.vvMetrics != nil && c.vvMetrics.IsRunning()
+	ojtRunning := c.ojtMetrics != nil && c.ojtMetrics.IsRunning()
 	runtimeSnap := TelemetryRuntimeSnapshot{
 		Residency:          resSnap,
 		ParentRSSMB:        round1(math.Float64frombits(c.liveParentRSS.Load())),

@@ -80,21 +80,17 @@ func (s *Store) QueryTTSTelemetryRollup(ctx context.Context, since time.Time) ([
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []TTSTelemetryRollupRow
-	for rows.Next() {
+	return collectRows(rows, func(rs *sql.Rows) (TTSTelemetryRollupRow, error) {
 		var r TTSTelemetryRollupRow
-		if err := rows.Scan(
+		if err := rs.Scan(
 			&r.WindowStart, &r.WindowSeconds, &r.Provider, &r.Requests, &r.CacheHits, &r.Errors,
 			&r.SynthMsSum, &r.AudioMsSum, &r.LoadMsSum, &r.VVMLoads, &r.VVMEvictions,
 			&r.P50Ms, &r.P95Ms, &r.PeakActiveVCs, &r.PeakParentRSSMB, &r.PeakVoicevoxRSSMB, &r.PeakOJTRSSMB,
 		); err != nil {
-			return nil, err
+			return TTSTelemetryRollupRow{}, err
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		return r, nil
+	})
 }
 
 // PruneTTSTelemetryRollup deletes telemetry rollup rows older than cutoff.

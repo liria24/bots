@@ -8,14 +8,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform/authz"
+	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
@@ -55,9 +55,9 @@ func buildTelemetryCommand() discord.SlashCommandCreate {
 				Description: "表示する集計期間（既定: 現在ウィンドウ）",
 				Required:    false,
 				Choices: []discord.ApplicationCommandOptionChoiceString{
-					{Name: "現在ウィンドウ", Value: telemetryWindowCurrent},
-					{Name: "過去24時間", Value: telemetryWindow24h},
-					{Name: "過去7日間", Value: telemetryWindow7d},
+					{Name: "現在ウィンドウ", Value: ttsui.TelemetryWindowCurrent},
+					{Name: "過去24時間", Value: ttsui.TelemetryWindow24h},
+					{Name: "過去7日間", Value: ttsui.TelemetryWindow7d},
 				},
 			},
 		},
@@ -258,18 +258,23 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	case "telemetry":
 		b.handleTelemetryCommand(e, data)
 	case "help":
-		_ = e.CreateMessage(buildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
+		_ = e.CreateMessage(ttsui.BuildHelpMessage(botAvatarURL(e.Client()), b.isOwner(e.User().ID)))
 	}
 }
 
+func (b *Bot) profileHandler() *guildprofile.Handler {
+	return guildprofile.NewHandler(guildprofile.HandlerConfig{
+		Prefix:          ttsProfilePrefix,
+		BotDisplayName:  "TTS 読み上げ",
+		AccentColor:     ttsui.AccentColor,
+		AutoBio:         b.buildAutoBio,
+		Logger:          b.logger,
+		ManageDeniedMsg: errMsgManageRequired,
+	})
+}
+
 func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
-	if !hasManageGuild(e.Member()) {
-		b.replyEphemeral(e, "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。")
-		return
-	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, "")...,
-	).WithEphemeral(true))
+	b.profileHandler().HandleSlashCommand(e, hasManageGuild(e.Member()))
 }
 
 func (b *Bot) buildAutoBio() string {
@@ -356,7 +361,7 @@ func (b *Bot) handleJoinCommand(e *events.ApplicationCommandInteractionCreate, d
 	// Trigger caller-only prewarm ONLY after Join succeeds (Open JTalk callers never wake voicevox-go).
 	b.handleJoinPrewarm(guildID, e.User().ID)
 
-	panel := buildJoinPanelComponents(vcID, textChID, cfg, botAvatarURL(e.Client()))
+	panel := ttsui.BuildJoinPanelComponents(vcID, textChID, toGuildSettingsView(cfg), botAvatarURL(e.Client()))
 	if err := e.CreateMessage(discord.NewMessageCreateV2(panel...)); err != nil {
 		b.logger.Warn("failed to send /join control panel", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 	}
@@ -562,7 +567,7 @@ func (b *Bot) patchUserVoice(ctx context.Context, guildID, userID string, voiceO
 		next.Provider = provider
 		next.VoiceID = voiceID
 		next.StyleID = styleID
-		parts = append(parts, fmt.Sprintf("声: **%s**（`%s`）", label, formatProviderName(provider)))
+		parts = append(parts, fmt.Sprintf("声: **%s**（`%s`）", label, ttsui.FormatProviderName(provider)))
 	}
 	if speedOpt != nil {
 		if !isFiniteFloat(*speedOpt) || *speedOpt < speech.MinSpeedScale || *speedOpt > speech.MaxSpeedScale {
@@ -674,7 +679,7 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 			b.editDeferred(e, "⚠️ 無効な読み上げエンジンです（Open JTalk / Chibi-TTS / VOICEVOX から選択してください）。")
 			return
 		}
-		cfg.DefaultProvider = provOpt
+		applyGuildProviderSwitch(&cfg, provOpt)
 	}
 	if hasVoice && strings.TrimSpace(voiceOpt) != "" {
 		voiceID, styleID, _, err := b.parseVoiceSelection(cfg.DefaultProvider, voiceOpt)
@@ -686,16 +691,6 @@ func (b *Bot) handleSettingsCommand(e *events.ApplicationCommandInteractionCreat
 			cfg.StyleID = styleID
 		} else {
 			cfg.DefaultVoiceID = voiceID
-		}
-	} else if hasProv {
-		if cfg.DefaultProvider == speech.ProviderChibi {
-			if _, ok := speech.LookupChibiVoice(cfg.DefaultVoiceID); !ok {
-				cfg.DefaultVoiceID = speech.DefaultChibiVoiceID
-			}
-		} else if cfg.DefaultProvider == speech.ProviderOpenJTalk {
-			if _, ok := speech.LookupOpenJTalkVoice(cfg.DefaultVoiceID); !ok {
-				cfg.DefaultVoiceID = speech.DefaultOpenJTalkVoiceID
-			}
 		}
 	}
 	if hasSpeed {
@@ -837,7 +832,7 @@ func (b *Bot) handleDictCommand(e *events.ApplicationCommandInteractionCreate, d
 			b.editDeferred(e, errMsgGenericList)
 			return
 		}
-		b.editDeferredV2(e, buildDictListComponents(entries, 0, canManage, guildCfg.AllowMemberDict, ""))
+		b.editDeferredV2(e, ttsui.BuildDictListComponents(toDictEntryViews(entries), 0, canManage, guildCfg.AllowMemberDict, ""))
 
 	default:
 		b.editDeferred(e, "⚠️ 未対応のサブコマンドです。")
@@ -902,9 +897,9 @@ func (b *Bot) handleTelemetryCommand(e *events.ApplicationCommandInteractionCrea
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	window := telemetryWindowCurrent
+	window := ttsui.TelemetryWindowCurrent
 	if w, ok := data.OptString("window"); ok {
-		window = normalizeTelemetryWindow(w)
+		window = ttsui.NormalizeTelemetryWindow(w)
 	}
 	snap, err := b.SampleAndTelemetrySnapshot(ctx)
 	if err != nil {
@@ -912,7 +907,7 @@ func (b *Bot) handleTelemetryCommand(e *events.ApplicationCommandInteractionCrea
 		b.editDeferred(e, errMsgGenericTelemetry)
 		return
 	}
-	b.editDeferredV2(e, buildTelemetryCardComponents(snap, window, botAvatarURL(e.Client())))
+	b.editDeferredV2(e, ttsui.BuildTelemetryCardComponents(snap, window, botAvatarURL(e.Client())))
 }
 
 func (b *Bot) saveDictEntry(ctx context.Context, guildID, userID, pattern, replacement string, isRegex bool, priority int) (store.TTSDictEntry, error) {
@@ -1021,7 +1016,7 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 		for i := 0; i < vvLimit && len(out) < limit; i++ {
 			st := groups[i].PreferredStyle()
 			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", st.DisplayName(), formatProviderName(speech.ProviderVoicevox))),
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", st.DisplayName(), ttsui.FormatProviderName(speech.ProviderVoicevox))),
 				Value: encodeCrossEngineVoiceValue(speech.ProviderVoicevox, "", st.ID),
 			})
 		}
@@ -1030,7 +1025,7 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 				break
 			}
 			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, formatProviderName(speech.ProviderChibi))),
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ttsui.FormatProviderName(speech.ProviderChibi))),
 				Value: encodeCrossEngineVoiceValue(speech.ProviderChibi, v.ID, 0),
 			})
 		}
@@ -1039,7 +1034,7 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 				break
 			}
 			out = append(out, discord.AutocompleteChoiceString{
-				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, formatProviderName(speech.ProviderOpenJTalk))),
+				Name:  clampChoiceName(fmt.Sprintf("%s — %s", v.Name, ttsui.FormatProviderName(speech.ProviderOpenJTalk))),
 				Value: encodeCrossEngineVoiceValue(speech.ProviderOpenJTalk, v.ID, 0),
 			})
 		}
@@ -1050,7 +1045,7 @@ func (b *Bot) searchCrossEngineVoices(query string, limit int) []discord.Autocom
 	var otherMatches []scoredChoice
 
 	addMatch := func(displayName, idStr, provider, value string) {
-		provLabel := formatProviderName(provider)
+		provLabel := ttsui.FormatProviderName(provider)
 		hayName := strings.ToLower(displayName)
 		hayID := strings.ToLower(idStr)
 		hayProv := strings.ToLower(provLabel)
@@ -1325,50 +1320,21 @@ func (b *Bot) formatVoiceLabel(provider, voiceID string, styleID int) string {
 }
 
 func clampChoiceName(s string) string {
-	if utf8.RuneCountInString(s) <= 100 {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= 100 {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
+	return ttsui.ClampChoiceName(s)
 }
 
 func hasManageGuild(member *discord.ResolvedMember) bool {
-	if member == nil {
-		return false
-	}
-	return authz.CanManageGuildRoute(member.Permissions)
+	return discordx.HasManageGuild(member)
 }
 
 func (b *Bot) replyEphemeral(e *events.ApplicationCommandInteractionCreate, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil {
-		b.logger.Debug("failed to send ephemeral reply", slog.Any("err", err))
-	}
+	discordx.ReplyEphemeral(e, b.logger, content)
 }
 
 func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, content string) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdate().WithContent(content),
-	); err != nil {
-		b.logger.Debug("failed to edit deferred response", slog.Any("err", err))
-	}
+	discordx.EditDeferred(e, b.logger, slog.LevelDebug, content)
 }
 
 func (b *Bot) editDeferredV2(e *events.ApplicationCommandInteractionCreate, components []discord.LayoutComponent) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdateV2(components...),
-	); err != nil {
-		b.logger.Debug("failed to edit deferred v2 response", slog.Any("err", err))
-	}
+	discordx.EditDeferredV2(e, b.logger, components)
 }

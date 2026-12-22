@@ -135,7 +135,7 @@ type PresenceUpdateFunc func(ctx context.Context, totalCount int64)
 // singleflight + 3m cached manual checks, and silent selector-breakage detection.
 type Poller struct {
 	source           ItemSource
-	store            *store.Store
+	store            store.VRCItemsStore
 	safety           *SafetyFilter
 	mode             string
 	ring             *KnownRing
@@ -215,7 +215,7 @@ func WithBroadcastTimeout(d time.Duration) PollerOption {
 func NewPoller(
 	ctx context.Context,
 	source ItemSource,
-	st *store.Store,
+	st store.VRCItemsStore,
 	safety *SafetyFilter,
 	logger *slog.Logger,
 	opts ...PollerOption,
@@ -594,10 +594,8 @@ func (p *Poller) enrichItems(enricher ItemDetailEnricher, items []CatalogItem) {
 	close(jobs)
 
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for idx := range jobs {
 				if totalCtx.Err() != nil {
 					return
@@ -614,7 +612,7 @@ func (p *Poller) enrichItems(enricher ItemDetailEnricher, items []CatalogItem) {
 				}
 				items[idx] = enriched
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

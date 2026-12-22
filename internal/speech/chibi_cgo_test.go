@@ -3,6 +3,7 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -12,10 +13,7 @@ import (
 )
 
 func TestChibiCGOIntegrationLoadSynthesizeUnloadReload(t *testing.T) {
-	modelsDir := os.Getenv("CHIBI_MODELS_DIR")
-	if modelsDir == "" {
-		modelsDir = DefaultChibiModelsDir
-	}
+	modelsDir := cmp.Or(os.Getenv("CHIBI_MODELS_DIR"), DefaultChibiModelsDir)
 	if _, err := os.Stat(filepath.Join(modelsDir, DefaultChibiTTSFile)); err != nil {
 		t.Skipf("chibi models not present in %s: %v", modelsDir, err)
 	}
@@ -49,13 +47,11 @@ func TestChibiCGOIntegrationLoadSynthesizeUnloadReload(t *testing.T) {
 		{"mio", "本日は1/4の確率で晴れです。"},
 		{"yamato", "Chibi-TTSのテスト音声です。"},
 	} {
-		wg.Add(1)
-		go func(voice, text string) {
-			defer wg.Done()
+		wg.Go(func() {
 			blob, err := p.SynthesizeRaw(ctx, SynthesisRequest{
 				Provider:      ProviderChibi,
-				VoiceID:       voice,
-				Text:          text,
+				VoiceID:       tc.voice,
+				Text:          tc.text,
 				SpeedScale:    1.0,
 				PitchScale:    0.0,
 				VolumePercent: 100,
@@ -72,7 +68,7 @@ func TestChibiCGOIntegrationLoadSynthesizeUnloadReload(t *testing.T) {
 				errs <- err
 				return
 			}
-		}(tc.voice, tc.text)
+		})
 	}
 	wg.Wait()
 	close(errs)

@@ -1,6 +1,7 @@
 package booth
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -266,10 +267,7 @@ func (s *Source) EnrichItem(ctx context.Context, item vrcitems.CatalogItem) (vrc
 	if len(detail.Images) > 0 {
 		var imgs []string
 		for _, im := range detail.Images {
-			raw := strings.TrimSpace(im.Original)
-			if raw == "" {
-				raw = strings.TrimSpace(im.Resized)
-			}
+			raw := cmp.Or(strings.TrimSpace(im.Original), strings.TrimSpace(im.Resized))
 			if raw == "" || strings.HasPrefix(raw, "data:") {
 				continue
 			}
@@ -370,10 +368,7 @@ func (s *Source) EnrichItem(ctx context.Context, item vrcitems.CatalogItem) (vrc
 
 // ParseStream extracts BOOTH VRChat items and total catalog count using a Zero-DOM streaming html.Tokenizer.
 func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.FetchPageResult, error) {
-	baseURL = strings.TrimRight(baseURL, "/")
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
+	baseURL = cmp.Or(strings.TrimRight(baseURL, "/"), DefaultBaseURL)
 	parsedBase, baseErr := url.Parse(baseURL)
 	if baseErr != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
 		parsedBase = nil
@@ -463,9 +458,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				if !cur.IsOnSale && containsSaleKeyword(cur.Title, cur.Tags...) {
 					cur.IsOnSale = true
 				}
-				if cur.ShopName == "" {
-					cur.ShopName = "Unknown"
-				}
+				cur.ShopName = cmp.Or(cur.ShopName, "Unknown")
 				cur.ScrapedAt = scrapedAt
 				items = append(items, cur)
 			}

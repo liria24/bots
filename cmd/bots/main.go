@@ -77,6 +77,8 @@ func runServer() error {
 	}
 
 	verifier := oidc.NewVerifier(registry, cfg.OIDCAudience, oidc.WithLogger(logger))
+	// Each Discord bot maintains its own Authorizer because SyncApplication(app)
+	// overwrites the synced owner set for that bot's application.
 	az := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	vrcAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	ttsAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
@@ -98,13 +100,7 @@ func runServer() error {
 		vrcitems.WithSourceRegistry(vrcSources),
 	)
 
-	alertHook := func(_ context.Context, sourceID string, consecutiveZeros int) {
-		title := fmt.Sprintf("巡回異常検知: %s で連続 %d 回 0 件", sourceID, consecutiveZeros)
-		body := fmt.Sprintf("HTTP 200 応答にも関わらず商品カードを 0 件しか抽出できない状態が %d 回連続しました。DOM 構造変更または Challenge 画面を確認してください。", consecutiveZeros)
-		if _, err := liriaBot.Dispatcher().EnqueueSystemAlert(sourceID, "critical", title, body); err != nil {
-			logger.Error("failed to enqueue silent breakage alert", slog.Any("err", err))
-		}
-	}
+	alertHook := vrcitemsbot.NewAlertFunc(liriaBot.Dispatcher(), logger)
 
 	vrcBot := vrcitemsbot.NewBot(vrcitemsbot.Config{
 		Token:              cfg.VRCItemsToken,
@@ -116,37 +112,7 @@ func runServer() error {
 		SourceRegistry:     vrcSources,
 	}, st, vrcAz, onboarding, alertHook, logger)
 
-	ttsBot := tts.NewBot(tts.Config{
-		Token:                cfg.TTSToken,
-		OwnerGuildID:         cfg.OwnerGuildID,
-		VoicevoxMode:         cfg.VoicevoxMode,
-		VoicevoxURL:          cfg.VoicevoxURL,
-		VoicevoxAPIKey:       cfg.VoicevoxAPIKey,
-		VoicevoxBin:          cfg.VoicevoxBin,
-		VoicevoxUnixSocket:   cfg.VoicevoxUnixSocket,
-		VoicevoxModelsDir:    cfg.VoicevoxModelsDir,
-		VoicevoxVVMTier:      cfg.VoicevoxVVMTier,
-		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
-		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
-		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
-		VoicevoxMaxRSSMB:     cfg.VoicevoxMaxRSSMB,
-		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
-		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
-		OpenJTalkBin:         cfg.OpenJTalkBin,
-		OpenJTalkWorkerBin:   cfg.OpenJTalkWorkerBin,
-		OpenJTalkUnixSocket:  cfg.OpenJTalkUnixSocket,
-		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
-		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
-		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
-		OpenJTalkIdleTTL:     cfg.OpenJTalkIdleTTL,
-		OpenJTalkStopGrace:   cfg.OpenJTalkStopGrace,
-		ChibiModelsDir:       cfg.ChibiModelsDir,
-		ChibiIdleTTL:         cfg.ChibiIdleTTL,
-		ChibiStopGrace:       cfg.ChibiStopGrace,
-		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
-		SingleEngineMode:     cfg.TTSSingleEngineMode,
-		LogLevel:             cfg.LogLevel,
-	}, st, ttsAz, logger)
+	ttsBot := tts.NewBot(cfg.TTSConfig(), st, ttsAz, logger)
 
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(
@@ -183,8 +149,4 @@ func runServer() error {
 		slog.String("vrcitems_mode", cfg.VRCItemsMode),
 	)
 	return sup.Run(ctx)
-}
-
-func openVerifyStore(ctx context.Context, dataDir string) (*store.Store, error) {
-	return store.Open(ctx, dataDir)
 }

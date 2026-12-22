@@ -1,7 +1,6 @@
 package tts
 
 import (
-	"container/list"
 	"context"
 	"fmt"
 	"log/slog"
@@ -22,6 +21,7 @@ import (
 	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/appemoji"
 	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
 )
@@ -32,38 +32,58 @@ const (
 	autoReconnectMaxAgeS = 120
 )
 
-// Config configures the private TTS bot module (`tts`).
-type Config struct {
-	Token                string
-	OwnerGuildID         snowflake.ID
-	VoicevoxMode         string
-	VoicevoxURL          string
-	VoicevoxAPIKey       string
-	VoicevoxBin          string
-	VoicevoxUnixSocket   string
-	VoicevoxModelsDir    string
-	VoicevoxVVMTier      string
-	VoicevoxVVMTierSet   bool
-	VoicevoxLazyCacheDir string
-	VoicevoxVVMBaseURL   string
-	VoicevoxMaxRSSMB     int
-	VoicevoxIdleTTL      time.Duration
-	VoicevoxStopGrace    time.Duration
-	OpenJTalkBin         string
-	OpenJTalkWorkerBin   string
-	OpenJTalkUnixSocket  string
-	OpenJTalkDicDir      string
-	OpenJTalkVoiceDir    string
-	OpenJTalkConcurrency int
-	OpenJTalkIdleTTL     time.Duration
-	OpenJTalkStopGrace   time.Duration
-	ChibiModelsDir       string
-	ChibiIdleTTL         time.Duration
-	ChibiStopGrace       time.Duration
-	ChibiMaxConcurrency  int
+// VoicevoxConfig configures embedded or remote voicevox-go integration.
+type VoicevoxConfig struct {
+	Mode         string
+	URL          string
+	APIKey       string
+	Bin          string
+	UnixSocket   string
+	ModelsDir    string
+	VVMTier      string
+	VVMTierSet   bool
+	LazyCacheDir string
+	VVMBaseURL   string
+	MaxRSSMB     int
+	IdleTTL      time.Duration
+	StopGrace    time.Duration
+}
+
+// OpenJTalkConfig configures the local Open JTalk worker integration.
+type OpenJTalkConfig struct {
+	Bin            string
+	WorkerBin      string
+	UnixSocket     string
+	DicDir         string
+	VoiceDir       string
+	MaxConcurrency int
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
+}
+
+// ChibiConfig configures lazy-loaded Chibi-TTS integration.
+type ChibiConfig struct {
+	ModelsDir      string
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
+	MaxConcurrency int
+}
+
+// ResidencyConfig configures single-engine mutual exclusion behavior.
+type ResidencyConfig struct {
 	SingleEngineMode     bool
 	SingleEngineCooldown time.Duration
-	LogLevel             slog.Level
+}
+
+// Config configures the private TTS bot module (`tts`).
+type Config struct {
+	Token        string
+	OwnerGuildID snowflake.ID
+	Voicevox     VoicevoxConfig
+	OpenJTalk    OpenJTalkConfig
+	Chibi        ChibiConfig
+	Residency    ResidencyConfig
+	LogLevel     slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -89,241 +109,13 @@ type Bot struct {
 	logger        *slog.Logger
 	nowFn         func() time.Time
 
-	mu                sync.Mutex
-	client            *bot.Client
-	telCancel         context.CancelFunc
-	telDone           chan struct{}
-	healthy           atomic.Bool
-	prewarmMu         sync.Mutex
-	prewarmSeq        uint64
-	guildPrewarms     map[snowflake.ID]map[uint64]context.CancelFunc
-	typingGateMu      sync.Mutex
-	typingPrewarmGate map[typingGateKey]time.Time
-}
-
-type typingGateKey struct {
-	guildID snowflake.ID
-	userID  snowflake.ID
-}
-
-type userPrefCacheKey struct {
-	guildID string
-	userID  string
-}
-
-const (
-	maxGuildSettingsCache = 256
-	maxUserPrefsCache     = 1024
-)
-
-type guildCacheEntry struct {
-	key   string
-	value store.TTSGuildSettings
-}
-
-type userPrefCacheEntry struct {
-	key   userPrefCacheKey
-	value *store.TTSUserPref
-}
-
-type ttsSettingsCache struct {
-	mu                 sync.Mutex
-	maxGuilds          int
-	maxUsers           int
-	guildLRU           *list.List
-	guildMap           map[string]*list.Element
-	guildInFlight      map[string]int
-	guildGen           map[string]uint64
-	userLRU            *list.List
-	userMap            map[userPrefCacheKey]*list.Element
-	userKeyInFlight    map[userPrefCacheKey]int
-	userKeyGen         map[userPrefCacheKey]uint64
-	userGlobalInFlight map[string]int
-	userGlobalGen      map[string]uint64
-}
-
-func newTTSSettingsCache() *ttsSettingsCache {
-	return newTTSSettingsCacheWithLimits(maxGuildSettingsCache, maxUserPrefsCache)
-}
-
-func newTTSSettingsCacheWithLimits(maxGuilds, maxUsers int) *ttsSettingsCache {
-	if maxGuilds <= 0 {
-		maxGuilds = maxGuildSettingsCache
-	}
-	if maxUsers <= 0 {
-		maxUsers = maxUserPrefsCache
-	}
-	return &ttsSettingsCache{
-		maxGuilds:          maxGuilds,
-		maxUsers:           maxUsers,
-		guildLRU:           list.New(),
-		guildMap:           make(map[string]*list.Element),
-		guildInFlight:      make(map[string]int),
-		guildGen:           make(map[string]uint64),
-		userLRU:            list.New(),
-		userMap:            make(map[userPrefCacheKey]*list.Element),
-		userKeyInFlight:    make(map[userPrefCacheKey]int),
-		userKeyGen:         make(map[userPrefCacheKey]uint64),
-		userGlobalInFlight: make(map[string]int),
-		userGlobalGen:      make(map[string]uint64),
-	}
-}
-
-func cloneTTSUserPref(p *store.TTSUserPref) *store.TTSUserPref {
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	if p.AlphaScale != nil {
-		a := *p.AlphaScale
-		cp.AlphaScale = &a
-	}
-	return &cp
-}
-
-func (c *ttsSettingsCache) GetGuildSettings(ctx context.Context, st *store.Store, guildID string) (store.TTSGuildSettings, error) {
-	if c == nil || st == nil {
-		return st.GetTTSGuildSettings(ctx, guildID)
-	}
-	c.mu.Lock()
-	if elem, ok := c.guildMap[guildID]; ok {
-		c.guildLRU.MoveToFront(elem)
-		val := elem.Value.(*guildCacheEntry).value
-		c.mu.Unlock()
-		return val, nil
-	}
-	c.guildInFlight[guildID]++
-	gen := c.guildGen[guildID]
-	c.mu.Unlock()
-
-	loaded, err := st.GetTTSGuildSettings(ctx, guildID)
-
-	c.mu.Lock()
-	unchanged := c.guildGen[guildID] == gen
-	if n := c.guildInFlight[guildID] - 1; n <= 0 {
-		delete(c.guildInFlight, guildID)
-		delete(c.guildGen, guildID)
-	} else {
-		c.guildInFlight[guildID] = n
-	}
-	if err == nil && unchanged {
-		if elem, ok := c.guildMap[guildID]; ok {
-			elem.Value.(*guildCacheEntry).value = loaded
-			c.guildLRU.MoveToFront(elem)
-		} else {
-			elem := c.guildLRU.PushFront(&guildCacheEntry{key: guildID, value: loaded})
-			c.guildMap[guildID] = elem
-			for c.guildLRU.Len() > c.maxGuilds {
-				oldest := c.guildLRU.Back()
-				if oldest == nil {
-					break
-				}
-				c.guildLRU.Remove(oldest)
-				delete(c.guildMap, oldest.Value.(*guildCacheEntry).key)
-			}
-		}
-	}
-	c.mu.Unlock()
-	return loaded, err
-}
-
-func (c *ttsSettingsCache) ResolveUserPref(ctx context.Context, st *store.Store, guildID, userID string) (*store.TTSUserPref, error) {
-	if c == nil || st == nil {
-		return st.ResolveTTSUserPref(ctx, guildID, userID)
-	}
-	key := userPrefCacheKey{guildID: guildID, userID: userID}
-	c.mu.Lock()
-	if elem, ok := c.userMap[key]; ok {
-		c.userLRU.MoveToFront(elem)
-		val := cloneTTSUserPref(elem.Value.(*userPrefCacheEntry).value)
-		c.mu.Unlock()
-		return val, nil
-	}
-	c.userKeyInFlight[key]++
-	keyGen := c.userKeyGen[key]
-	c.userGlobalInFlight[userID]++
-	globalGen := c.userGlobalGen[userID]
-	c.mu.Unlock()
-
-	loaded, err := st.ResolveTTSUserPref(ctx, guildID, userID)
-
-	c.mu.Lock()
-	unchanged := c.userKeyGen[key] == keyGen && c.userGlobalGen[userID] == globalGen
-	if n := c.userKeyInFlight[key] - 1; n <= 0 {
-		delete(c.userKeyInFlight, key)
-		delete(c.userKeyGen, key)
-	} else {
-		c.userKeyInFlight[key] = n
-	}
-	if n := c.userGlobalInFlight[userID] - 1; n <= 0 {
-		delete(c.userGlobalInFlight, userID)
-		delete(c.userGlobalGen, userID)
-	} else {
-		c.userGlobalInFlight[userID] = n
-	}
-	if err == nil && unchanged {
-		cp := cloneTTSUserPref(loaded)
-		if elem, ok := c.userMap[key]; ok {
-			elem.Value.(*userPrefCacheEntry).value = cp
-			c.userLRU.MoveToFront(elem)
-		} else {
-			elem := c.userLRU.PushFront(&userPrefCacheEntry{key: key, value: cp})
-			c.userMap[key] = elem
-			for c.userLRU.Len() > c.maxUsers {
-				oldest := c.userLRU.Back()
-				if oldest == nil {
-					break
-				}
-				c.userLRU.Remove(oldest)
-				delete(c.userMap, oldest.Value.(*userPrefCacheEntry).key)
-			}
-		}
-	}
-	c.mu.Unlock()
-	return loaded, err
-}
-
-func (c *ttsSettingsCache) InvalidateGuild(guildID string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	if elem, ok := c.guildMap[guildID]; ok {
-		c.guildLRU.Remove(elem)
-		delete(c.guildMap, guildID)
-	}
-	if c.guildInFlight[guildID] > 0 {
-		c.guildGen[guildID]++
-	}
-	c.mu.Unlock()
-}
-
-func (c *ttsSettingsCache) InvalidateUser(guildID, userID string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	if guildID == "" {
-		for k, elem := range c.userMap {
-			if k.userID == userID {
-				c.userLRU.Remove(elem)
-				delete(c.userMap, k)
-			}
-		}
-		if c.userGlobalInFlight[userID] > 0 {
-			c.userGlobalGen[userID]++
-		}
-	} else {
-		key := userPrefCacheKey{guildID: guildID, userID: userID}
-		if elem, ok := c.userMap[key]; ok {
-			c.userLRU.Remove(elem)
-			delete(c.userMap, key)
-		}
-		if c.userKeyInFlight[key] > 0 {
-			c.userKeyGen[key]++
-		}
-	}
-	c.mu.Unlock()
+	mu              sync.Mutex
+	client          *bot.Client
+	telCancel       context.CancelFunc
+	telDone         chan struct{}
+	healthy         atomic.Bool
+	prewarmCoord    *prewarmCoordinator
+	componentRouter *discordx.ComponentRouter
 }
 
 // NewBot creates a new TTS Bot module wired with Open JTalk, embedded/remote voicevox-go,
@@ -333,19 +125,29 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		logger = slog.Default()
 	}
 	l := logger.With(slog.String("module", "tts"))
-	catalog := speech.NewSpeakerCatalog(st, l)
+	var (
+		audioStore  store.AudioCacheStore
+		configStore store.TTSConfigStore
+		telStore    store.TelemetryStore
+	)
+	if st != nil {
+		audioStore = st
+		configStore = st
+		telStore = st
+	}
+	catalog := speech.NewSpeakerCatalog(configStore, l)
 	prewarm := speech.NewPrewarmTracker(speech.DefaultPrewarmCooldown)
 
-	mode := strings.ToLower(strings.TrimSpace(cfg.VoicevoxMode))
+	mode := strings.ToLower(strings.TrimSpace(cfg.Voicevox.Mode))
 	if mode == "" {
-		if strings.TrimSpace(cfg.VoicevoxURL) == "" {
+		if strings.TrimSpace(cfg.Voicevox.URL) == "" {
 			mode = speech.VoicevoxModeEmbedded
 		} else {
 			mode = speech.VoicevoxModeRemote
 		}
 	}
 
-	cooldown := cfg.SingleEngineCooldown
+	cooldown := cfg.Residency.SingleEngineCooldown
 	if cooldown <= 0 {
 		cooldown = speech.DefaultSingleEngineCooldown
 	}
@@ -357,7 +159,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		chibi  *speech.ChibiProvider
 	)
 	residency := speech.NewResidencyController(speech.ResidencyControllerConfig{
-		BaseMaxRSSMB: cfg.VoicevoxMaxRSSMB,
+		BaseMaxRSSMB: cfg.Voicevox.MaxRSSMB,
 		ApplyPolicy: func(ctx context.Context, policy speech.VoicevoxPoolPolicy) error {
 			if vv == nil {
 				return nil
@@ -366,35 +168,31 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		},
 		Logger: l,
 	})
+	arbiter := speech.NewEngineArbiter(residency, cooldown)
 	vvOpts := []speech.VoicevoxOption{
-		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+		speech.WithVoicevoxAPIKey(cfg.Voicevox.APIKey),
 		speech.WithSpeakerCatalog(catalog),
 		speech.WithPrewarmTracker(prewarm),
 		speech.WithVoicevoxOnModelUsed(residency.RecordVoicevoxModel),
 	}
-	if cfg.SingleEngineMode {
-		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(_ context.Context) {
-			if !residency.ShouldEnforceSingleEngine() {
-				return
-			}
-			if chibi != nil {
-				chibi.TryUnloadIfIdleFor(cooldown)
-			}
+	if cfg.Residency.SingleEngineMode {
+		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(ctx context.Context) {
+			arbiter.BeforeLoad(ctx, speech.ProviderVoicevox)
 		}))
 	}
 	if mode == speech.VoicevoxModeEmbedded {
 		vvSup = speech.NewVoicevoxSupervisor(speech.VoicevoxSupervisorConfig{
-			BinaryPath:      cfg.VoicevoxBin,
-			SocketPath:      cfg.VoicevoxUnixSocket,
-			ModelsDir:       cfg.VoicevoxModelsDir,
-			OpenJTalkDicDir: cfg.OpenJTalkDicDir,
-			VVMTier:         cfg.VoicevoxVVMTier,
-			VVMTierSet:      cfg.VoicevoxVVMTierSet,
-			LazyCacheDir:    cfg.VoicevoxLazyCacheDir,
-			MaxRSSMB:        cfg.VoicevoxMaxRSSMB,
-			VVMBaseURL:      cfg.VoicevoxVVMBaseURL,
-			IdleTTL:         cfg.VoicevoxIdleTTL,
-			StopGrace:       cfg.VoicevoxStopGrace,
+			BinaryPath:      cfg.Voicevox.Bin,
+			SocketPath:      cfg.Voicevox.UnixSocket,
+			ModelsDir:       cfg.Voicevox.ModelsDir,
+			OpenJTalkDicDir: cfg.OpenJTalk.DicDir,
+			VVMTier:         cfg.Voicevox.VVMTier,
+			VVMTierSet:      cfg.Voicevox.VVMTierSet,
+			LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
+			MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
+			VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
+			IdleTTL:         cfg.Voicevox.IdleTTL,
+			StopGrace:       cfg.Voicevox.StopGrace,
 			LogLevel:        cfg.LogLevel,
 			OnExit:          prewarm.Reset,
 			OnReady: func(ctx context.Context) {
@@ -404,114 +202,98 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 			},
 		}, l)
 		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
-		vv = speech.NewVoicevoxClient("", nil, st, l, vvOpts...)
+		vv = speech.NewVoicevoxClient("", nil, audioStore, l, vvOpts...)
 	} else {
-		wakeup = speech.NewWakeupGate(cfg.VoicevoxURL, l)
-		vv = speech.NewVoicevoxClient(cfg.VoicevoxURL, wakeup, st, l, vvOpts...)
+		wakeup = speech.NewWakeupGate(cfg.Voicevox.URL, l)
+		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, audioStore, l, vvOpts...)
 	}
 
 	sharedEnc := speech.NewOpusEncoder()
 	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
-		BinaryPath:     cfg.OpenJTalkBin,
-		WorkerBin:      cfg.OpenJTalkWorkerBin,
-		SocketPath:     cfg.OpenJTalkUnixSocket,
-		DicDir:         cfg.OpenJTalkDicDir,
-		VoiceDir:       cfg.OpenJTalkVoiceDir,
-		MaxConcurrency: cfg.OpenJTalkConcurrency,
-		IdleTTL:        cfg.OpenJTalkIdleTTL,
-		StopGrace:      cfg.OpenJTalkStopGrace,
+		BinaryPath:     cfg.OpenJTalk.Bin,
+		WorkerBin:      cfg.OpenJTalk.WorkerBin,
+		SocketPath:     cfg.OpenJTalk.UnixSocket,
+		DicDir:         cfg.OpenJTalk.DicDir,
+		VoiceDir:       cfg.OpenJTalk.VoiceDir,
+		MaxConcurrency: cfg.OpenJTalk.MaxConcurrency,
+		IdleTTL:        cfg.OpenJTalk.IdleTTL,
+		StopGrace:      cfg.OpenJTalk.StopGrace,
 		LogLevel:       cfg.LogLevel,
 		OpusEncoder:    sharedEnc,
 	}, l)
 	chibiCfg := speech.ChibiConfig{
-		ModelsDir:      cfg.ChibiModelsDir,
-		IdleTTL:        cfg.ChibiIdleTTL,
-		StopGrace:      cfg.ChibiStopGrace,
-		MaxConcurrency: cfg.ChibiMaxConcurrency,
+		ModelsDir:      cfg.Chibi.ModelsDir,
+		IdleTTL:        cfg.Chibi.IdleTTL,
+		StopGrace:      cfg.Chibi.StopGrace,
+		MaxConcurrency: cfg.Chibi.MaxConcurrency,
 		OpusEncoder:    sharedEnc,
 	}
-	if cfg.SingleEngineMode {
+	if cfg.Residency.SingleEngineMode {
 		chibiCfg.BeforeLoad = func(ctx context.Context) {
-			if vv == nil || !residency.ShouldEnforceSingleEngine() {
-				return
-			}
-			uCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			vv.TryUnloadIfIdleFor(uCtx, cooldown)
+			arbiter.BeforeLoad(ctx, speech.ProviderChibi)
 		}
 	}
 	chibi = speech.NewChibiProvider(chibiCfg, l)
+	arbiter.Register(chibi, vv)
+	var vvMetrics, ojtMetrics speech.ProcessMetricsSource
+	if vvSup != nil {
+		vvMetrics = vvSup
+	}
+	if ojtSup := ojt.Supervisor(); ojtSup != nil {
+		ojtMetrics = ojtSup
+	}
 	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
-		Store:               st,
-		Residency:           residency,
-		VoicevoxSupervisor:  vvSup,
-		OpenJTalkSupervisor: ojt.Supervisor(),
-		Logger:              l,
+		Store:            telStore,
+		Residency:        residency,
+		VoicevoxMetrics:  vvMetrics,
+		OpenJTalkMetrics: ojtMetrics,
+		Logger:           l,
 	})
-	router := speech.NewRouter(st, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
-	dictCache := speech.NewDictCache(st, l)
+	router := speech.NewRouter(audioStore, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
+	dictCache := speech.NewDictCache(configStore, l)
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{
-		cfg:               cfg,
-		store:             st,
-		authz:             az,
-		emojis:            appemoji.NewRegistry(l),
-		catalog:           catalog,
-		prewarm:           prewarm,
-		vvSupervisor:      vvSup,
-		wakeup:            wakeup,
-		voicevox:          vv,
-		chibi:             chibi,
-		openjtalk:         ojt,
-		residency:         residency,
-		telemetry:         telemetry,
-		router:            router,
-		dictCache:         dictCache,
-		settingsCache:     newTTSSettingsCache(),
-		pipeline:          pipeline,
-		logger:            l,
-		nowFn:             time.Now,
-		guildPrewarms:     make(map[snowflake.ID]map[uint64]context.CancelFunc),
-		typingPrewarmGate: make(map[typingGateKey]time.Time),
+		cfg:           cfg,
+		store:         st,
+		authz:         az,
+		emojis:        appemoji.NewRegistry(l),
+		catalog:       catalog,
+		prewarm:       prewarm,
+		vvSupervisor:  vvSup,
+		wakeup:        wakeup,
+		voicevox:      vv,
+		chibi:         chibi,
+		openjtalk:     ojt,
+		residency:     residency,
+		telemetry:     telemetry,
+		router:        router,
+		dictCache:     dictCache,
+		settingsCache: newTTSSettingsCache(),
+		pipeline:      pipeline,
+		logger:        l,
+		nowFn:         time.Now,
 	}
+	b.prewarmCoord = newPrewarmCoordinator(pipeline, prewarm, vv, chibi, l, func() time.Time { return b.nowFn() })
+	b.componentRouter = b.newComponentRouter()
 
-	if vvSup != nil {
-		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
-			vvSup.CancelScheduledStop()
-			ojt.CancelScheduledStop()
-			chibi.CancelScheduledUnload()
-			active := pipeline.ActiveSessionCount()
-			residency.OnSessionsChanged(active)
-			telemetry.ObserveActiveVCs(active)
-		})
-		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
-			b.cancelAllPrewarms()
-			residency.OnSessionsChanged(0)
-			telemetry.ObserveActiveVCs(0)
-			vvSup.ScheduleStop()
-			ojt.ScheduleStop()
-			chibi.ScheduleUnload()
-		})
-	} else {
-		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
-			ojt.CancelScheduledStop()
-			chibi.CancelScheduledUnload()
-			active := pipeline.ActiveSessionCount()
-			residency.OnSessionsChanged(active)
-			telemetry.ObserveActiveVCs(active)
-		})
-		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
-			b.cancelAllPrewarms()
-			residency.OnSessionsChanged(0)
-			telemetry.ObserveActiveVCs(0)
-			ojt.ScheduleStop()
-			chibi.ScheduleUnload()
-			if err := b.voicevox.UnloadAll(ctx); err != nil {
-				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
-			}
-		})
-	}
+	idleManaged := []speech.IdleManagedProvider{ojt, chibi, vv}
+	pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+		for _, p := range idleManaged {
+			p.CancelIdleStop()
+		}
+		active := pipeline.ActiveSessionCount()
+		residency.OnSessionsChanged(active)
+		telemetry.ObserveActiveVCs(active)
+	})
+	pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+		b.cancelAllPrewarms()
+		residency.OnSessionsChanged(0)
+		telemetry.ObserveActiveVCs(0)
+		for _, p := range idleManaged {
+			p.ScheduleIdleStop(ctx)
+		}
+	})
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
 		active := pipeline.ActiveSessionCount()
@@ -1112,166 +894,45 @@ func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot b
 }
 
 func (b *Bot) claimTypingGate(guildID, userID snowflake.ID) bool {
-	now := b.nowFn()
-	key := typingGateKey{guildID: guildID, userID: userID}
-	b.typingGateMu.Lock()
-	defer b.typingGateMu.Unlock()
-	if b.typingPrewarmGate == nil {
-		b.typingPrewarmGate = make(map[typingGateKey]time.Time)
-	}
-	if last, ok := b.typingPrewarmGate[key]; ok && now.Sub(last) < speech.DefaultPrewarmCooldown {
-		return false
-	}
-	if len(b.typingPrewarmGate) > 1024 {
-		cutoff := now.Add(-speech.DefaultPrewarmCooldown)
-		for k, ts := range b.typingPrewarmGate {
-			if ts.Before(cutoff) {
-				delete(b.typingPrewarmGate, k)
-			}
-		}
-	}
-	b.typingPrewarmGate[key] = now
-	return true
+	return b.prewarmCoord.claimTypingGate(guildID, userID)
 }
 
 func (b *Bot) rollbackTypingGate(guildID, userID snowflake.ID) {
-	b.typingGateMu.Lock()
-	delete(b.typingPrewarmGate, typingGateKey{guildID: guildID, userID: userID})
-	b.typingGateMu.Unlock()
+	b.prewarmCoord.rollbackTypingGate(guildID, userID)
 }
 
 func (b *Bot) invalidateGuildSettings(guildID string) {
 	b.settingsCache.InvalidateGuild(guildID)
 	if gid, err := snowflake.Parse(guildID); err == nil {
-		b.typingGateMu.Lock()
-		for k := range b.typingPrewarmGate {
-			if k.guildID == gid {
-				delete(b.typingPrewarmGate, k)
-			}
-		}
-		b.typingGateMu.Unlock()
+		b.prewarmCoord.clearGuildTypingGate(gid)
 	}
 }
 
 func (b *Bot) invalidateUserPref(guildID, userID string) {
 	b.settingsCache.InvalidateUser(guildID, userID)
 	if uid, err := snowflake.Parse(userID); err == nil {
-		b.typingGateMu.Lock()
-		if guildID == "" {
-			for k := range b.typingPrewarmGate {
-				if k.userID == uid {
-					delete(b.typingPrewarmGate, k)
-				}
-			}
-		} else if gid, err := snowflake.Parse(guildID); err == nil {
-			delete(b.typingPrewarmGate, typingGateKey{guildID: gid, userID: uid})
-		}
-		b.typingGateMu.Unlock()
+		b.prewarmCoord.clearUserTypingGate(guildID, uid)
 	}
-}
-
-func (b *Bot) beginPrewarmContext(guildID snowflake.ID) (context.Context, func(), bool) {
-	b.prewarmMu.Lock()
-	if b.pipeline.ActiveSessionCount() == 0 {
-		b.prewarmMu.Unlock()
-		return nil, nil, false
-	}
-	if _, _, connected := b.pipeline.MonitoredChannels(guildID); !connected {
-		b.prewarmMu.Unlock()
-		return nil, nil, false
-	}
-	pCtx, pCancel := context.WithTimeout(context.Background(), prewarmCallTimeout)
-	b.prewarmSeq++
-	id := b.prewarmSeq
-	if b.guildPrewarms[guildID] == nil {
-		b.guildPrewarms[guildID] = make(map[uint64]context.CancelFunc)
-	}
-	b.guildPrewarms[guildID][id] = pCancel
-	b.prewarmMu.Unlock()
-
-	cleanup := func() {
-		pCancel()
-		b.prewarmMu.Lock()
-		if m := b.guildPrewarms[guildID]; m != nil {
-			delete(m, id)
-			if len(m) == 0 {
-				delete(b.guildPrewarms, guildID)
-			}
-		}
-		b.prewarmMu.Unlock()
-	}
-	return pCtx, cleanup, true
 }
 
 func (b *Bot) cancelGuildPrewarms(guildID snowflake.ID) {
-	b.prewarmMu.Lock()
-	m := b.guildPrewarms[guildID]
-	delete(b.guildPrewarms, guildID)
-	cancels := make([]context.CancelFunc, 0, len(m))
-	for _, fn := range m {
-		cancels = append(cancels, fn)
-	}
-	b.prewarmMu.Unlock()
-	for _, fn := range cancels {
-		fn()
-	}
+	b.prewarmCoord.cancelGuildPrewarms(guildID)
 }
 
 func (b *Bot) cancelAllPrewarms() {
-	b.prewarmMu.Lock()
-	var cancels []context.CancelFunc
-	for gid, m := range b.guildPrewarms {
-		for _, fn := range m {
-			cancels = append(cancels, fn)
-		}
-		delete(b.guildPrewarms, gid)
-	}
-	b.prewarmMu.Unlock()
-	for _, fn := range cancels {
-		fn()
-	}
+	b.prewarmCoord.cancelAllPrewarms()
 }
 
 func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
-	_ = b.runTypingPrewarmResult(guildID, styleID, lease)
+	_ = b.prewarmCoord.runTypingPrewarmResult(guildID, styleID, lease)
 }
 
 func (b *Bot) runTypingPrewarmResult(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) bool {
-	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
-	if !ok {
-		b.prewarm.Rollback(lease)
-		return false
-	}
-	defer cleanup()
-	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
-		b.prewarm.Rollback(lease)
-		b.logger.Debug("predictive TYPING_START prewarm failed",
-			slog.String("guild_id", guildID.String()),
-			slog.Int("style_id", styleID),
-			slog.Any("err", err),
-		)
-		return false
-	}
-	return true
+	return b.prewarmCoord.runTypingPrewarmResult(guildID, styleID, lease)
 }
 
 func (b *Bot) runChibiPrewarm(guildID snowflake.ID) bool {
-	if b.chibi == nil {
-		return false
-	}
-	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
-	if !ok {
-		return false
-	}
-	defer cleanup()
-	if err := b.chibi.Prewarm(pCtx); err != nil {
-		b.logger.Debug("chibi prewarm failed",
-			slog.String("guild_id", guildID.String()),
-			slog.Any("err", err),
-		)
-		return false
-	}
-	return true
+	return b.prewarmCoord.runChibiPrewarm(guildID)
 }
 
 // handleJoinPrewarm warms ONLY the /join caller's voice model asynchronously when using chibi or voicevox.
@@ -1302,261 +963,7 @@ func (b *Bot) handleJoinPrewarm(guildID, callerID snowflake.ID) {
 }
 
 func (b *Bot) runJoinPrewarm(guildID snowflake.ID, styleID int) {
-	lease, ok := b.prewarm.TryAcquirePrewarm(styleID)
-	if !ok {
-		return
-	}
-	pCtx, cleanup, ok := b.beginPrewarmContext(guildID)
-	if !ok {
-		b.prewarm.Rollback(lease)
-		return
-	}
-	defer cleanup()
-	if err := b.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
-		b.prewarm.Rollback(lease)
-		b.logger.Debug("caller /join prewarm failed",
-			slog.String("guild_id", guildID.String()),
-			slog.Int("style_id", styleID),
-			slog.Any("err", err),
-		)
-	}
-}
-
-func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
-	return store.TTSGuildSettings{
-		GuildID:             guildID,
-		DefaultProvider:     speech.ProviderOpenJTalk,
-		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
-		AutoAssignOpenJTalk: false,
-		StyleID:             speech.DefaultStyleID,
-		SpeedScale:          1.0,
-		VolumePercent:       speech.DefaultVolumePercent,
-		MaxChars:            speech.DefaultMaxChunkRunes,
-		AutoReadTextInVoice: true,
-		ReadVCMembersOnly:   false,
-		AllowMemberDict:     true,
-	}
-}
-
-func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
-	guildCfg := b.defaultGuildSettings(guildID)
-	if b.store != nil {
-		loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
-		if err != nil {
-			return speech.NormalizeRequest(speech.SynthesisRequest{
-				Provider:      guildCfg.DefaultProvider,
-				VoiceID:       guildCfg.DefaultVoiceID,
-				SpeedScale:    guildCfg.SpeedScale,
-				VolumePercent: guildCfg.VolumePercent,
-			}), guildCfg, "guild_default", err
-		}
-		guildCfg = loaded
-
-		pref, err := b.settingsCache.ResolveUserPref(ctx, b.store, guildID, userID)
-		if err != nil {
-			return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", err
-		}
-		if pref != nil {
-			if pref.IsAuto {
-				if !guildCfg.AutoAssignOpenJTalk {
-					return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", nil
-				}
-				req := speech.NormalizeRequest(speech.SynthesisRequest{
-					Provider:      pref.Provider,
-					VoiceID:       pref.VoiceID,
-					StyleID:       pref.StyleID,
-					SpeedScale:    pref.SpeedScale,
-					PitchScale:    pref.PitchScale,
-					AlphaScale:    pref.AlphaScale,
-					VolumePercent: guildCfg.VolumePercent,
-				})
-				return req, guildCfg, "guild_auto_assigned", nil
-			}
-			source := "global_pref"
-			if pref.GuildID != "" {
-				source = "guild_override"
-			}
-			req := speech.NormalizeRequest(speech.SynthesisRequest{
-				Provider:      pref.Provider,
-				VoiceID:       pref.VoiceID,
-				StyleID:       pref.StyleID,
-				SpeedScale:    pref.SpeedScale,
-				PitchScale:    pref.PitchScale,
-				AlphaScale:    pref.AlphaScale,
-				VolumePercent: guildCfg.VolumePercent,
-			})
-			return req, guildCfg, source, nil
-		}
-	}
-
-	req := b.resolveGuildDefaultRequest(guildCfg)
-	source := "guild_default"
-	if guildCfg.AutoAssignOpenJTalk {
-		source = "guild_auto_pending"
-	}
-	return req, guildCfg, source, nil
-}
-
-func (b *Bot) resolveOrAssignUserSynthesisRequest(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
-	req, guildCfg, source, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
-	if err != nil || source != "guild_auto_pending" || b.store == nil {
-		return req, guildCfg, source, err
-	}
-	return b.assignRandomUserVoice(ctx, guildID, userID, guildCfg)
-}
-
-func (b *Bot) buildGuildUsageCounts(ctx context.Context, guildID string) map[speech.RandomVoiceCandidate]int {
-	counts := make(map[speech.RandomVoiceCandidate]int)
-	if b.store == nil {
-		return counts
-	}
-	prefs, err := b.store.ListGuildUserPrefs(ctx, guildID)
-	if err != nil {
-		return counts
-	}
-	for _, p := range prefs {
-		c := speech.RandomVoiceCandidate{
-			Provider:   p.Provider,
-			VoiceID:    p.VoiceID,
-			StyleID:    p.StyleID,
-			PitchScale: p.PitchScale,
-		}
-		if p.Provider == speech.ProviderVoicevox {
-			c.VoiceID = ""
-			c.PitchScale = speech.ClampVoicevoxPitch(c.PitchScale)
-		} else {
-			c.StyleID = 0
-		}
-		counts[c]++
-	}
-	return counts
-}
-
-func (b *Bot) assignRandomUserVoice(ctx context.Context, guildID, userID string, guildCfg store.TTSGuildSettings) (speech.SynthesisRequest, store.TTSGuildSettings, string, error) {
-	pool := speech.RandomVoicePool(guildCfg.DefaultProvider, b.catalog)
-	counts := b.buildGuildUsageCounts(ctx, guildID)
-	pick, ok := speech.PickRandomVoiceCandidate(pool, counts, nil, nil)
-	if !ok {
-		return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", nil
-	}
-
-	styleID := speech.DefaultStyleID
-	voiceID := pick.VoiceID
-	if pick.Provider == speech.ProviderVoicevox {
-		styleID = pick.StyleID
-		voiceID = ""
-	}
-	newPref := store.TTSUserPref{
-		GuildID:    guildID,
-		UserID:     userID,
-		Provider:   pick.Provider,
-		VoiceID:    voiceID,
-		StyleID:    styleID,
-		SpeedScale: guildCfg.SpeedScale,
-		PitchScale: pick.PitchScale,
-		IsAuto:     true,
-	}
-	if _, err := b.store.InsertTTSUserPrefIfAbsent(ctx, newPref); err != nil {
-		b.logger.Warn("failed to persist lazy random voice assignment",
-			slog.String("guild_id", guildID),
-			slog.String("user_id", userID),
-			slog.Any("err", err),
-		)
-		return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", nil
-	}
-	b.invalidateUserPref(guildID, userID)
-	return b.resolveUserSynthesisRequest(ctx, guildID, userID)
-}
-
-func (b *Bot) rerollUserRandomVoice(ctx context.Context, guildID, userID string) (speech.SynthesisRequest, store.TTSGuildSettings, string, string, error) {
-	curReq, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
-	if err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
-	}
-	pool := speech.RandomVoicePool(guildCfg.DefaultProvider, b.catalog)
-	counts := b.buildGuildUsageCounts(ctx, guildID)
-	exclude := speech.RandomVoiceCandidate{
-		Provider:   curReq.Provider,
-		VoiceID:    curReq.VoiceID,
-		StyleID:    curReq.StyleID,
-		PitchScale: curReq.PitchScale,
-	}
-	if curReq.Provider == speech.ProviderVoicevox {
-		exclude.VoiceID = ""
-	} else {
-		exclude.StyleID = 0
-	}
-	pick, ok := speech.PickRandomVoiceCandidate(pool, counts, &exclude, nil)
-	if !ok {
-		return curReq, guildCfg, "guild_default", "⚠️ 抽選できる声が見つかりませんでした。", nil
-	}
-
-	styleID := speech.DefaultStyleID
-	voiceID := pick.VoiceID
-	if pick.Provider == speech.ProviderVoicevox {
-		styleID = pick.StyleID
-		voiceID = ""
-	}
-
-	isAuto := false
-	if guildCfg.AutoAssignOpenJTalk {
-		globalPref, gErr := b.store.GetTTSUserPref(ctx, "", userID)
-		if gErr == nil && (globalPref == nil || globalPref.IsAuto) {
-			isAuto = true
-		}
-	}
-
-	if err := b.store.UpsertTTSUserPref(ctx, store.TTSUserPref{
-		GuildID:    guildID,
-		UserID:     userID,
-		Provider:   pick.Provider,
-		VoiceID:    voiceID,
-		StyleID:    styleID,
-		SpeedScale: curReq.SpeedScale,
-		PitchScale: pick.PitchScale,
-		IsAuto:     isAuto,
-	}); err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
-	}
-	b.invalidateUserPref(guildID, userID)
-	updatedReq, updatedCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildID, userID)
-	if err != nil {
-		return speech.SynthesisRequest{}, store.TTSGuildSettings{}, "", "", err
-	}
-	label := b.formatVoiceLabel(updatedReq.Provider, updatedReq.VoiceID, updatedReq.StyleID)
-	dice := b.emojis.Markdown(appemoji.EmojiTTSDice, "🎲")
-	notice := fmt.Sprintf("%s ボイスを引き直しました: **%s**", dice, label)
-	return updatedReq, updatedCfg, newSource, notice, nil
-}
-
-func (b *Bot) resolveGuildDefaultRequest(guildCfg store.TTSGuildSettings) speech.SynthesisRequest {
-	switch guildCfg.DefaultProvider {
-	case speech.ProviderVoicevox:
-		return speech.NormalizeRequest(speech.SynthesisRequest{
-			Provider:      speech.ProviderVoicevox,
-			StyleID:       guildCfg.StyleID,
-			SpeedScale:    guildCfg.SpeedScale,
-			VolumePercent: guildCfg.VolumePercent,
-		})
-	case speech.ProviderChibi:
-		voiceID := guildCfg.DefaultVoiceID
-		if _, ok := speech.LookupChibiVoice(voiceID); !ok {
-			voiceID = speech.DefaultChibiVoiceID
-		}
-		return speech.NormalizeRequest(speech.SynthesisRequest{
-			Provider:      speech.ProviderChibi,
-			VoiceID:       voiceID,
-			SpeedScale:    guildCfg.SpeedScale,
-			VolumePercent: guildCfg.VolumePercent,
-		})
-	default:
-		return speech.NormalizeRequest(speech.SynthesisRequest{
-			Provider:      speech.ProviderOpenJTalk,
-			VoiceID:       guildCfg.DefaultVoiceID,
-			SpeedScale:    guildCfg.SpeedScale,
-			VolumePercent: guildCfg.VolumePercent,
-		})
-	}
+	b.prewarmCoord.runJoinPrewarm(guildID, styleID)
 }
 
 type disgoVoiceInspector struct {

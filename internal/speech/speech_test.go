@@ -1468,22 +1468,19 @@ func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
 	// 2. Concurrent lock-free sessionOpusProvider swap/read/skip/close.
 	sp := newSessionOpusProvider()
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
+	wg.Go(func() {
+		for i := range 200 {
 			sp.SetUtterance(newUtteranceOpusProvider(blob))
 			if i%5 == 0 {
 				sp.SkipCurrent()
 			}
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 500; i++ {
+	})
+	wg.Go(func() {
+		for range 500 {
 			_, _ = sp.ProvideOpusFrame()
 		}
-	}()
+	})
 	wg.Wait()
 	sp.Close()
 	if _, err := sp.ProvideOpusFrame(); err != io.EOF {
@@ -2482,22 +2479,30 @@ func TestPipelineRecoverVoiceConnEmptyVCNonRecoverableStaleAndWrapper(t *testing
 		}
 		mu.Unlock()
 
-		// Test 4014 delegation on a fresh wrapped conn: must invoke disgo's closeHandler -> removeFn.
+		// Test 4014 and 4004 delegation on a fresh wrapped conn.
+		// Under disgo v0.21.0 (PR #693), 4014 (Disconnected) invokes handleDisconnected()
+		// and keeps the conn open awaiting move/kick VoiceStateUpdate (removeFn not called),
+		// while non-recoverable codes like 4004 (AuthenticationFailed) close and call removeFn.
 		removedCalls.Store(0)
-		var captured4014 voice.CloseHandlerFunc
-		factory4014 := newRecoveringConnCreateFuncWithGateway(p, func(_ godave.Session, _ voice.EventHandlerFunc, closeHandler voice.CloseHandlerFunc, _ ...voice.GatewayConfigOpt) voice.Gateway {
-			captured4014 = closeHandler
+		var capturedDelegateClose voice.CloseHandlerFunc
+		factoryClose := newRecoveringConnCreateFuncWithGateway(p, func(_ godave.Session, _ voice.EventHandlerFunc, closeHandler voice.CloseHandlerFunc, _ ...voice.GatewayConfigOpt) voice.Gateway {
+			capturedDelegateClose = closeHandler
 			return &stubCloseGateway{}
 		})
-		conn4014 := factory4014(guildID, botID, stateUpdateFn, removeFn)
+		connClose := factoryClose(guildID, botID, stateUpdateFn, removeFn)
 		p.mu.Lock()
 		sess.moving = false
-		sess.setConn(conn4014)
+		sess.setConn(connClose)
 		p.mu.Unlock()
 
-		captured4014(nil, &websocket.CloseError{Code: 4014, Text: "Disconnected"})
+		capturedDelegateClose(nil, &websocket.CloseError{Code: 4014, Text: "Disconnected"})
+		if removedCalls.Load() != 0 {
+			t.Fatalf("expected disgo v0.21.0 handleDisconnected to keep conn open on 4014, got removeFn calls=%d", removedCalls.Load())
+		}
+
+		capturedDelegateClose(nil, &websocket.CloseError{Code: 4004, Text: "Authentication failed"})
 		if removedCalls.Load() != 1 {
-			t.Fatalf("expected disgo default closeHandler to run and call removeFn on 4014, got %d", removedCalls.Load())
+			t.Fatalf("expected disgo default closeHandler to run and call removeFn on 4004, got %d", removedCalls.Load())
 		}
 	})
 }

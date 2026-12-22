@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,74 +70,42 @@ func BurstSpeedBoostMultiplier(pending int) float64 {
 	}
 }
 
-// ClampSpeedScale clamps speed_scale to [0.50, 2.00], defaulting invalid/non-positive values to 1.00.
-func ClampSpeedScale(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return 1.0
+func clampFinite(v, lo, hi, fallback float64, requirePositive bool) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || (requirePositive && v <= 0) {
+		return fallback
 	}
-	if v < MinSpeedScale {
-		return MinSpeedScale
+	if v < lo {
+		return lo
 	}
-	if v > MaxSpeedScale {
-		return MaxSpeedScale
+	if v > hi {
+		return hi
 	}
 	return v
+}
+
+// ClampSpeedScale clamps speed_scale to [0.50, 2.00], defaulting invalid/non-positive values to 1.00.
+func ClampSpeedScale(v float64) float64 {
+	return clampFinite(v, MinSpeedScale, MaxSpeedScale, 1.0, true)
 }
 
 // ClampOpenJTalkPitch clamps Open JTalk additional half-tone (-fm) to [-12.0, +12.0].
 func ClampOpenJTalkPitch(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0.0
-	}
-	if v < MinOpenJTalkPitch {
-		return MinOpenJTalkPitch
-	}
-	if v > MaxOpenJTalkPitch {
-		return MaxOpenJTalkPitch
-	}
-	return v
+	return clampFinite(v, MinOpenJTalkPitch, MaxOpenJTalkPitch, 0.0, false)
 }
 
 // ClampChibiPitch clamps Chibi-TTS pitch shift in semitones to [-6.0, +6.0].
 func ClampChibiPitch(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0.0
-	}
-	if v < MinChibiPitch {
-		return MinChibiPitch
-	}
-	if v > MaxChibiPitch {
-		return MaxChibiPitch
-	}
-	return v
+	return clampFinite(v, MinChibiPitch, MaxChibiPitch, 0.0, false)
 }
 
 // ClampVoicevoxPitch clamps VOICEVOX pitch_scale to [-0.15, +0.15].
 func ClampVoicevoxPitch(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0.0
-	}
-	if v < MinVoicevoxPitch {
-		return MinVoicevoxPitch
-	}
-	if v > MaxVoicevoxPitch {
-		return MaxVoicevoxPitch
-	}
-	return v
+	return clampFinite(v, MinVoicevoxPitch, MaxVoicevoxPitch, 0.0, false)
 }
 
 // ClampOpenJTalkAlpha clamps Open JTalk all-pass constant (-a) to [0.40, 0.70].
 func ClampOpenJTalkAlpha(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0.55
-	}
-	if v < MinOpenJTalkAlpha {
-		return MinOpenJTalkAlpha
-	}
-	if v > MaxOpenJTalkAlpha {
-		return MaxOpenJTalkAlpha
-	}
-	return v
+	return clampFinite(v, MinOpenJTalkAlpha, MaxOpenJTalkAlpha, 0.55, false)
 }
 
 func providerPitchMax(provider string) float64 {
@@ -196,10 +165,7 @@ func DenormalizePitchFromScale(provider string, normPitch float64) float64 {
 // NormalizeRequest normalizes provider name, text whitespace, voice/style defaults, and acoustic clamps.
 func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 	out := req
-	out.Provider = strings.ToLower(strings.TrimSpace(out.Provider))
-	if out.Provider == "" {
-		out.Provider = ProviderOpenJTalk
-	}
+	out.Provider = cmp.Or(strings.ToLower(strings.TrimSpace(out.Provider)), ProviderOpenJTalk)
 	out.Text = strings.TrimSpace(out.Text)
 	out.SpeedScale = ClampSpeedScale(out.SpeedScale)
 	out.VolumePercent = NormalizeVolumePercent(out.VolumePercent)
@@ -216,17 +182,11 @@ func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 		out.VoiceID = ""
 		out.AlphaScale = nil
 	case ProviderChibi:
-		out.VoiceID = strings.ToLower(strings.TrimSpace(out.VoiceID))
-		if out.VoiceID == "" {
-			out.VoiceID = DefaultChibiVoiceID
-		}
+		out.VoiceID = cmp.Or(strings.ToLower(strings.TrimSpace(out.VoiceID)), DefaultChibiVoiceID)
 		out.PitchScale = ClampChibiPitch(out.PitchScale)
 		out.AlphaScale = nil
 	default:
-		out.VoiceID = strings.TrimSpace(out.VoiceID)
-		if out.VoiceID == "" {
-			out.VoiceID = DefaultOpenJTalkVoiceID
-		}
+		out.VoiceID = cmp.Or(strings.TrimSpace(out.VoiceID), DefaultOpenJTalkVoiceID)
 		out.PitchScale = ClampOpenJTalkPitch(out.PitchScale)
 		if out.AlphaScale != nil {
 			a := ClampOpenJTalkAlpha(*out.AlphaScale)
@@ -292,7 +252,7 @@ type inFlightWrite struct {
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
 type Router struct {
 	providers       map[string]SpeechProvider
-	store           *store.Store
+	store           store.AudioCacheStore
 	maxCache        int64
 	logger          *slog.Logger
 	nowFn           func() time.Time
@@ -345,7 +305,7 @@ func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
 }
 
 // NewRouter creates a multi-provider Synthesizer router.
-func NewRouter(st *store.Store, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
+func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -369,14 +329,12 @@ func NewRouter(st *store.Store, logger *slog.Logger, opts []RouterOption, provid
 	if !r.syncCacheWrites && r.store != nil {
 		r.inFlightWrites = make(map[string]inFlightWrite)
 		r.cacheWriteCh = make(chan cacheWriteJob, cacheWriteQueueSize)
-		r.writeWG.Add(1)
-		go r.runCacheWriter()
+		r.writeWG.Go(r.runCacheWriter)
 	}
 	return r
 }
 
 func (r *Router) runCacheWriter() {
-	defer r.writeWG.Done()
 	for job := range r.cacheWriteCh {
 		wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := r.store.PutAudioCache(wCtx, job.entry, r.maxCache); err != nil {

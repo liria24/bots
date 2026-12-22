@@ -1157,9 +1157,7 @@ func TestSafetyFilterConcurrentInvalidateAndFilterNeverBypassesBlocklist(t *test
 	errCh := make(chan error, 16)
 	stop := make(chan struct{})
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stop:
@@ -1168,13 +1166,11 @@ func TestSafetyFilterConcurrentInvalidateAndFilterNeverBypassesBlocklist(t *test
 				sf.Invalidate()
 			}
 		}
-	}()
+	})
 
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 40; j++ {
+	for range 4 {
+		wg.Go(func() {
+			for range 40 {
 				out, err := sf.FilterItems(ctx, items)
 				if err != nil {
 					errCh <- err
@@ -1185,7 +1181,7 @@ func TestSafetyFilterConcurrentInvalidateAndFilterNeverBypassesBlocklist(t *test
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	time.Sleep(15 * time.Millisecond)

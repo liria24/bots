@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -207,9 +208,7 @@ func (v *Verifier) Verify(ctx context.Context, bearerToken string) (VerifiedIden
 	var claims cloudflareClaims
 	parsedTok, err := parser.ParseWithClaims(tokenStr, &claims, func(tok *jwt.Token) (any, error) {
 		kid, _ := tok.Header["kid"].(string)
-		if kid == "" {
-			kid = kidRaw
-		}
+		kid = cmp.Or(kid, kidRaw)
 		return v.jwks.GetKey(ctx, issuer, jwksURL, kid)
 	})
 	if err != nil || !parsedTok.Valid {
