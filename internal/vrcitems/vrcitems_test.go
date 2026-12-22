@@ -1347,3 +1347,266 @@ func TestBroadcasterUpdateChannelNSFWIgnoresUnsubscribedAndClampsMetadata(t *tes
 		t.Fatal("expected >512-char URL and ShopURL to be omitted")
 	}
 }
+
+type hookedOnboardingRest struct {
+	getAccessTokenFn func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error)
+	deleteWebhookFn  func(snowflake.ID, string, ...rest.RequestOpt) error
+	getChannelFn     func(snowflake.ID, ...rest.RequestOpt) (discord.Channel, error)
+	getGuildChannels func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error)
+	createMessageFn  func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error)
+}
+
+func (h *hookedOnboardingRest) GetAccessToken(clientID snowflake.ID, clientSecret, code, redirectURI string, opts ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+	return h.getAccessTokenFn(clientID, clientSecret, code, redirectURI, opts...)
+}
+
+func (h *hookedOnboardingRest) DeleteWebhookWithToken(webhookID snowflake.ID, webhookToken string, opts ...rest.RequestOpt) error {
+	return h.deleteWebhookFn(webhookID, webhookToken, opts...)
+}
+
+func (h *hookedOnboardingRest) GetChannel(channelID snowflake.ID, opts ...rest.RequestOpt) (discord.Channel, error) {
+	return h.getChannelFn(channelID, opts...)
+}
+
+func (h *hookedOnboardingRest) GetGuildChannels(guildID snowflake.ID, opts ...rest.RequestOpt) ([]discord.GuildChannel, error) {
+	return h.getGuildChannels(guildID, opts...)
+}
+
+func (h *hookedOnboardingRest) CreateMessage(channelID snowflake.ID, msg discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error) {
+	return h.createMessageFn(channelID, msg, opts...)
+}
+
+func TestOnboardingOAuthCallbackParallelizesAndDetachesNotifications(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	var textTok discord.AccessTokenResponse
+	if err := json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}
+	}`), &textTok); err != nil {
+		t.Fatalf("unmarshal text token: %v", err)
+	}
+
+	deleteStarted := make(chan struct{})
+	getChannelStarted := make(chan struct{})
+	confirmStarted := make(chan struct{})
+	releaseConfirm := make(chan struct{})
+	var webhookDeleted, confirmDone atomic.Bool
+
+	rc := &hookedOnboardingRest{
+		getAccessTokenFn: func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+			return &textTok, nil
+		},
+		deleteWebhookFn: func(snowflake.ID, string, ...rest.RequestOpt) error {
+			close(deleteStarted)
+			select {
+			case <-getChannelStarted:
+			case <-time.After(2 * time.Second):
+				return errors.New("DeleteWebhookWithToken did not overlap with GetChannel")
+			}
+			webhookDeleted.Store(true)
+			return nil
+		},
+		getChannelFn: func(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+			close(getChannelStarted)
+			select {
+			case <-deleteStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("GetChannel did not overlap with DeleteWebhookWithToken")
+			}
+			return makeTextChannel(id, 777, false), nil
+		},
+		getGuildChannels: func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error) {
+			return nil, nil
+		},
+		createMessageFn: func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error) {
+			close(confirmStarted)
+			<-releaseConfirm
+			confirmDone.Store(true)
+			return &discord.Message{}, nil
+		},
+	}
+
+	mgr := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil)
+	mgr.SetRestClient(rc)
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	res, err := mgr.HandleOAuthCallback(reqCtx, "auth-code-parallel")
+	if err != nil {
+		t.Fatalf("HandleOAuthCallback failed: %v", err)
+	}
+	if !res.TempWebhookCleanedUp || !webhookDeleted.Load() {
+		t.Fatal("expected temporary webhook deleted before HandleOAuthCallback returned")
+	}
+	sub, err := st.GetSubscription(ctx, "777")
+	if err != nil || sub == nil || sub.ChannelID != "555" {
+		t.Fatalf("expected subscription persisted before HandleOAuthCallback returned, got sub=%+v err=%v", sub, err)
+	}
+
+	// Cancelling the request context immediately after callback return must not abort confirmation delivery.
+	reqCancel()
+
+	select {
+	case <-confirmStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmation CreateMessage did not start")
+	}
+	if confirmDone.Load() {
+		t.Fatal("confirmation CreateMessage finished before release")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		mgr.Shutdown()
+		close(shutdownDone)
+	}()
+
+	select {
+	case <-shutdownDone:
+		t.Fatal("Shutdown returned before in-flight confirmation CreateMessage completed")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseConfirm)
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown timed out waiting for confirmation CreateMessage")
+	}
+	if !confirmDone.Load() {
+		t.Fatal("expected confirmation CreateMessage to complete before Shutdown returned")
+	}
+
+	// Unsupported channel (forum) must also delete the temp webhook before returning and detach fallback card delivery.
+	var forumTok discord.AccessTokenResponse
+	if err := json.Unmarshal([]byte(`{
+		"access_token":"at",
+		"token_type":"Bearer",
+		"expires_in":3600,
+		"refresh_token":"rt",
+		"scope":"bot applications.commands webhook.incoming",
+		"webhook":{"id":"889","token":"wh-tok2","channel_id":"666","guild_id":"777"}
+	}`), &forumTok); err != nil {
+		t.Fatalf("unmarshal forum token: %v", err)
+	}
+
+	fallbackStarted := make(chan struct{})
+	releaseFallback := make(chan struct{})
+	var forumWebhookDeleted, fallbackSent atomic.Bool
+
+	rcForum := &hookedOnboardingRest{
+		getAccessTokenFn: func(snowflake.ID, string, string, string, ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+			return &forumTok, nil
+		},
+		deleteWebhookFn: func(snowflake.ID, string, ...rest.RequestOpt) error {
+			forumWebhookDeleted.Store(true)
+			return nil
+		},
+		getChannelFn: func(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+			return makeForumChannel(id, 777), nil
+		},
+		getGuildChannels: func(snowflake.ID, ...rest.RequestOpt) ([]discord.GuildChannel, error) {
+			close(fallbackStarted)
+			<-releaseFallback
+			return []discord.GuildChannel{makeTextChannel(555, 777, false)}, nil
+		},
+		createMessageFn: func(snowflake.ID, discord.MessageCreate, ...rest.RequestOpt) (*discord.Message, error) {
+			fallbackSent.Store(true)
+			return &discord.Message{}, nil
+		},
+	}
+
+	mgr2 := NewOnboardingManager(st, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil)
+	mgr2.SetRestClient(rcForum)
+
+	forumRes, err := mgr2.HandleOAuthCallback(ctx, "auth-code-forum")
+	if !errors.Is(err, ErrUnsupportedChannelType) {
+		t.Fatalf("expected ErrUnsupportedChannelType, got %v", err)
+	}
+	if !forumRes.TempWebhookCleanedUp || !forumRes.ChannelRejected || !forumWebhookDeleted.Load() {
+		t.Fatalf("expected temp webhook deleted and channel rejected, got res=%+v deleted=%v", forumRes, forumWebhookDeleted.Load())
+	}
+
+	select {
+	case <-fallbackStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fallback setup card task did not start")
+	}
+	if fallbackSent.Load() {
+		t.Fatal("fallback setup card was sent before GetGuildChannels was released")
+	}
+
+	close(releaseFallback)
+	mgr2.Shutdown()
+	if !fallbackSent.Load() {
+		t.Fatal("expected fallback setup card to complete before Shutdown returned")
+	}
+}
+
+func TestOnboardingShutdownCancelsStuckAsyncTaskAndRejectsNewTasks(t *testing.T) {
+	mgr := NewOnboardingManager(nil, 999, "secret", "https://bot.example/oauth/vrc-items/callback", "hmac-secret", nil)
+	mgr.shutdownDrainTimeout = 40 * time.Millisecond
+
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	var cancelled, ranAfterShutdown atomic.Bool
+
+	mgr.runAsync("stuck-task", func(taskCtx context.Context) {
+		close(started)
+		<-taskCtx.Done()
+		cancelled.Store(true)
+		close(finished)
+	})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stuck task did not start")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		mgr.Shutdown()
+		close(shutdownDone)
+	}()
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown hung instead of cancelling stuck async task")
+	}
+	if !cancelled.Load() {
+		t.Fatal("expected stuck task context to be cancelled by Shutdown")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("expected stuck task goroutine to finish before Shutdown returned")
+	}
+
+	mgr.runAsync("after-shutdown", func(context.Context) {
+		ranAfterShutdown.Store(true)
+	})
+	shutdownAgain := make(chan struct{})
+	go func() {
+		mgr.Shutdown()
+		close(shutdownAgain)
+	}()
+	select {
+	case <-shutdownAgain:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Shutdown call did not return promptly")
+	}
+	if ranAfterShutdown.Load() {
+		t.Fatal("expected async task submitted after Shutdown to be rejected")
+	}
+}
