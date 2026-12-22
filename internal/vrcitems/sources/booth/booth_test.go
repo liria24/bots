@@ -213,13 +213,18 @@ func TestBoothEnrichItemAndGracefulFallback(t *testing.T) {
 
 	src := NewSource(WithBaseURL(srv.URL))
 	base := src.ID()
-	item, err := src.EnrichItem(context.Background(), srcTestBaseItem(base, "999"))
+	baseItem := srcTestBaseItem(base, "999")
+	baseItem.ShopAvatarURL = "https://booth.pximg.net/c/48x48/old-avatar.jpg"
+	item, err := src.EnrichItem(context.Background(), baseItem)
 	if err != nil {
 		t.Fatalf("EnrichItem: %v", err)
 	}
 	if item.Category != "3D衣装" || len(item.ImageURLs) != 3 || len(item.Tags) != 3 || len(item.Variations) != 2 ||
 		item.Variations[1].Price != "¥ 3,800" || item.ShopName != "Example Atelier" || item.PriceJPY == nil || *item.PriceJPY != 2500 {
 		t.Fatalf("unexpected enriched item: %+v", item)
+	}
+	if item.ShopAvatarURL != "https://booth.pximg.net/shop.jpg" {
+		t.Fatalf("expected ShopAvatarURL upgraded from detail JSON, got %q", item.ShopAvatarURL)
 	}
 	if item.ThumbnailURL != "https://booth.pximg.net/item/1.jpg" {
 		t.Fatalf("expected ThumbnailURL synced to first original image, got %q", item.ThumbnailURL)

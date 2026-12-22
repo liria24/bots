@@ -20,6 +20,7 @@
 
 - 全 Bot（`tts` / `liria` / `vrc-items`）のスラッシュコマンド定義は必ず `guildguard.EnforceGuildOnlyCommands(cmds)` でラップしてください。
 - 全 Bot の全インタラクションハンドラ（Slash Command / Autocomplete / Component / Modal Submit）の先頭で必ず `guildguard.RequireGuild(e.GuildID())` を検証してください（DM / グループ DM での実行拒否のみを行い、サーバー ID の許可リストや自動退出ガードは設けません）。
+  - **限定例外**: `vrc-items` のコンポーネントハンドラに限り、Bot 導入直後の DM 初期設定カード（`vrcitems:dm_*` かつ 1対1 DM `ChannelTypeDM`）のみ許可します。対象サーバーに対する「サーバー管理」／「管理者」権限またはオーナーであることを毎回 Discord REST API で検証してください。
 
 ## UX・文言・Components V2 規約
 

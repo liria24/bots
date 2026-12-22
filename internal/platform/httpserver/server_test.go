@@ -29,29 +29,80 @@ import (
 )
 
 type fakeOnboardingRest struct {
-	mu              sync.Mutex
-	deletedWebhooks []string
-	sent            map[snowflake.ID]int
-	tokenResp       *discord.AccessTokenResponse
-	channelType     discord.ChannelType
+	mu            sync.Mutex
+	sent          map[snowflake.ID]int
+	tokenResp     *discord.AccessTokenResponse
+	oauthUser     *discord.OAuth2User
+	guild         *discord.RestGuild
+	member        *discord.Member
+	channelType   discord.ChannelType
+	guildChannels []discord.GuildChannel
+	dmChannelID   snowflake.ID
+	createDMErr   error
 }
 
 func (f *fakeOnboardingRest) GetAccessToken(_ snowflake.ID, _ string, _ string, _ string, _ ...rest.RequestOpt) (*discord.AccessTokenResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.tokenResp, nil
 }
-func (f *fakeOnboardingRest) DeleteWebhookWithToken(id snowflake.ID, tok string, _ ...rest.RequestOpt) error {
+func (f *fakeOnboardingRest) GetCurrentUser(_ string, _ ...rest.RequestOpt) (*discord.OAuth2User, error) {
 	f.mu.Lock()
-	f.deletedWebhooks = append(f.deletedWebhooks, id.String()+":"+tok)
+	defer f.mu.Unlock()
+	if f.oauthUser != nil {
+		return f.oauthUser, nil
+	}
+	return &discord.OAuth2User{User: discord.User{ID: 4242}}, nil
+}
+func (f *fakeOnboardingRest) GetGuild(guildID snowflake.ID, _ bool, _ ...rest.RequestOpt) (*discord.RestGuild, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.guild != nil {
+		return f.guild, nil
+	}
+	return &discord.RestGuild{
+		Guild: discord.Guild{ID: guildID, Name: "Test Guild", OwnerID: 4242},
+	}, nil
+}
+func (f *fakeOnboardingRest) GetMember(_ snowflake.ID, _ snowflake.ID, _ ...rest.RequestOpt) (*discord.Member, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.member != nil {
+		return f.member, nil
+	}
+	return nil, &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusNotFound},
+		Code:     rest.JSONErrorCodeMissingAccess,
+		Message:  "Unknown Member",
+	}
+}
+func (f *fakeOnboardingRest) CreateDMChannel(_ snowflake.ID, _ ...rest.RequestOpt) (*discord.DMChannel, error) {
+	f.mu.Lock()
+	err := f.createDMErr
+	id := f.dmChannelID
 	f.mu.Unlock()
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	if id == 0 {
+		id = 9001
+	}
+	var dm discord.DMChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","type":1}`, id)), &dm)
+	return &dm, nil
 }
 func (f *fakeOnboardingRest) GetChannel(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	f.mu.Lock()
+	chType := f.channelType
+	f.mu.Unlock()
 	var ch discord.GuildTextChannel
-	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"777","type":%d,"name":"items"}`, id, f.channelType)), &ch)
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"777","type":%d,"name":"items"}`, id, chType)), &ch)
 	return ch, nil
 }
 func (f *fakeOnboardingRest) GetGuildChannels(_ snowflake.ID, _ ...rest.RequestOpt) ([]discord.GuildChannel, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.guildChannels, nil
 }
 func (f *fakeOnboardingRest) CreateMessage(channelID snowflake.ID, _ discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
 	f.mu.Lock()
@@ -61,6 +112,21 @@ func (f *fakeOnboardingRest) CreateMessage(channelID snowflake.ID, _ discord.Mes
 	f.sent[channelID]++
 	f.mu.Unlock()
 	return &discord.Message{}, nil
+}
+
+func makeFakeTextGuildChannel(id, guildID snowflake.ID, name string) discord.GuildTextChannel {
+	var ch discord.GuildTextChannel
+	_ = json.Unmarshal([]byte(fmt.Sprintf(`{"id":"%s","guild_id":"%s","type":0,"name":%q}`, id, guildID, name)), &ch)
+	return ch
+}
+
+func assertNoDevJargon(t *testing.T, body string) {
+	t.Helper()
+	for _, forbidden := range []string{"Webhook", "webhook", "クリーンアップ", "Guild ID", "CSRF", "状態トークン", "issuer", "認可コード", "`/setup`"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("user-facing HTML leaked developer jargon %q: %s", forbidden, body)
+		}
+	}
 }
 
 func newTestOIDCServer(t *testing.T) (*httptest.Server, *ecdsa.PrivateKey) {
@@ -140,10 +206,12 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 
 	onboard := vrcitems.NewOnboardingManager(st, 999, "sec", "https://bot.example/oauth/vrc-items/callback", "state-sec", nil)
 	defer onboard.Shutdown()
-	fakeRest := &fakeOnboardingRest{channelType: discord.ChannelTypeGuildText}
-	var tok discord.AccessTokenResponse
-	_ = json.Unmarshal([]byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600,"refresh_token":"rt","scope":"bot applications.commands webhook.incoming","webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}}`), &tok)
-	fakeRest.tokenResp = &tok
+	fakeRest := &fakeOnboardingRest{
+		channelType:   discord.ChannelTypeGuildText,
+		guildChannels: []discord.GuildChannel{makeFakeTextGuildChannel(555, 777, "items")},
+		tokenResp:     &discord.AccessTokenResponse{AccessToken: "at"},
+		dmChannelID:   9001,
+	}
 	onboard.SetRestClient(fakeRest)
 
 	srv := NewServer(
@@ -220,7 +288,7 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 		t.Fatalf("expected 400 when admins field is omitted, got %d (%s)", recAdmMissing.Code, recAdmMissing.Body.String())
 	}
 
-	// 6. GET /install/vrc-items sets state cookie + redirects, callback verifies CSRF & cleans webhook.
+	// 6. GET /install/vrc-items sets state cookie + redirects with identify (no webhook.incoming), callback sends DM setup card.
 	reqInst := httptest.NewRequest(http.MethodGet, "/install/vrc-items", nil)
 	recInst := httptest.NewRecorder()
 	handler.ServeHTTP(recInst, reqInst)
@@ -228,23 +296,28 @@ func TestHTTPServerEndpointsAndSecurityBounds(t *testing.T) {
 		t.Fatalf("expected 302 redirect from /install/vrc-items, got %d", recInst.Code)
 	}
 	loc := recInst.Header().Get("Location")
-	if !strings.Contains(loc, "webhook.incoming") {
-		t.Fatalf("expected webhook.incoming scope in redirect URL, got %s", loc)
+	if !strings.Contains(loc, "identify") || strings.Contains(loc, "webhook.incoming") {
+		t.Fatalf("expected identify scope without webhook.incoming in redirect URL, got %s", loc)
 	}
 	cookies := recInst.Result().Cookies()
 	if len(cookies) == 0 {
 		t.Fatal("expected CSRF state cookie")
 	}
 
-	reqCB := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&guild_id=777&state="+cookies[0].Value+"&iss=https://discord.com", nil)
 	reqCB.AddCookie(cookies[0])
 	recCB := httptest.NewRecorder()
 	handler.ServeHTTP(recCB, reqCB)
 	if recCB.Code != http.StatusOK {
 		t.Fatalf("expected 200 callback, got %d: %s", recCB.Code, recCB.Body.String())
 	}
-	if len(fakeRest.deletedWebhooks) != 1 || fakeRest.deletedWebhooks[0] != "888:wh-tok" {
-		t.Fatalf("expected incoming webhook deleted on callback, got %+v", fakeRest.deletedWebhooks)
+	bodyCB := recCB.Body.String()
+	assertNoDevJargon(t, bodyCB)
+	if !strings.Contains(bodyCB, "https://discord.com/channels/@me/9001") {
+		t.Fatalf("expected DM link in success HTML, got %s", bodyCB)
+	}
+	if fakeRest.sent[9001] != 1 {
+		t.Fatalf("expected 1 DM message sent on callback, got %+v", fakeRest.sent)
 	}
 
 	// 7. POST /v1/notify returns 503 Service Unavailable once dispatcher has shut down.
@@ -287,10 +360,12 @@ func TestHTTPServerHardeningLimitsSecureCookieAndReplay(t *testing.T) {
 
 	onboard := vrcitems.NewOnboardingManager(st, 999, "sec", "https://bots.example/oauth/vrc-items/callback", "state-sec", nil)
 	defer onboard.Shutdown()
-	fakeRest := &fakeOnboardingRest{channelType: discord.ChannelTypeGuildText}
-	var tok discord.AccessTokenResponse
-	_ = json.Unmarshal([]byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600,"refresh_token":"rt","scope":"bot applications.commands webhook.incoming","webhook":{"id":"888","token":"wh-tok","channel_id":"555","guild_id":"777"}}`), &tok)
-	fakeRest.tokenResp = &tok
+	fakeRest := &fakeOnboardingRest{
+		channelType:   discord.ChannelTypeGuildText,
+		guildChannels: []discord.GuildChannel{makeFakeTextGuildChannel(555, 777, "items")},
+		tokenResp:     &discord.AccessTokenResponse{AccessToken: "at"},
+		dmChannelID:   9001,
+	}
 	onboard.SetRestClient(fakeRest)
 
 	srv := NewServer(
@@ -341,24 +416,86 @@ func TestHTTPServerHardeningLimitsSecureCookieAndReplay(t *testing.T) {
 		t.Fatalf("expected Secure state cookie on HTTPS base URL, got %+v", cookies)
 	}
 
-	reqCB1 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB1 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&guild_id=777&state="+cookies[0].Value+"&iss=https://discord.com", nil)
 	reqCB1.AddCookie(cookies[0])
 	recCB1 := httptest.NewRecorder()
 	handler.ServeHTTP(recCB1, reqCB1)
 	if recCB1.Code != http.StatusOK {
-		t.Fatalf("expected first callback 200, got %d", recCB1.Code)
+		t.Fatalf("expected first callback 200, got %d: %s", recCB1.Code, recCB1.Body.String())
 	}
+	assertNoDevJargon(t, recCB1.Body.String())
 	cleared := recCB1.Result().Cookies()
 	if len(cleared) == 0 || cleared[0].MaxAge != -1 || !cleared[0].Secure {
 		t.Fatalf("expected deleted state cookie with Secure:true, got %+v", cleared)
 	}
 
-	reqCB2 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+cookies[0].Value+"&iss=https://discord.com", nil)
+	reqCB2 := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&guild_id=777&state="+cookies[0].Value+"&iss=https://discord.com", nil)
 	reqCB2.AddCookie(cookies[0])
 	recCB2 := httptest.NewRecorder()
 	handler.ServeHTTP(recCB2, reqCB2)
 	if recCB2.Code != http.StatusBadRequest {
 		t.Fatalf("expected replayed state rejected with 400, got %d", recCB2.Code)
+	}
+	assertNoDevJargon(t, recCB2.Body.String())
+
+	// 4. Error pages and DM fallback page contain zero developer jargon.
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"cancel", "/oauth/vrc-items/callback?error=access_denied"},
+		{"bad_iss", "/oauth/vrc-items/callback?iss=https://evil.example"},
+		{"csrf_mismatch", "/oauth/vrc-items/callback?code=c1&guild_id=777&state=bad"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d", tc.name, rec.Code)
+		}
+		assertNoDevJargon(t, rec.Body.String())
+	}
+
+	// Missing guild_id returns 400 without jargon.
+	freshState, _ := onboard.SignState()
+	reqNoGuild := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&state="+freshState, nil)
+	reqNoGuild.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: freshState})
+	recNoGuild := httptest.NewRecorder()
+	handler.ServeHTTP(recNoGuild, reqNoGuild)
+	if recNoGuild.Code != http.StatusBadRequest {
+		t.Fatalf("missing guild_id: expected 400, got %d", recNoGuild.Code)
+	}
+	assertNoDevJargon(t, recNoGuild.Body.String())
+
+	// Non-manager returns 403 without jargon.
+	fakeRest.oauthUser = &discord.OAuth2User{User: discord.User{ID: 9999}}
+	permState, _ := onboard.SignState()
+	reqPerm := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&guild_id=777&state="+permState, nil)
+	reqPerm.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: permState})
+	recPerm := httptest.NewRecorder()
+	handler.ServeHTTP(recPerm, reqPerm)
+	if recPerm.Code != http.StatusForbidden {
+		t.Fatalf("non-manager: expected 403, got %d", recPerm.Code)
+	}
+	assertNoDevJargon(t, recPerm.Body.String())
+
+	// DM fallback returns 200 with fallback channel link and zero jargon.
+	fakeRest.oauthUser = &discord.OAuth2User{User: discord.User{ID: 4242}}
+	fakeRest.createDMErr = &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusForbidden},
+		Code:     rest.JSONErrorCodeCannotSendMessagesToThisUser,
+		Message:  "Cannot send messages to this user",
+	}
+	fbState, _ := onboard.SignState()
+	reqFB := httptest.NewRequest(http.MethodGet, "/oauth/vrc-items/callback?code=c1&guild_id=777&state="+fbState, nil)
+	reqFB.AddCookie(&http.Cookie{Name: oauthStateCookieName, Value: fbState})
+	recFB := httptest.NewRecorder()
+	handler.ServeHTTP(recFB, reqFB)
+	if recFB.Code != http.StatusOK {
+		t.Fatalf("dm fallback: expected 200, got %d", recFB.Code)
+	}
+	assertNoDevJargon(t, recFB.Body.String())
+	if !strings.Contains(recFB.Body.String(), "https://discord.com/channels/777/555") || !strings.Contains(recFB.Body.String(), "#items") {
+		t.Fatalf("dm fallback missing channel link/name: %s", recFB.Body.String())
 	}
 }
 
