@@ -69,8 +69,10 @@ type Broadcaster struct {
 	client   DiscordMessenger
 	emojis   *appemoji.Registry
 
-	nsfwMu    sync.RWMutex
-	nsfwCache map[string]channelNSFWCacheEntry
+	nsfwMu          sync.RWMutex
+	nsfwCache       map[string]channelNSFWCacheEntry
+	subscribedChans map[string]struct{}
+	subscribedKnown bool
 
 	strikeMu         sync.Mutex
 	forbiddenStrikes map[string]int
@@ -129,6 +131,7 @@ func NewBroadcaster(st *store.Store, logger *slog.Logger, opts ...BroadcasterOpt
 		workers:              defaultBroadcastWorkers,
 		forbiddenStrikeLimit: defaultForbiddenStrikeLimit,
 		nsfwCache:            make(map[string]channelNSFWCacheEntry),
+		subscribedChans:      make(map[string]struct{}),
 		forbiddenStrikes:     make(map[string]int),
 	}
 	for _, opt := range opts {
@@ -139,7 +142,9 @@ func NewBroadcaster(st *store.Store, logger *slog.Logger, opts ...BroadcasterOpt
 	return b
 }
 
-// UpdateChannelNSFW refreshes the cached NSFW flag for channelID (e.g. from GUILD_CHANNEL_UPDATE).
+// UpdateChannelNSFW refreshes the cached NSFW flag for channels already cached or
+// currently subscribed (or before the first subscription sync when store is nil),
+// so routine updates across unsubscribed guilds do not thrash the cache limit.
 func (b *Broadcaster) UpdateChannelNSFW(channelID snowflake.ID, isNSFW bool) {
 	if channelID == 0 {
 		return
@@ -147,12 +152,23 @@ func (b *Broadcaster) UpdateChannelNSFW(channelID snowflake.ID, isNSFW bool) {
 	key := channelID.String()
 	now := b.nowFn()
 	b.nsfwMu.Lock()
-	if len(b.nsfwCache) >= channelNSFWCacheLimit {
-		clear(b.nsfwCache)
-	}
-	b.nsfwCache[key] = channelNSFWCacheEntry{
-		isNSFW:    isNSFW,
-		expiresAt: now.Add(b.nsfwTTL),
+	_, inCache := b.nsfwCache[key]
+	_, inSub := b.subscribedChans[key]
+	if inCache || inSub || (!b.subscribedKnown && b.store == nil) {
+		if !inCache && len(b.nsfwCache) >= channelNSFWCacheLimit {
+			for k, ent := range b.nsfwCache {
+				if !now.Before(ent.expiresAt) {
+					delete(b.nsfwCache, k)
+				}
+			}
+			if len(b.nsfwCache) >= channelNSFWCacheLimit {
+				clear(b.nsfwCache)
+			}
+		}
+		b.nsfwCache[key] = channelNSFWCacheEntry{
+			isNSFW:    isNSFW,
+			expiresAt: now.Add(b.nsfwTTL),
+		}
 	}
 	b.nsfwMu.Unlock()
 }
@@ -210,6 +226,16 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 	if err != nil {
 		return fmt.Errorf("list subscriptions: %w", err)
 	}
+	activeChans := make(map[string]struct{}, len(subs))
+	for _, sub := range subs {
+		if sub.ChannelID != "" {
+			activeChans[sub.ChannelID] = struct{}{}
+		}
+	}
+	b.nsfwMu.Lock()
+	b.subscribedChans = activeChans
+	b.subscribedKnown = true
+	b.nsfwMu.Unlock()
 	if len(subs) == 0 {
 		return nil
 	}
@@ -343,7 +369,14 @@ func (b *Broadcaster) resolveChannelNSFW(ctx context.Context, client DiscordMess
 
 	b.nsfwMu.Lock()
 	if len(b.nsfwCache) >= channelNSFWCacheLimit {
-		clear(b.nsfwCache)
+		for k, ent := range b.nsfwCache {
+			if !now.Before(ent.expiresAt) {
+				delete(b.nsfwCache, k)
+			}
+		}
+		if len(b.nsfwCache) >= channelNSFWCacheLimit {
+			clear(b.nsfwCache)
+		}
 	}
 	b.nsfwCache[key] = channelNSFWCacheEntry{
 		isNSFW:    isNSFW,
@@ -367,6 +400,7 @@ func (b *Broadcaster) purgeIfMissingTarget(ctx context.Context, guildID, channel
 	}
 	b.nsfwMu.Lock()
 	delete(b.nsfwCache, channelID)
+	delete(b.subscribedChans, channelID)
 	b.nsfwMu.Unlock()
 	b.clearForbiddenStrike(channelID)
 	return true
@@ -412,6 +446,7 @@ func (b *Broadcaster) recordForbiddenStrikeAndMaybePurge(ctx context.Context, gu
 	}
 	b.nsfwMu.Lock()
 	delete(b.nsfwCache, channelID)
+	delete(b.subscribedChans, channelID)
 	b.nsfwMu.Unlock()
 	return true
 }
@@ -510,11 +545,11 @@ func buildItemCardContainer(
 	}
 	fmt.Fprintf(&header, "### %s", clampTextRunes(title, 180))
 
-	price := strings.TrimSpace(item.Price)
+	price := clampTextRunes(strings.TrimSpace(item.Price), 40)
 	if price == "" {
 		price = "価格不明"
 	}
-	shop := strings.TrimSpace(item.ShopName)
+	shop := clampTextRunes(strings.TrimSpace(item.ShopName), 80)
 	if shop == "" {
 		shop = "Unknown"
 	}
@@ -577,7 +612,7 @@ func buildItemCardContainer(
 
 	var menuGroups []discord.OverflowMenuGroup
 	menuItemsCount := 0
-	if isHTTPURL(item.ShopURL) {
+	if isHTTPURL(item.ShopURL) && len(item.ShopURL) <= 512 {
 		shopLink := discord.NewLinkMenuActionItem("ショップを見る", item.ShopURL).
 			WithEmoji(discord.NewComponentEmoji("🏪")).
 			WithDescription(clampTextRunes(shop, 100))
@@ -591,14 +626,22 @@ func buildItemCardContainer(
 	menuGroups = append(menuGroups, discord.NewOverflowMenuGroup(setupItem).WithLabel("設定"))
 	menuItemsCount++
 
-	linkBtn := discord.NewLinkButton(source.DisplayName()+"で開く", item.URL).
-		WithEmoji(emojis.ComponentEmoji(appemoji.EmojiVRCBooth, "🛍️"))
-
-	sub = append(sub,
-		discord.NewSmallSeparator(),
-		discord.NewActionRow(linkBtn, discord.NewOverflowMenu(menuGroups...)),
-	)
-	compCount += 4 + menuItemsCount // Separator + ActionRow + Button + OverflowMenu + MenuActionItems
+	overflowMenu := discord.NewOverflowMenu(menuGroups...)
+	if isHTTPURL(item.URL) && len(item.URL) <= 512 {
+		linkBtn := discord.NewLinkButton(clampTextRunes(source.DisplayName()+"で開く", 80), item.URL).
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiVRCBooth, "🛍️"))
+		sub = append(sub,
+			discord.NewSmallSeparator(),
+			discord.NewActionRow(linkBtn, overflowMenu),
+		)
+		compCount += 4 + menuItemsCount // Separator + ActionRow + Button + OverflowMenu + MenuActionItems
+	} else {
+		sub = append(sub,
+			discord.NewSmallSeparator(),
+			discord.NewActionRow(overflowMenu),
+		)
+		compCount += 3 + menuItemsCount // Separator + ActionRow + OverflowMenu + MenuActionItems
+	}
 
 	return discord.NewContainer(sub...).WithAccentColor(accent), compCount, textRunes
 }

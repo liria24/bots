@@ -81,6 +81,7 @@ func (b *Bot) Start(ctx context.Context) error {
 	client, err := disgo.New(
 		b.token,
 		bot.WithGatewayConfigOpts(
+			gateway.WithCompression(gateway.CompressionZlibPayload),
 			gateway.WithIntents(gateway.IntentGuilds),
 		),
 		bot.WithCacheConfigOpts(
@@ -109,6 +110,7 @@ func (b *Bot) Start(ctx context.Context) error {
 		}
 		b.mu.Unlock()
 		if shouldClose {
+			b.dispatcher.SetClient(nil)
 			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			client.Close(cCtx)
 			cCancel()
@@ -126,13 +128,19 @@ func (b *Bot) Start(ctx context.Context) error {
 		return fmt.Errorf("liria SetGlobalCommands: %w", err)
 	}
 
-	dCtx, dCancel := context.WithCancel(ctx)
-	defer dCancel()
-	b.dispatcher.Start(dCtx)
-
 	if err := client.OpenGateway(ctx); err != nil {
 		return fmt.Errorf("liria OpenGateway: %w", err)
 	}
+
+	dCtx, dCancel := context.WithCancel(ctx)
+	b.dispatcher.Start(dCtx)
+	defer func() {
+		dCancel()
+		sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		b.dispatcher.Shutdown(sCtx)
+		sCancel()
+	}()
+
 	b.healthy.Store(true)
 	defer b.healthy.Store(false)
 

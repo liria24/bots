@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -353,12 +354,17 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 	case "add":
 		kind := data.String("kind")
 		target := strings.TrimSpace(data.String("target_id"))
+		if target == "" {
+			b.editDeferred(e, "⚠️ 対象IDを指定してください。")
+			return
+		}
 		sourceID := b.resolveCommandSource(data)
 		if _, ok := b.sourceMap[sourceID]; !ok {
 			b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のソースです: `%s`", sourceID))
 			return
 		}
 		reason, _ := data.OptString("reason")
+		reason = clampRunes(strings.TrimSpace(reason), 200)
 		if err := b.store.AddBlocklistEntry(ctx, store.BlocklistEntry{
 			Kind:     kind,
 			SourceID: sourceID,
@@ -410,9 +416,9 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 		}
 		var lines []string
 		for _, ent := range entries {
-			lines = append(lines, fmt.Sprintf("- [%s] `%s:%s` %s", ent.Kind, ent.SourceID, ent.TargetID, ent.Reason))
+			lines = append(lines, fmt.Sprintf("- [%s] `%s:%s` %s", ent.Kind, ent.SourceID, ent.TargetID, clampRunes(strings.TrimSpace(ent.Reason), 100)))
 		}
-		b.editDeferred(e, "**ブロックリスト**:\n"+strings.Join(lines, "\n"))
+		b.editDeferred(e, joinLinesWithinLimit("**ブロックリスト**:\n", lines, 2000))
 	}
 }
 
@@ -441,15 +447,24 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			// Open modal immediately without Defer.
 			_ = e.Modal(guildprofile.BuildEditModal(vrcItemsProfilePrefix))
 		case guildprofile.CustomIDAutoBio(vrcItemsProfilePrefix):
+			if err := e.DeferUpdateMessage(); err != nil {
+				return
+			}
 			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{
 				Bio: func() *string { s := b.buildAutoBio(); return &s }(),
 			})
 			if err != nil {
 				notice = "⚠️ " + err.Error()
 			}
-			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-				guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
-			))
+			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(
+					guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
+				),
+			); uErr != nil {
+				b.logger.Warn("failed to update vrc-items profile card after auto-bio", slog.Any("err", uErr))
+			}
 		}
 
 	case discord.MenuActionItemInteractionData:
@@ -458,22 +473,34 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			card := vrcitems.BuildSetupCardMessage()
 			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
 		case d.CustomID() == guildprofile.CustomIDReset(vrcItemsProfilePrefix):
+			if err := e.DeferUpdateMessage(); err != nil {
+				return
+			}
 			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
 			if err != nil {
 				notice = "⚠️ " + err.Error()
 			}
-			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-				guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
-			))
+			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(
+					guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
+				),
+			); uErr != nil {
+				b.logger.Warn("failed to update vrc-items profile card after reset", slog.Any("err", uErr))
+			}
 		}
 
 	case discord.ChannelSelectMenuInteractionData:
 		if d.CustomID() != vrcitems.CustomIDSetupChannel || len(d.Values) == 0 {
 			return
 		}
+		if err := e.DeferUpdateMessage(); err != nil {
+			return
+		}
 		chID := d.Values[0]
 		if err := validateGuildNotificationChannel(ctx, e.Client().Rest, guildID, chID); err != nil {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent(err.Error()).WithEphemeral(true))
+			_, _ = e.Client().Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent(err.Error()).WithEphemeral(true))
 			return
 		}
 
@@ -495,19 +522,25 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 			ImageMode: mode,
 		}); err != nil {
 			b.logger.Error("failed to upsert subscription from setup card", slog.String("guild_id", guildID.String()), slog.Any("err", err))
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("❌ 保存に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
+			_, _ = e.Client().Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent("❌ 保存に失敗しました。時間をおいて再度お試しください。").WithEphemeral(true))
 			return
 		}
 		if b.onboarding != nil {
 			b.onboarding.CancelPendingOnboarding(guildID)
 		}
 
-		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-			discord.NewContainer(
-				discord.NewTextDisplay("### ✅ 通知先チャンネルを設定しました"),
-				discord.NewTextDisplay(fmt.Sprintf("通知先: <#%s>\n画像表示モード: `%s`", chID.String(), mode)),
-			).WithAccentColor(0x22C55E),
-		))
+		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdateV2(
+				discord.NewContainer(
+					discord.NewTextDisplay("### ✅ 通知先チャンネルを設定しました"),
+					discord.NewTextDisplay(fmt.Sprintf("通知先: <#%s>\n画像表示モード: `%s`", chID.String(), mode)),
+				).WithAccentColor(0x22C55E),
+			),
+		); uErr != nil {
+			b.logger.Warn("failed to update setup card after channel selection", slog.String("guild_id", guildID.String()), slog.Any("err", uErr))
+		}
 
 	case discord.StringSelectMenuInteractionData:
 		if d.CustomID() != vrcitems.CustomIDSetupImageMode || len(d.Values) == 0 {
@@ -679,8 +712,52 @@ func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, conten
 		e.Token(),
 		discord.NewMessageUpdate().WithContent(content),
 	); err != nil {
-		b.logger.Debug("failed to edit deferred response", slog.Any("err", err))
+		b.logger.Warn("failed to edit deferred response", slog.Any("err", err))
 	}
+}
+
+func clampRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= max-1 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func joinLinesWithinLimit(header string, lines []string, maxRunes int) string {
+	var b strings.Builder
+	b.WriteString(header)
+	used := utf8.RuneCountInString(header)
+	for i, line := range lines {
+		extra := utf8.RuneCountInString(line)
+		if i > 0 {
+			extra++
+		}
+		remNote := ""
+		if i < len(lines)-1 {
+			remNote = fmt.Sprintf("\n-# 他 %d 件", len(lines)-i)
+		}
+		if used+extra+utf8.RuneCountInString(remNote) > maxRunes {
+			b.WriteString(fmt.Sprintf("\n-# 他 %d 件", len(lines)-i))
+			break
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+			used++
+		}
+		b.WriteString(line)
+		used += utf8.RuneCountInString(line)
+	}
+	return b.String()
 }
 
 func formatComma(n int64) string {

@@ -206,3 +206,88 @@ func TestBotsDBMigrationV4ToV5AndSessionCatalogTables(t *testing.T) {
 		t.Fatalf("ListSpeakerCatalog: got %+v err=%v", styles, err)
 	}
 }
+
+func TestTTSCacheTinyLFULoadsColdMainBeforeEvictingPromotedWindow(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close(ctx)
+
+	t0 := time.Unix(1750000000, 0).UTC()
+	coldMainKey := sha256HexKey("cold-main")
+	coldMainKey2 := sha256HexKey("cold-main-2")
+	hotWinKey1 := sha256HexKey("hot-win-1")
+	hotWinKey2 := sha256HexKey("hot-win-2")
+	newKey := sha256HexKey("new-insert")
+
+	// maxBytes=100 -> windowBudget=20, mainBudget=80.
+	// Seed 2 cold Main entries (30B each = 60B, score=1.0) and 2 hot Window entries (15B each = 30B, score=5.0).
+	insertRaw := func(key, seg string, size int, score float64, last int64) {
+		blob := make([]byte, size)
+		ts := t0.Add(time.Duration(last) * time.Second).Unix()
+		if _, err := s.ttsCache.writer.ExecContext(ctx,
+			`INSERT INTO tts_audio_cache
+			 (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at)
+			 VALUES (?, 'openjtalk', 'mei_normal', 3, 1.0, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			key, key, blob, size, seg, score, t0.Add(20*time.Second).Unix(), ts, ts,
+		); err != nil {
+			t.Fatalf("insert raw %s: %v", key, err)
+		}
+		winDelta := 0
+		if seg == AudioCacheSegmentWindow {
+			winDelta = size
+		}
+		if _, err := s.ttsCache.writer.ExecContext(ctx,
+			`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes)
+			 VALUES (1, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   total_bytes = tts_cache_meta.total_bytes + ?,
+			   window_bytes = tts_cache_meta.window_bytes + ?;`,
+			size, winDelta, size, winDelta,
+		); err != nil {
+			t.Fatalf("update meta for %s: %v", key, err)
+		}
+		s.cacheKeysMu.Lock()
+		s.addKnownCacheKeyLocked(key)
+		s.cacheKeysMu.Unlock()
+	}
+
+	insertRaw(coldMainKey, AudioCacheSegmentMain, 30, 1.0, 1)
+	insertRaw(coldMainKey2, AudioCacheSegmentMain, 30, 1.0, 2)
+	insertRaw(hotWinKey1, AudioCacheSegmentWindow, 15, 5.0, 3)
+	insertRaw(hotWinKey2, AudioCacheSegmentWindow, 15, 5.0, 4)
+
+	// Trigger admission & eviction:
+	// - Total = 90 + 25 = 115 > 100, Window = 30 + 25 = 55 > 20.
+	// - hot-win-1 (15B, score 5.0) promotes into Main (60+15=75 <= 80).
+	// - hot-win-2 (15B, score 5.0) requires loading cold Main (score 1.0) instead of comparing against promoted hot-win-1 (5.0).
+	if err := s.PutAudioCache(ctx, AudioCacheEntry{
+		CacheKey:       newKey,
+		Provider:       "openjtalk",
+		VoiceID:        "mei_normal",
+		StyleID:        3,
+		SpeedScale:     1.0,
+		TextHash:       newKey,
+		OpusBlob:       make([]byte, 25),
+		LastAccessedAt: t0.Add(20 * time.Second),
+		CreatedAt:      t0.Add(20 * time.Second),
+	}, 100); err != nil {
+		t.Fatalf("PutAudioCache newKey: %v", err)
+	}
+
+	// Both hot Window entries (score 5.0) must survive, while at least one cold Main entry (score 1.0) was evicted.
+	if hit, err := s.GetAudioCache(ctx, hotWinKey1, t0.Add(21*time.Second)); err != nil || hit == nil {
+		t.Fatalf("expected hot-win-1 retained, got hit=%v err=%v", hit != nil, err)
+	}
+	if hit, err := s.GetAudioCache(ctx, hotWinKey2, t0.Add(21*time.Second)); err != nil || hit == nil {
+		t.Fatalf("expected hot-win-2 admitted over cold Main, got hit=%v err=%v", hit != nil, err)
+	}
+	c1, _ := s.GetAudioCache(ctx, coldMainKey, t0.Add(21*time.Second))
+	c2, _ := s.GetAudioCache(ctx, coldMainKey2, t0.Add(21*time.Second))
+	if c1 != nil && c2 != nil {
+		t.Fatal("expected cold Main entry to be evicted to admit hotter Window entry")
+	}
+}

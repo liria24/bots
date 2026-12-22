@@ -138,14 +138,24 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	<-ctx.Done()
 	s.stopped.Store(true)
 
-	drainCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
+	finalDeadline := time.Now().Add(s.shutdownTimeout)
+	reserve := min(5*time.Second, s.shutdownTimeout/3)
+	drainCtx, cancel := context.WithDeadline(context.Background(), finalDeadline)
 	defer cancel()
 
 	var shutdownErrs []error
 	var errMu sync.Mutex
 
-	for _, prio := range priorities {
+	for ti, prio := range priorities {
 		h := handles[prio]
+		tierCtx := drainCtx
+		var tierCancel context.CancelFunc
+		if len(priorities) > 1 && ti < len(priorities)-1 && reserve > 0 {
+			earlierDeadline := finalDeadline.Add(-reserve)
+			if earlierDeadline.After(time.Now()) {
+				tierCtx, tierCancel = context.WithDeadline(drainCtx, earlierDeadline)
+			}
+		}
 		var shutdownWG sync.WaitGroup
 		for _, m := range h.modules {
 			mod := m
@@ -161,7 +171,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 						)
 					}
 				}()
-				if err := mod.Shutdown(drainCtx); err != nil {
+				if err := mod.Shutdown(tierCtx); err != nil {
 					errMu.Lock()
 					shutdownErrs = append(shutdownErrs, fmt.Errorf("%s shutdown: %w", mod.Name(), err))
 					errMu.Unlock()
@@ -169,6 +179,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			}()
 		}
 		shutdownWG.Wait()
+		if tierCancel != nil {
+			tierCancel()
+		}
 		h.cancel()
 		h.wg.Wait()
 	}

@@ -175,14 +175,20 @@ func (b *Bot) Start(ctx context.Context) error {
 	if useSharding {
 		shardOpts := []sharding.ConfigOpt{
 			sharding.WithAutoScaling(true),
-			sharding.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds)),
+			sharding.WithGatewayConfigOpts(
+				gateway.WithCompression(gateway.CompressionZlibPayload),
+				gateway.WithIntents(gateway.IntentGuilds),
+			),
 		}
 		if b.cfg.ShardCount > 0 {
 			shardOpts = append(shardOpts, sharding.WithShardCount(b.cfg.ShardCount))
 		}
 		opts = append(opts, bot.WithShardManagerConfigOpts(shardOpts...))
 	} else {
-		opts = append(opts, bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuilds)))
+		opts = append(opts, bot.WithGatewayConfigOpts(
+			gateway.WithCompression(gateway.CompressionZlibPayload),
+			gateway.WithIntents(gateway.IntentGuilds),
+		))
 	}
 
 	client, err := disgo.New(b.cfg.Token, opts...)
@@ -201,6 +207,10 @@ func (b *Bot) Start(ctx context.Context) error {
 		}
 		b.mu.Unlock()
 		if shouldClose {
+			b.broadcaster.SetClient(nil)
+			if b.onboarding != nil {
+				b.onboarding.SetRestClient(nil)
+			}
 			cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			client.Close(cCtx)
 			cCancel()
@@ -214,6 +224,9 @@ func (b *Bot) Start(ctx context.Context) error {
 	app, err := client.Rest.GetCurrentApplication(rest.WithCtx(ctx))
 	if err != nil {
 		return fmt.Errorf("vrc-items GetCurrentApplication: %w", err)
+	}
+	if b.authz != nil {
+		b.authz.SyncApplication(app)
 	}
 	syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
 	_ = b.emojis.Sync(syncCtx, client.Rest, app.ID, appemoji.VRCItemsSpecs())
@@ -371,8 +384,13 @@ func (b *Bot) updatePresence(ctx context.Context, total *int64) {
 	}
 	opt := gateway.WithCustomActivity(status)
 	if client.HasShardManager() {
+		// Snapshot shard IDs before calling SetPresenceForShard to avoid disgo ShardManager.Shards() self-deadlock.
+		var shardIDs []int
 		for shard := range client.ShardManager.Shards() {
-			_ = client.SetPresenceForShard(ctx, shard.ShardID(), opt, gateway.WithOnlineStatus(discord.OnlineStatusOnline))
+			shardIDs = append(shardIDs, shard.ShardID())
+		}
+		for _, id := range shardIDs {
+			_ = client.SetPresenceForShard(ctx, id, opt, gateway.WithOnlineStatus(discord.OnlineStatusOnline))
 		}
 		return
 	}

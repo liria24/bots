@@ -209,7 +209,8 @@ func NewSafetyFilter(st *store.Store, staticBlockedShops, staticBlockedItems []s
 	return sf
 }
 
-// Invalidate clears the cached dynamic blocklist so the next FilterItems reloads from SQLite.
+// Invalidate marks the cached dynamic blocklist stale so the next FilterItems reloads from SQLite.
+// Existing maps stay intact so concurrent FilterItems calls never observe nil maps.
 func (f *SafetyFilter) Invalidate() {
 	if f == nil {
 		return
@@ -217,8 +218,6 @@ func (f *SafetyFilter) Invalidate() {
 	f.dynVersion.Add(1)
 	f.mu.Lock()
 	f.dynLoaded = false
-	f.dynShops = nil
-	f.dynItems = nil
 	f.mu.Unlock()
 }
 
@@ -228,11 +227,21 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 		return nil, nil
 	}
 
+	var (
+		dynShops map[string]struct{}
+		dynItems map[string]struct{}
+	)
 	if f.store != nil {
-		f.mu.RLock()
-		loaded := f.dynLoaded
-		f.mu.RUnlock()
-		if !loaded {
+		for attempt := 0; attempt < 3; attempt++ {
+			f.mu.RLock()
+			if f.dynLoaded {
+				dynShops = f.dynShops
+				dynItems = f.dynItems
+				f.mu.RUnlock()
+				break
+			}
+			f.mu.RUnlock()
+
 			loadVer := f.dynVersion.Load()
 			entries, err := f.store.ListBlocklist(ctx, "")
 			if err != nil {
@@ -254,13 +263,26 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 				f.dynShops = shops
 				f.dynItems = itemSet
 				f.dynLoaded = true
+				dynShops = shops
+				dynItems = itemSet
+				f.mu.Unlock()
+				break
 			}
 			f.mu.Unlock()
+			// Preserve freshly loaded maps if invalidated repeatedly during reload.
+			dynShops = shops
+			dynItems = itemSet
 		}
 	}
 
 	f.mu.RLock()
-	defer f.mu.RUnlock()
+	if dynShops == nil {
+		dynShops = f.dynShops
+	}
+	if dynItems == nil {
+		dynItems = f.dynItems
+	}
+	f.mu.RUnlock()
 
 	out := make([]CatalogItem, 0, len(items))
 	for _, it := range items {
@@ -268,7 +290,7 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 		if _, blocked := f.blockedItems[itemKey]; blocked {
 			continue
 		}
-		if _, blocked := f.dynItems[itemKey]; blocked {
+		if _, blocked := dynItems[itemKey]; blocked {
 			continue
 		}
 		if it.ShopID != "" {
@@ -276,7 +298,7 @@ func (f *SafetyFilter) FilterItems(ctx context.Context, items []CatalogItem) ([]
 			if _, blocked := f.blockedShops[shopKey]; blocked {
 				continue
 			}
-			if _, blocked := f.dynShops[shopKey]; blocked {
+			if _, blocked := dynShops[shopKey]; blocked {
 				continue
 			}
 		}
