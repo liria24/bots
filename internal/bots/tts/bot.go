@@ -353,7 +353,17 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		logger = slog.Default()
 	}
 	l := logger.With(slog.String("module", "tts"))
-	catalog := speech.NewSpeakerCatalog(st, l)
+	var (
+		audioStore  store.AudioCacheStore
+		configStore store.TTSConfigStore
+		telStore    store.TelemetryStore
+	)
+	if st != nil {
+		audioStore = st
+		configStore = st
+		telStore = st
+	}
+	catalog := speech.NewSpeakerCatalog(configStore, l)
 	prewarm := speech.NewPrewarmTracker(speech.DefaultPrewarmCooldown)
 
 	mode := strings.ToLower(strings.TrimSpace(cfg.Voicevox.Mode))
@@ -420,10 +430,10 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 			},
 		}, l)
 		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
-		vv = speech.NewVoicevoxClient("", nil, st, l, vvOpts...)
+		vv = speech.NewVoicevoxClient("", nil, audioStore, l, vvOpts...)
 	} else {
 		wakeup = speech.NewWakeupGate(cfg.Voicevox.URL, l)
-		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, st, l, vvOpts...)
+		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, audioStore, l, vvOpts...)
 	}
 
 	sharedEnc := speech.NewOpusEncoder()
@@ -461,14 +471,14 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		ojtMetrics = ojtSup
 	}
 	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
-		Store:            st,
+		Store:            telStore,
 		Residency:        residency,
 		VoicevoxMetrics:  vvMetrics,
 		OpenJTalkMetrics: ojtMetrics,
 		Logger:           l,
 	})
-	router := speech.NewRouter(st, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
-	dictCache := speech.NewDictCache(st, l)
+	router := speech.NewRouter(audioStore, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
+	dictCache := speech.NewDictCache(configStore, l)
 	pipeline := speech.NewPipeline(router, l)
 
 	b := &Bot{

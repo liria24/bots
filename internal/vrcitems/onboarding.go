@@ -63,7 +63,7 @@ type OAuthResult struct {
 //   - Path B: Profile-direct bot invite with 15-20s (18s) GUILD_CREATE debounce so OAuth2
 //     callbacks never collide with duplicate setup cards.
 type OnboardingManager struct {
-	store          *store.Store
+	store          store.VRCItemsStore
 	clientID       snowflake.ID
 	clientSecret   string
 	redirectURI    string
@@ -121,7 +121,7 @@ func WithSourceRegistry(reg *SourceRegistry) OnboardingOption {
 
 // NewOnboardingManager creates an OnboardingManager.
 func NewOnboardingManager(
-	st *store.Store,
+	st store.VRCItemsStore,
 	clientID snowflake.ID,
 	clientSecret string,
 	redirectURI string,

@@ -30,7 +30,7 @@ const (
 // Authorizer enforces two-tier RBAC combining Discord Application Owner / Team
 // membership with monotonically fenced service admin snapshots in SQLite.
 type Authorizer struct {
-	store        *store.Store
+	store        store.LiriaStore
 	nowFn        func() time.Time
 	staticOwners map[snowflake.ID]struct{}
 
@@ -39,7 +39,7 @@ type Authorizer struct {
 }
 
 // NewAuthorizer initializes an Authorizer with optional static fallback owner IDs.
-func NewAuthorizer(st *store.Store, fallbackOwners []snowflake.ID, nowFn func() time.Time) *Authorizer {
+func NewAuthorizer(st store.LiriaStore, fallbackOwners []snowflake.ID, nowFn func() time.Time) *Authorizer {
 	if nowFn == nil {
 		nowFn = time.Now
 	}

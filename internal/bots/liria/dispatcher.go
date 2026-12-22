@@ -43,7 +43,7 @@ type DeliveryJob struct {
 // Dispatcher handles asynchronous route resolution, rate-limited Discord delivery,
 // webhook persona delivery, and owner DM fallback without blocking HTTP callers.
 type Dispatcher struct {
-	store   *store.Store
+	store   store.LiriaStore
 	authz   *authz.Authorizer
 	logger  *slog.Logger
 	limiter *rate.Limiter
@@ -61,7 +61,7 @@ type Dispatcher struct {
 }
 
 // NewDispatcher constructs an async notification dispatcher.
-func NewDispatcher(st *store.Store, az *authz.Authorizer, logger *slog.Logger, capacity int) *Dispatcher {
+func NewDispatcher(st store.LiriaStore, az *authz.Authorizer, logger *slog.Logger, capacity int) *Dispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}

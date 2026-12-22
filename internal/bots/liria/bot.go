@@ -45,12 +45,16 @@ func NewBot(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var liriaStore store.LiriaStore
+	if st != nil {
+		liriaStore = st
+	}
 	return &Bot{
 		token:      token,
 		store:      st,
 		registry:   reg,
 		authz:      az,
-		dispatcher: NewDispatcher(st, az, logger.With(slog.String("component", "liria-dispatch")), defaultQueueCapacity),
+		dispatcher: NewDispatcher(liriaStore, az, logger.With(slog.String("component", "liria-dispatch")), defaultQueueCapacity),
 		logger:     logger.With(slog.String("module", "liria")),
 	}
 }

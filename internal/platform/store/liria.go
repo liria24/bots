@@ -113,19 +113,15 @@ func (s *Store) ListBotStatuses(ctx context.Context, botName string, limit int) 
 	if err != nil {
 		return nil, fmt.Errorf("list bot statuses: %w", err)
 	}
-	defer rows.Close()
-
-	var out []BotStatusEntry
-	for rows.Next() {
+	return collectRows(rows, func(r *sql.Rows) (BotStatusEntry, error) {
 		var e BotStatusEntry
 		var ts int64
-		if err := rows.Scan(&e.ID, &e.BotName, &e.Message, &e.ActivityType, &e.SetBy, &ts); err != nil {
-			return nil, fmt.Errorf("scan bot status: %w", err)
+		if err := r.Scan(&e.ID, &e.BotName, &e.Message, &e.ActivityType, &e.SetBy, &ts); err != nil {
+			return BotStatusEntry{}, fmt.Errorf("scan bot status: %w", err)
 		}
 		e.CreatedAt = time.Unix(ts, 0).UTC()
-		out = append(out, e)
-	}
-	return out, rows.Err()
+		return e, nil
+	})
 }
 
 // ApplyServiceAdminSnapshot applies a service admin snapshot if revision > last_applied_revision.
@@ -281,18 +277,16 @@ func (s *Store) IsServiceAdmin(ctx context.Context, serviceID, discordUserID str
 }
 
 func scanAdminGrants(rows *sql.Rows) ([]ServiceAdminGrant, error) {
-	var grants []ServiceAdminGrant
-	for rows.Next() {
+	return collectRows(rows, func(r *sql.Rows) (ServiceAdminGrant, error) {
 		var g ServiceAdminGrant
 		var exp, upd int64
-		if err := rows.Scan(&g.ServiceID, &g.DiscordUserID, &g.DisplayName, &g.Revision, &exp, &upd); err != nil {
-			return nil, fmt.Errorf("scan admin grant: %w", err)
+		if err := r.Scan(&g.ServiceID, &g.DiscordUserID, &g.DisplayName, &g.Revision, &exp, &upd); err != nil {
+			return ServiceAdminGrant{}, fmt.Errorf("scan admin grant: %w", err)
 		}
 		g.LeaseExpiresAt = time.Unix(exp, 0).UTC()
 		g.UpdatedAt = time.Unix(upd, 0).UTC()
-		grants = append(grants, g)
-	}
-	return grants, rows.Err()
+		return g, nil
+	})
 }
 
 // UpsertNotificationRoute creates or updates a notification route.
@@ -426,19 +420,17 @@ func (s *Store) ResolveNotificationRoutes(ctx context.Context, serviceID, topic 
 }
 
 func scanNotificationRoutes(rows *sql.Rows) ([]NotificationRoute, error) {
-	var out []NotificationRoute
-	for rows.Next() {
-		var r NotificationRoute
+	return collectRows(rows, func(r *sql.Rows) (NotificationRoute, error) {
+		var route NotificationRoute
 		var createdAt, updatedAt int64
-		if err := rows.Scan(
-			&r.ID, &r.ServiceID, &r.Topic, &r.GuildID, &r.ChannelID,
-			&r.WebhookID, &r.WebhookToken, &r.CreatedBy, &createdAt, &updatedAt,
+		if err := r.Scan(
+			&route.ID, &route.ServiceID, &route.Topic, &route.GuildID, &route.ChannelID,
+			&route.WebhookID, &route.WebhookToken, &route.CreatedBy, &createdAt, &updatedAt,
 		); err != nil {
-			return nil, fmt.Errorf("scan notification route: %w", err)
+			return NotificationRoute{}, fmt.Errorf("scan notification route: %w", err)
 		}
-		r.CreatedAt = time.Unix(createdAt, 0).UTC()
-		r.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		route.CreatedAt = time.Unix(createdAt, 0).UTC()
+		route.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+		return route, nil
+	})
 }

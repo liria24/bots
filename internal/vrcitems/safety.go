@@ -176,7 +176,7 @@ func isHTTPURL(raw string) bool {
 // SafetyFilter filters out blocked shops/items using both SQLite rules (cached in memory)
 // and static seed exclusions.
 type SafetyFilter struct {
-	store *store.Store
+	store store.VRCItemsStore
 
 	mu           sync.RWMutex
 	blockedShops map[string]struct{} // key: sourceID + ":" + shopID
@@ -189,7 +189,7 @@ type SafetyFilter struct {
 }
 
 // NewSafetyFilter constructs a SafetyFilter with optional static excluded shop/item pairs (`source:id`).
-func NewSafetyFilter(st *store.Store, staticBlockedShops, staticBlockedItems []string) *SafetyFilter {
+func NewSafetyFilter(st store.VRCItemsStore, staticBlockedShops, staticBlockedItems []string) *SafetyFilter {
 	sf := &SafetyFilter{
 		store:        st,
 		blockedShops: make(map[string]struct{}, len(staticBlockedShops)),

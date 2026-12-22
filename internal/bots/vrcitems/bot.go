@@ -90,8 +90,12 @@ func NewBot(
 		sourceMap[src.ID()] = src
 	}
 
-	safety := vrcitems.NewSafetyFilter(st, cfg.StaticBlockedShops, cfg.StaticBlockedItems)
-	broadcaster := vrcitems.NewBroadcaster(st, logger)
+	var vrcStore store.VRCItemsStore
+	if st != nil {
+		vrcStore = st
+	}
+	safety := vrcitems.NewSafetyFilter(vrcStore, cfg.StaticBlockedShops, cfg.StaticBlockedItems)
+	broadcaster := vrcitems.NewBroadcaster(vrcStore, logger)
 	emojis := appemoji.NewRegistry(logger)
 	broadcaster.SetEmojis(emojis)
 	return &Bot{

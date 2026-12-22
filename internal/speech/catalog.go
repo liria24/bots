@@ -325,7 +325,7 @@ var fallbackStyles = []Style{
 
 // SpeakerCatalog caches dynamic VOICEVOX speakers in memory and SQLite without waking voicevox-go.
 type SpeakerCatalog struct {
-	store  *store.Store
+	store  store.TTSConfigStore
 	logger *slog.Logger
 	nowFn  func() time.Time
 
@@ -338,7 +338,7 @@ type SpeakerCatalog struct {
 
 // NewSpeakerCatalog loads cached speaker entries from SQLite (zero network calls) or falls back
 // to minimal 0.vvm metadata until voicevox-go wakes up and syncs.
-func NewSpeakerCatalog(st *store.Store, logger *slog.Logger) *SpeakerCatalog {
+func NewSpeakerCatalog(st store.TTSConfigStore, logger *slog.Logger) *SpeakerCatalog {
 	if logger == nil {
 		logger = slog.Default()
 	}

@@ -74,17 +74,13 @@ func (s *Store) LoadRecentKnownIDs(ctx context.Context, sourceID string, limit i
 	if err != nil {
 		return nil, fmt.Errorf("load recent known ids: %w", err)
 	}
-	defer rows.Close()
-
-	var ids []string
-	for rows.Next() {
+	return collectRows(rows, func(r *sql.Rows) (string, error) {
 		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan known id: %w", err)
+		if err := r.Scan(&id); err != nil {
+			return "", fmt.Errorf("scan known id: %w", err)
 		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+		return id, nil
+	})
 }
 
 // MarkKnownItems inserts newly seen external IDs for sourceID atomically.
@@ -260,19 +256,12 @@ func (s *Store) SetSubscriptionImageMode(ctx context.Context, guildID, mode stri
 	}
 	var updated bool
 	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
+		var err error
+		updated, err = execDeleteBool(ctx, tx,
 			`UPDATE vrcitems_subscriptions SET image_mode = ?, updated_at = ? WHERE guild_id = ?;`,
 			mode, now.Unix(), guildID,
 		)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		updated = n > 0
-		return nil
+		return err
 	})
 	return updated, err
 }
@@ -281,16 +270,9 @@ func (s *Store) SetSubscriptionImageMode(ctx context.Context, guildID, mode stri
 func (s *Store) DeleteSubscriptionByGuild(ctx context.Context, guildID string) (bool, error) {
 	var deleted bool
 	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM vrcitems_subscriptions WHERE guild_id = ?;`, guildID)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		deleted = n > 0
-		return nil
+		var err error
+		deleted, err = execDeleteBool(ctx, tx, `DELETE FROM vrcitems_subscriptions WHERE guild_id = ?;`, guildID)
+		return err
 	})
 	return deleted, err
 }
@@ -319,15 +301,12 @@ func (s *Store) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list subscriptions: %w", err)
 	}
-	defer rows.Close()
-
-	var subs []Subscription
-	for rows.Next() {
+	return collectRows(rows, func(r *sql.Rows) (Subscription, error) {
 		var sub Subscription
 		var sourcesRaw string
 		var createdAt, updatedAt int64
-		if err := rows.Scan(&sub.GuildID, &sub.ChannelID, &sourcesRaw, &sub.ImageMode, &createdAt, &updatedAt); err != nil {
-			return nil, fmt.Errorf("scan subscription: %w", err)
+		if err := r.Scan(&sub.GuildID, &sub.ChannelID, &sourcesRaw, &sub.ImageMode, &createdAt, &updatedAt); err != nil {
+			return Subscription{}, fmt.Errorf("scan subscription: %w", err)
 		}
 		if err := json.Unmarshal([]byte(sourcesRaw), &sub.Sources); err != nil {
 			slog.Error("corrupt sources_json in vrcitems_subscriptions; failing closed",
@@ -339,9 +318,8 @@ func (s *Store) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 		}
 		sub.CreatedAt = time.Unix(createdAt, 0).UTC()
 		sub.UpdatedAt = time.Unix(updatedAt, 0).UTC()
-		subs = append(subs, sub)
-	}
-	return subs, rows.Err()
+		return sub, nil
+	})
 }
 
 // AddBlocklistEntry inserts or updates a shop/item exclusion rule.
@@ -366,19 +344,12 @@ func (s *Store) AddBlocklistEntry(ctx context.Context, entry BlocklistEntry) err
 func (s *Store) RemoveBlocklistEntry(ctx context.Context, kind, sourceID, targetID string) (bool, error) {
 	var removed bool
 	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
+		var err error
+		removed, err = execDeleteBool(ctx, tx,
 			`DELETE FROM vrcitems_blocklist WHERE kind = ? AND source_id = ? AND target_id = ?;`,
 			kind, sourceID, targetID,
 		)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		removed = n > 0
-		return nil
+		return err
 	})
 	return removed, err
 }
@@ -405,19 +376,15 @@ func (s *Store) ListBlocklist(ctx context.Context, sourceID string) ([]Blocklist
 	if err != nil {
 		return nil, fmt.Errorf("list blocklist: %w", err)
 	}
-	defer rows.Close()
-
-	var entries []BlocklistEntry
-	for rows.Next() {
+	return collectRows(rows, func(r *sql.Rows) (BlocklistEntry, error) {
 		var e BlocklistEntry
 		var ts int64
-		if err := rows.Scan(&e.Kind, &e.SourceID, &e.TargetID, &e.Reason, &ts); err != nil {
-			return nil, fmt.Errorf("scan blocklist entry: %w", err)
+		if err := r.Scan(&e.Kind, &e.SourceID, &e.TargetID, &e.Reason, &ts); err != nil {
+			return BlocklistEntry{}, fmt.Errorf("scan blocklist entry: %w", err)
 		}
 		e.CreatedAt = time.Unix(ts, 0).UTC()
-		entries = append(entries, e)
-	}
-	return entries, rows.Err()
+		return e, nil
+	})
 }
 
 // ImportBoothKV atomically imports legacy vrc-item-bot-booth KV data into bots.db

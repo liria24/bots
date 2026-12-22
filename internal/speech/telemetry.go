@@ -259,7 +259,7 @@ type TelemetryResponse struct {
 
 // TelemetryCollectorConfig configures TelemetryCollector.
 type TelemetryCollectorConfig struct {
-	Store               *store.Store
+	Store               store.TelemetryStore
 	Residency           *ResidencyController
 	VoicevoxSupervisor  *VoicevoxSupervisor
 	OpenJTalkSupervisor *OpenJTalkSupervisor
@@ -276,7 +276,7 @@ type TelemetryCollectorConfig struct {
 // TelemetryCollector tracks lock-free per-provider TTS metrics, samples RSS strictly without
 // waking sleeping subprocesses, flushes active hourly rollups to SQLite, and emits silent-when-idle logs.
 type TelemetryCollector struct {
-	store          *store.Store
+	store          store.TelemetryStore
 	residency      *ResidencyController
 	vvMetrics      ProcessMetricsSource
 	ojtMetrics     ProcessMetricsSource

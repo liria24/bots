@@ -252,7 +252,7 @@ type inFlightWrite struct {
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
 type Router struct {
 	providers       map[string]SpeechProvider
-	store           *store.Store
+	store           store.AudioCacheStore
 	maxCache        int64
 	logger          *slog.Logger
 	nowFn           func() time.Time
@@ -305,7 +305,7 @@ func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
 }
 
 // NewRouter creates a multi-provider Synthesizer router.
-func NewRouter(st *store.Store, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
+func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
 	if logger == nil {
 		logger = slog.Default()
 	}

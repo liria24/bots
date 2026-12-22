@@ -59,7 +59,7 @@ type channelNSFWCacheEntry struct {
 // Broadcaster delivers batched new-item Embeds exclusively via the vrc-items Bot token,
 // isolating rate limits (dedicated 25 req/s limiter) and immediately purging 404/10003 targets.
 type Broadcaster struct {
-	store                *store.Store
+	store                store.VRCItemsStore
 	limiter              *rate.Limiter
 	logger               *slog.Logger
 	nowFn                func() time.Time
@@ -120,7 +120,7 @@ func WithForbiddenStrikeLimit(limit int) BroadcasterOption {
 }
 
 // NewBroadcaster creates a new Bot-token Broadcaster.
-func NewBroadcaster(st *store.Store, logger *slog.Logger, opts ...BroadcasterOption) *Broadcaster {
+func NewBroadcaster(st store.VRCItemsStore, logger *slog.Logger, opts ...BroadcasterOption) *Broadcaster {
 	if logger == nil {
 		logger = slog.Default()
 	}

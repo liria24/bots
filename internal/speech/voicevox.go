@@ -148,7 +148,7 @@ type VoicevoxClient struct {
 	wakeup       *WakeupGate
 	catalog      *SpeakerCatalog
 	prewarm      *PrewarmTracker
-	store        *store.Store
+	store        store.AudioCacheStore
 	maxCache     int64
 	catalogTTL   time.Duration
 	logger       *slog.Logger
@@ -245,7 +245,7 @@ func WithVoicevoxOnModelUsed(fn func(modelKey string)) VoicevoxOption {
 func NewVoicevoxClient(
 	baseURL string,
 	wakeup *WakeupGate,
-	st *store.Store,
+	st store.AudioCacheStore,
 	logger *slog.Logger,
 	opts ...VoicevoxOption,
 ) *VoicevoxClient {
