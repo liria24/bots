@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,9 +29,11 @@ const (
 	CustomIDSetupChannel   = "vrcitems:setup_channel"
 	CustomIDSetupImageMode = "vrcitems:setup_image_mode"
 
-	defaultDebounceDelay = 18 * time.Second
-	defaultStateTTL      = 15 * time.Minute
-	maxConsumedStates    = 4096
+	defaultDebounceDelay        = 18 * time.Second
+	defaultStateTTL             = 15 * time.Minute
+	defaultAsyncTaskTimeout     = 10 * time.Second
+	defaultShutdownDrainTimeout = 5 * time.Second
+	maxConsumedStates           = 4096
 )
 
 var (
@@ -63,21 +66,28 @@ type OAuthResult struct {
 //   - Path B: Profile-direct bot invite with 15-20s (18s) GUILD_CREATE debounce so OAuth2
 //     callbacks never collide with duplicate setup cards.
 type OnboardingManager struct {
-	store          store.VRCItemsStore
-	clientID       snowflake.ID
-	clientSecret   string
-	redirectURI    string
-	stateSecret    []byte
-	debounceDelay  time.Duration
-	defaultSources []string
-	logger         *slog.Logger
-	nowFn          func() time.Time
+	store                store.VRCItemsStore
+	clientID             snowflake.ID
+	clientSecret         string
+	redirectURI          string
+	stateSecret          []byte
+	debounceDelay        time.Duration
+	asyncTaskTimeout     time.Duration
+	shutdownDrainTimeout time.Duration
+	defaultSources       []string
+	logger               *slog.Logger
+	nowFn                func() time.Time
 
 	restMu sync.RWMutex
 	rest   OnboardingRestClient
 
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+
 	pendingMu sync.Mutex
 	pending   map[snowflake.ID]*time.Timer
+	closed    bool
 
 	consumedMu     sync.Mutex
 	consumedStates map[string]time.Time
@@ -138,18 +148,23 @@ func NewOnboardingManager(
 		_, _ = rand.Read(secret)
 		logger.Warn("OAUTH_STATE_SECRET not configured; using ephemeral signing key (OAuth state invalid across restarts)")
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &OnboardingManager{
-		store:          st,
-		clientID:       clientID,
-		clientSecret:   clientSecret,
-		redirectURI:    strings.TrimRight(strings.TrimSpace(redirectURI), "/"),
-		stateSecret:    secret,
-		debounceDelay:  defaultDebounceDelay,
-		defaultSources: nil, // Empty subscribes to all registered sources in Broadcaster.
-		logger:         logger.With(slog.String("component", "vrcitems-onboarding")),
-		nowFn:          time.Now,
-		pending:        make(map[snowflake.ID]*time.Timer),
-		consumedStates: make(map[string]time.Time),
+		store:                st,
+		clientID:             clientID,
+		clientSecret:         clientSecret,
+		redirectURI:          strings.TrimRight(strings.TrimSpace(redirectURI), "/"),
+		stateSecret:          secret,
+		debounceDelay:        defaultDebounceDelay,
+		asyncTaskTimeout:     defaultAsyncTaskTimeout,
+		shutdownDrainTimeout: defaultShutdownDrainTimeout,
+		bgCtx:                bgCtx,
+		bgCancel:             bgCancel,
+		defaultSources:       nil, // Empty subscribes to all registered sources in Broadcaster.
+		logger:               logger.With(slog.String("component", "vrcitems-onboarding")),
+		nowFn:                time.Now,
+		pending:              make(map[snowflake.ID]*time.Timer),
+		consumedStates:       make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -268,11 +283,13 @@ func (m *OnboardingManager) BuildAuthorizeURL(state string) (string, error) {
 
 // HandleOAuthCallback executes Path A:
 //  1. Exchanges OAuth2 code for token + temporary IncomingWebhook metadata.
-//  2. Immediately deletes the temporary webhook via DELETE /webhooks/{id}/{token}
-//     so 15-webhook limits (30007) and shared-IP webhook rate limits are never touched.
-//  3. Cancels any pending Path B GUILD_CREATE debounce timer for that guild.
-//  4. Validates channel type (only GuildText / GuildNews); rejects Forum/Media with setup guidance.
-//  5. Registers guild subscription in SQLite and sends Bot confirmation message.
+//  2. Cancels any pending Path B GUILD_CREATE debounce timer for that guild.
+//  3. In parallel, deletes the temporary webhook via DELETE /webhooks/{id}/{token}
+//     (so 15-webhook limits (30007) and shared-IP webhook rate limits are never touched)
+//     and validates channel type (only GuildText / GuildNews).
+//  4. On unsupported channel types (Forum/Media), sends a fallback setup card asynchronously
+//     and returns ErrUnsupportedChannelType.
+//  5. Registers guild subscription in SQLite and sends the Bot confirmation message asynchronously.
 func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string) (OAuthResult, error) {
 	rc := m.getRest()
 	if rc == nil {
@@ -300,9 +317,30 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 	// Cancel any pending Path B GUILD_CREATE timer immediately to prevent duplicate cards.
 	m.CancelPendingOnboarding(guildID)
 
-	// Immediately delete the temporary incoming webhook!
+	// Delete the temporary incoming webhook in parallel with channel inspection.
+	var (
+		ch       discord.Channel
+		chErr    error
+		delErr   error
+		triedDel bool
+	)
 	if tokResp.Webhook.ID() != 0 && tokResp.Webhook.Token != "" {
-		if delErr := rc.DeleteWebhookWithToken(tokResp.Webhook.ID(), tokResp.Webhook.Token, rest.WithCtx(ctx)); delErr != nil {
+		triedDel = true
+		whID := tokResp.Webhook.ID()
+		whToken := tokResp.Webhook.Token
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			delErr = rc.DeleteWebhookWithToken(whID, whToken, rest.WithCtx(ctx))
+		})
+		wg.Go(func() {
+			ch, chErr = rc.GetChannel(channelID, rest.WithCtx(ctx))
+		})
+		wg.Wait()
+	} else {
+		ch, chErr = rc.GetChannel(channelID, rest.WithCtx(ctx))
+	}
+	if triedDel {
+		if delErr != nil {
 			m.logger.Warn("failed to delete temporary incoming webhook",
 				slog.String("guild_id", guildID.String()),
 				slog.String("webhook_id", tokResp.Webhook.ID().String()),
@@ -312,10 +350,8 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 			res.TempWebhookCleanedUp = true
 		}
 	}
-
-	ch, err := rc.GetChannel(channelID, rest.WithCtx(ctx))
-	if err != nil {
-		return res, fmt.Errorf("inspect selected channel: %w", err)
+	if chErr != nil {
+		return res, fmt.Errorf("inspect selected channel: %w", chErr)
 	}
 	if guildCh, ok := ch.(discord.GuildChannel); !ok || guildCh.GuildID() != guildID {
 		return res, ErrChannelGuildMismatch
@@ -324,8 +360,10 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 
 	if !IsAllowedNotificationChannelType(ch.Type()) {
 		res.ChannelRejected = true
-		// Send setup card to a fallback text channel if available so the admin can re-select easily.
-		m.postFallbackSetupCard(ctx, rc, guildID, nil)
+		// Send setup card asynchronously so the error page returns without waiting on extra Discord REST round-trips.
+		m.runAsync("oauth_fallback_setup_card", func(asyncCtx context.Context) {
+			m.postFallbackSetupCard(asyncCtx, rc, guildID, nil)
+		})
 		return res, ErrUnsupportedChannelType
 	}
 
@@ -352,11 +390,48 @@ func (m *OnboardingManager) HandleOAuthCallback(ctx context.Context, code string
 	confirm := discord.NewMessageCreate().WithContent(
 		fmt.Sprintf("✅ **vrc-items** の通知先を <#%s> に登録しました！\n以後の新着配信は Bot トークン経由で行われます（`/mode` で画像表示ポリシーを変更できます）。", channelID.String()),
 	)
-	if _, err := rc.CreateMessage(channelID, confirm, rest.WithCtx(ctx)); err != nil {
-		m.logger.Warn("failed to send onboarding confirmation message", slog.String("channel_id", channelID.String()), slog.Any("err", err))
-	}
+	m.runAsync("oauth_confirmation_message", func(asyncCtx context.Context) {
+		if _, err := rc.CreateMessage(channelID, confirm, rest.WithCtx(asyncCtx)); err != nil {
+			m.logger.Warn("failed to send onboarding confirmation message", slog.String("channel_id", channelID.String()), slog.Any("err", err))
+		}
+	})
 
 	return res, nil
+}
+
+func (m *OnboardingManager) runAsync(taskName string, fn func(ctx context.Context)) {
+	m.pendingMu.Lock()
+	if m.closed {
+		m.pendingMu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.pendingMu.Unlock()
+
+	timeout := m.asyncTaskTimeout
+	if timeout <= 0 {
+		timeout = defaultAsyncTaskTimeout
+	}
+	parentCtx := m.bgCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	go func() {
+		defer m.bgWG.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				m.logger.Error("onboarding async task panicked",
+					slog.String("task", taskName),
+					slog.Any("panic", r),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
+		}()
+		taskCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		defer cancel()
+		fn(taskCtx)
+	}()
 }
 
 // ScheduleGuildOnboarding schedules Path B setup card delivery after debounceDelay (18s).
@@ -367,15 +442,30 @@ func (m *OnboardingManager) ScheduleGuildOnboarding(guildID snowflake.ID, system
 	}
 
 	m.pendingMu.Lock()
+	if m.closed {
+		m.pendingMu.Unlock()
+		return
+	}
 	if existing, ok := m.pending[guildID]; ok {
 		existing.Stop()
 	}
-	timer := time.AfterFunc(m.debounceDelay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(m.debounceDelay, func() {
 		m.pendingMu.Lock()
+		if m.closed || m.pending[guildID] != timer {
+			m.pendingMu.Unlock()
+			return
+		}
 		delete(m.pending, guildID)
+		m.bgWG.Add(1)
 		m.pendingMu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer m.bgWG.Done()
+		parentCtx := m.bgCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 		defer cancel()
 		m.runDebouncedSetup(ctx, guildID, systemChannelID)
 	})
@@ -393,14 +483,43 @@ func (m *OnboardingManager) CancelPendingOnboarding(guildID snowflake.ID) {
 	m.pendingMu.Unlock()
 }
 
-// Shutdown stops all pending debounce timers.
+// Shutdown stops all pending debounce timers and drains in-flight background tasks
+// up to shutdownDrainTimeout before cancelling them.
 func (m *OnboardingManager) Shutdown() {
 	m.pendingMu.Lock()
+	m.closed = true
 	for gid, t := range m.pending {
 		t.Stop()
 		delete(m.pending, gid)
 	}
+	bgCancel := m.bgCancel
+	drainTimeout := m.shutdownDrainTimeout
 	m.pendingMu.Unlock()
+
+	if drainTimeout <= 0 {
+		drainTimeout = defaultShutdownDrainTimeout
+	}
+
+	done := make(chan struct{})
+	go func() {
+		m.bgWG.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		if bgCancel != nil {
+			bgCancel()
+		}
+	case <-timer.C:
+		if bgCancel != nil {
+			bgCancel()
+		}
+		<-done
+	}
 }
 
 func (m *OnboardingManager) runDebouncedSetup(ctx context.Context, guildID snowflake.ID, systemChannelID *snowflake.ID) {
