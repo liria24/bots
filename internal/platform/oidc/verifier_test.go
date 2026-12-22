@@ -440,3 +440,71 @@ func TestJWKSCacheRejectsRedirectsAndWeakRSAKeys(t *testing.T) {
 		t.Fatalf("expected valid 2048-bit RSA key accepted, got %v", err)
 	}
 }
+
+func TestJWKSCacheFirstCallerCancelDoesNotPoisonSharedFetch(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	fetchDone := make(chan struct{})
+	var fetchCtxErr error
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(fetchStarted)
+			<-releaseFetch
+		}
+		fetchCtxErr = r.Context().Err()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{ecToJWK("ec-1", &ecKey.PublicKey)},
+		})
+		if hits.Load() == 1 {
+			close(fetchDone)
+		}
+	}))
+	defer srv.Close()
+
+	cache := NewJWKSCache(&http.Client{Timeout: 5 * time.Second}, 60*time.Second, time.Now, nil)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := cache.GetKey(ctx1, srv.URL, srv.URL, "ec-1")
+		err1Ch <- err
+	}()
+
+	<-fetchStarted
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected first caller to return context.Canceled, got %v", err)
+	}
+
+	// Let the detached fetch finish; without context.WithoutCancel, caller1's cancel
+	// would abort fetchJWKS and poison the 60s cooldown for caller2.
+	close(releaseFetch)
+	<-fetchDone
+
+	// Poll briefly for st.keys update right after handler writes response.
+	deadline := time.Now().Add(2 * time.Second)
+	var err2 error
+	for {
+		_, err2 = cache.GetKey(context.Background(), srv.URL, srv.URL, "ec-1")
+		if err2 == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fetchCtxErr != nil {
+		t.Fatalf("expected detached JWKS fetch context to stay live, got %v", fetchCtxErr)
+	}
+	if err2 != nil {
+		t.Fatalf("expected second valid caller to succeed without poisoned cooldown, got %v", err2)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 shared JWKS fetch, got %d", hits.Load())
+	}
+}

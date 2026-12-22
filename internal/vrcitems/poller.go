@@ -497,17 +497,24 @@ func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duratio
 	if len(filtered) > 0 {
 		if enricher, ok := p.source.(ItemDetailEnricher); ok {
 			p.enrichItems(enricher, filtered)
+			// Re-apply blocklist in case EnrichItem populated a previously missing ShopID.
+			if p.safety != nil {
+				filtered, err = p.safety.FilterItems(ctx, filtered)
+				if err != nil {
+					return summary, p.computeInterval(0, 0, false), fmt.Errorf("re-apply safety blocklist after enrichment: %w", err)
+				}
+				summary.NewCount = len(filtered)
+			}
 		}
 	}
 
-	// Broadcast in batches while honoring stopCtx between batches so shutdown halts unsent
-	// batches promptly and commits only already-delivered items before the store closes.
+	// Broadcast in batches with per-batch timeout while honoring stopCtx between batches.
+	// Always commit any already-delivered prefix on mid-batch errors to prevent infinite duplicates.
 	itemsToCommit := allNew
 	if len(filtered) > 0 && p.broadcastFn != nil {
 		if err := p.stopCtx.Err(); err != nil {
 			return summary, p.computeInterval(len(allNew), 0, true), err
 		}
-		bCtx, bCancel := context.WithTimeout(p.stopCtx, p.broadcastTimeout)
 		var lastSentExternalID string
 		sentCount := 0
 		stoppedMidBatch := false
@@ -518,19 +525,29 @@ func (p *Poller) pollOnceLocked(ctx context.Context) (CheckSummary, time.Duratio
 			}
 			end := min(i+maxEmbedsPerMessage, len(filtered))
 			batch := filtered[i:end]
-			if bErr := p.broadcastFn(bCtx, p.source, batch); bErr != nil {
+			bCtx, bCancel := context.WithTimeout(p.stopCtx, p.broadcastTimeout)
+			bErr := p.broadcastFn(bCtx, p.source, batch)
+			bCancel()
+			if bErr != nil {
 				if p.stopCtx.Err() != nil {
 					stoppedMidBatch = true
 					break
 				}
-				bCancel()
-				p.logger.Error("broadcast failed; items remain unmarked so next poll can retry", slog.Any("err", bErr))
+				if sentCount > 0 {
+					prefix := prefixUpToID(allNew, lastSentExternalID)
+					cCtx, cCancel := context.WithTimeout(context.Background(), defaultCommitTimeout)
+					_ = p.commitKnownItems(cCtx, prefix, page1.TotalCount, now)
+					cCancel()
+				}
+				p.logger.Error("broadcast failed; unsent items remain unmarked so next poll can retry",
+					slog.Int("sent_prefix_count", sentCount),
+					slog.Any("err", bErr),
+				)
 				return summary, p.computeInterval(len(allNew), 0, true), bErr
 			}
 			sentCount = end
 			lastSentExternalID = batch[len(batch)-1].ExternalID
 		}
-		bCancel()
 		if stoppedMidBatch {
 			if sentCount == 0 {
 				return summary, p.computeInterval(len(allNew), 0, true), p.stopCtx.Err()

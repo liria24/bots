@@ -78,6 +78,7 @@ func runServer() error {
 
 	verifier := oidc.NewVerifier(registry, cfg.OIDCAudience, oidc.WithLogger(logger))
 	az := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
+	vrcAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	ttsAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 
 	liriaBot := liria.NewBot(cfg.LiriaToken, st, registry, az, logger)
@@ -113,7 +114,7 @@ func runServer() error {
 		StaticBlockedShops: cfg.BlockedShops,
 		StaticBlockedItems: cfg.BlockedItems,
 		SourceRegistry:     vrcSources,
-	}, st, az, onboarding, alertHook, logger)
+	}, st, vrcAz, onboarding, alertHook, logger)
 
 	ttsBot := tts.NewBot(tts.Config{
 		Token:                cfg.TTSToken,

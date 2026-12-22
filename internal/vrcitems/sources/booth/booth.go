@@ -454,6 +454,8 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				cur.Title = truncateRunes(cur.Title, 256)
 				if cur.Price == "" {
 					cur.Price = "価格不明"
+				} else {
+					cur.Price = truncateRunes(cur.Price, 40)
 				}
 				if cur.PriceJPY == nil {
 					cur.PriceJPY = parseJPYPrice(cur.Price)
@@ -500,12 +502,28 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				countTagName = tag
 				countBuf.Reset()
 			} else if countTagDepth > 0 && !isSelfClosing {
-				countTagDepth++
+				if countTagName == "p" && isCountBlockBreakTag(tag) {
+					// HTML5 omitted </p>: reset count buffer when another block starts.
+					countTagDepth = 0
+					countTagName = ""
+					countBuf.Reset()
+					if tag == "p" && totalCount == nil && !inCard {
+						countTagDepth = 1
+						countTagName = "p"
+					}
+				} else {
+					countTagDepth++
+				}
 			}
 
 			// A new item-card <li> always closes any preceding unclosed card cleanly so omitted closing tags
 			// never swallow subsequent items on the page.
 			if tag == "li" && hasClass(getAttr(t.Attr, "class"), "item-card") {
+				if countTagDepth > 0 {
+					countTagDepth = 0
+					countTagName = ""
+					countBuf.Reset()
+				}
 				if inCard {
 					finishCard()
 				}
@@ -618,8 +636,13 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 
 		case html.TextToken:
 			text := tok.Token().Data
-			if countTagDepth > 0 {
-				countBuf.WriteString(text)
+			if countTagDepth > 0 && countBuf.Len() < 256 {
+				rem := 256 - countBuf.Len()
+				if len(text) > rem {
+					countBuf.WriteString(text[:rem])
+				} else {
+					countBuf.WriteString(text)
+				}
 			}
 			if inCard && captureTarget != "" {
 				captureBuf.WriteString(text)
@@ -635,8 +658,7 @@ func ParseStream(r io.Reader, baseURL string, scrapedAt time.Time) (vrcitems.Fet
 				countTagDepth--
 				if countTagDepth == 0 && totalCount == nil {
 					txt := strings.TrimSpace(countBuf.String())
-					if (countTagName == "b" && strings.Contains(txt, "対象商品")) ||
-						(countTagName == "p" && strings.Contains(txt, "件あります")) {
+					if strings.Contains(txt, "対象商品") || strings.Contains(txt, "件あります") {
 						if n := parseTotalCountText(txt); n != nil {
 							totalCount = n
 						}
@@ -963,4 +985,13 @@ func normalizeDescription(raw string) string {
 		out = append(out, t)
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func isCountBlockBreakTag(tag string) bool {
+	switch tag {
+	case "p", "div", "section", "ul", "ol", "li", "header", "main", "footer", "nav", "table":
+		return true
+	default:
+		return false
+	}
 }

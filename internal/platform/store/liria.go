@@ -389,14 +389,20 @@ func (s *Store) ListNotificationRoutes(ctx context.Context, serviceID string) ([
 }
 
 // ResolveNotificationRoutes resolves matching routes in strict fallback order:
-// (serviceID, topic) -> (serviceID, "*") -> ("*", "*").
+// (serviceID, topic) -> (serviceID, "*") -> ("*", topic) -> ("*", "*").
 func (s *Store) ResolveNotificationRoutes(ctx context.Context, serviceID, topic string) ([]NotificationRoute, error) {
-	candidates := [][2]string{
+	rawCandidates := [][2]string{
 		{serviceID, topic},
 		{serviceID, "*"},
+		{"*", topic},
 		{"*", "*"},
 	}
-	for _, pair := range candidates {
+	seen := make(map[[2]string]struct{}, 4)
+	for _, pair := range rawCandidates {
+		if _, dup := seen[pair]; dup {
+			continue
+		}
+		seen[pair] = struct{}{}
 		rows, err := s.bots.reader.QueryContext(ctx,
 			`SELECT id, service_id, topic, guild_id, channel_id, webhook_id, webhook_token, created_by, created_at, updated_at
 			 FROM notification_routes

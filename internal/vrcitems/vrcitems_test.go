@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1057,5 +1058,240 @@ func TestSafetyFilterCachesBlocklistAndInvalidates(t *testing.T) {
 	outUnblocked, err := sf.FilterItems(ctx, items)
 	if err != nil || len(outUnblocked) != 1 {
 		t.Fatalf("expected item unblocked after removal + Invalidate, got len=%d err=%v", len(outUnblocked), err)
+	}
+}
+
+type enrichableFakeSource struct {
+	fakeSource
+	enrichFn func(context.Context, CatalogItem) (CatalogItem, error)
+}
+
+func (e *enrichableFakeSource) EnrichItem(ctx context.Context, item CatalogItem) (CatalogItem, error) {
+	return e.enrichFn(ctx, item)
+}
+
+func TestSafetyFilterConcurrentInvalidateAndFilterNeverBypassesBlocklist(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	if err := st.AddBlocklistEntry(ctx, store.BlocklistEntry{Kind: "shop", SourceID: "booth", TargetID: "blocked-shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddBlocklistEntry(ctx, store.BlocklistEntry{Kind: "item", SourceID: "booth", TargetID: "blocked-item"}); err != nil {
+		t.Fatal(err)
+	}
+
+	sf := NewSafetyFilter(st, nil, nil)
+	items := []CatalogItem{
+		{SourceID: "booth", ExternalID: "blocked-item", ShopID: "safe-shop", Title: "Blocked Item"},
+		{SourceID: "booth", ExternalID: "ok-2", ShopID: "blocked-shop", Title: "Blocked Shop Item"},
+		{SourceID: "booth", ExternalID: "ok-1", ShopID: "safe-shop", Title: "Allowed Item"},
+	}
+
+	// Warm initial snapshot before concurrent invalidations.
+	if out, err := sf.FilterItems(ctx, items); err != nil || len(out) != 1 || out[0].ExternalID != "ok-1" {
+		t.Fatalf("warm filter unexpected: out=%+v err=%v", out, err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	stop := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sf.Invalidate()
+			}
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				out, err := sf.FilterItems(ctx, items)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(out) != 1 || out[0].ExternalID != "ok-1" {
+					errCh <- fmt.Errorf("blocklist bypassed under concurrent Invalidate: got %+v", out)
+					return
+				}
+			}
+		}()
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestPollerPartialBroadcastCommitsPrefixAndReFiltersAfterEnrich(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	if err := st.MarkKnownItems(ctx, "booth", []string{"seed"}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddBlocklistEntry(ctx, store.BlocklistEntry{Kind: "shop", SourceID: "booth", TargetID: "evil-shop"}); err != nil {
+		t.Fatal(err)
+	}
+	sf := NewSafetyFilter(st, nil, nil)
+
+	// 12 allowed items + 1 item whose ShopID is empty initially and becomes "evil-shop" on EnrichItem.
+	items := make([]CatalogItem, 0, 14)
+	for i := 12; i >= 1; i-- {
+		items = append(items, CatalogItem{
+			SourceID:   "booth",
+			ExternalID: fmt.Sprintf("item-%02d", i),
+			Title:      fmt.Sprintf("Item %02d", i),
+			Price:      "¥ 100",
+			URL:        fmt.Sprintf("https://booth.pm/ja/items/%d", i),
+		})
+	}
+	items = append(items,
+		CatalogItem{SourceID: "booth", ExternalID: "hidden-blocked", Title: "Hidden", Price: "¥ 100", URL: "https://booth.pm/ja/items/999"},
+		CatalogItem{SourceID: "booth", ExternalID: "seed", Title: "Seed", Price: "¥ 0", URL: "https://booth.pm/ja/items/0"},
+	)
+
+	src := &enrichableFakeSource{
+		fakeSource: fakeSource{id: "booth", pages: map[int]FetchPageResult{1: {Items: items}}},
+		enrichFn: func(_ context.Context, it CatalogItem) (CatalogItem, error) {
+			if it.ExternalID == "hidden-blocked" {
+				it.ShopID = "evil-shop"
+			}
+			return it, nil
+		},
+	}
+
+	var mu sync.Mutex
+	var deliveredBatches [][]string
+	failSecond := true
+	poller, err := NewPoller(ctx, src, st, sf, nil,
+		WithJitterFunc(func() time.Duration { return 0 }),
+		WithBroadcastTimeout(5*time.Second),
+		WithBroadcaster(func(_ context.Context, _ ItemSource, batch []CatalogItem) error {
+			ids := make([]string, len(batch))
+			for i, it := range batch {
+				if it.ExternalID == "hidden-blocked" {
+					return fmt.Errorf("enriched blocked shop leaked into broadcast")
+				}
+				ids[i] = it.ExternalID
+			}
+			mu.Lock()
+			callNum := len(deliveredBatches) + 1
+			deliveredBatches = append(deliveredBatches, ids)
+			mu.Unlock()
+			if callNum == 2 && failSecond {
+				failSecond = false
+				return errors.New("transient batch 2 error")
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll 1: batch 1 (10 items) succeeds, batch 2 (2 items) fails -> prefix must be committed.
+	if _, _, err := poller.PollOnce(ctx); err == nil {
+		t.Fatal("expected batch 2 broadcast error on poll 1")
+	}
+	// Poll 2: must NOT resend batch 1; should retry only the remaining 2 items (item-11, item-12).
+	if _, _, err := poller.PollOnce(ctx); err != nil {
+		t.Fatalf("unexpected error on poll 2: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deliveredBatches) != 3 {
+		t.Fatalf("expected 3 broadcast calls (poll1-b1, poll1-b2-fail, poll2-retry), got %d: %+v", len(deliveredBatches), deliveredBatches)
+	}
+	if len(deliveredBatches[0]) != 10 {
+		t.Fatalf("expected poll1 batch1 len=10 (hidden-blocked filtered after enrich), got %+v", deliveredBatches[0])
+	}
+	if len(deliveredBatches[2]) != 2 || deliveredBatches[2][0] != "item-11" || deliveredBatches[2][1] != "item-12" {
+		t.Fatalf("expected poll2 to retry only [item-11 item-12], got %+v", deliveredBatches[2])
+	}
+}
+
+func TestBroadcasterUpdateChannelNSFWIgnoresUnsubscribedAndClampsMetadata(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g-sub", ChannelID: "101", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+	api := newFakeDiscordAPI()
+	bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+	bc.SetClient(api)
+
+	// Run one broadcast to sync subscribedChans.
+	if err := bc.Broadcast(ctx, &fakeSource{id: "booth"}, []CatalogItem{{
+		SourceID: "booth", ExternalID: "1", Title: "SFW", Price: "¥ 100", URL: "https://booth.pm/ja/items/1",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	bc.UpdateChannelNSFW(101, true)
+	bc.UpdateChannelNSFW(999, true) // unsubscribed channel must be ignored
+
+	bc.nsfwMu.RLock()
+	_, hasSub := bc.nsfwCache["101"]
+	_, hasUnsub := bc.nsfwCache["999"]
+	bc.nsfwMu.RUnlock()
+	if !hasSub {
+		t.Fatal("expected subscribed channel 101 cached by UpdateChannelNSFW")
+	}
+	if hasUnsub {
+		t.Fatal("expected unsubscribed channel 999 ignored by UpdateChannelNSFW")
+	}
+
+	longPrice := strings.Repeat("9", 60)
+	longShop := strings.Repeat("S", 120)
+	longURL := "https://booth.pm/ja/items/" + strings.Repeat("1", 520)
+	c, _, _ := BuildItemCardContainer(&fakeSource{id: "booth"}, CatalogItem{
+		SourceID:   "booth",
+		ExternalID: "clamp-1",
+		Title:      "Clamp Item",
+		Price:      longPrice,
+		ShopName:   longShop,
+		URL:        longURL,
+		ShopURL:    longURL,
+	}, false, ImageModeSafe, nil)
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, longPrice) {
+		t.Fatal("expected Price >40 runes to be clamped")
+	}
+	if strings.Contains(s, longShop) {
+		t.Fatal("expected ShopName >80 runes to be clamped")
+	}
+	if strings.Contains(s, longURL) {
+		t.Fatal("expected >512-char URL and ShopURL to be omitted")
 	}
 }

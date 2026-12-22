@@ -524,3 +524,24 @@ func (c *countingDeliveryClient) CreateWebhookMessage(_ snowflake.ID, _ string, 
 	c.delivered.Add(1)
 	return &discord.Message{}, nil
 }
+
+func TestLiriaClampRunesAndJoinLinesWithinLimit(t *testing.T) {
+	if got := clampRunes("あいうえお", 4); got != "あいう…" || utf8.RuneCountInString(got) != 4 {
+		t.Fatalf("unexpected clampRunes result: %q (len=%d)", got, utf8.RuneCountInString(got))
+	}
+	if got := clampRunes("short", 10); got != "short" {
+		t.Fatalf("expected unchanged short string, got %q", got)
+	}
+
+	var lines []string
+	for i := 0; i < 60; i++ {
+		lines = append(lines, fmt.Sprintf("- route-%02d: %s", i, strings.Repeat("x", 45)))
+	}
+	joined := joinLinesWithinLimit("**通知ルート一覧**:\n", lines, 2000)
+	if n := utf8.RuneCountInString(joined); n > 2000 {
+		t.Fatalf("expected joined lines <= 2000 runes, got %d", n)
+	}
+	if !strings.Contains(joined, "-# 他 ") {
+		t.Fatalf("expected truncation summary line, got %q", joined)
+	}
+}

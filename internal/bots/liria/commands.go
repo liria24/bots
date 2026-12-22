@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -237,24 +238,42 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 		case guildprofile.CustomIDEdit(liriaProfilePrefix):
 			_ = e.Modal(guildprofile.BuildEditModal(liriaProfilePrefix))
 		case guildprofile.CustomIDAutoBio(liriaProfilePrefix):
+			if err := e.DeferUpdateMessage(); err != nil {
+				return
+			}
 			bio := liriaAutoBio()
 			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
 			if err != nil {
 				notice = "⚠️ " + err.Error()
 			}
-			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-				guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
-			))
+			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(
+					guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
+				),
+			); uErr != nil {
+				b.logger.Warn("failed to update liria profile card after auto-bio", slog.Any("err", uErr))
+			}
 		}
 	case discord.MenuActionItemInteractionData:
 		if d.CustomID() == guildprofile.CustomIDReset(liriaProfilePrefix) {
+			if err := e.DeferUpdateMessage(); err != nil {
+				return
+			}
 			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
 			if err != nil {
 				notice = "⚠️ " + err.Error()
 			}
-			_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-				guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
-			))
+			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+				e.ApplicationID(),
+				e.Token(),
+				discord.NewMessageUpdateV2(
+					guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
+				),
+			); uErr != nil {
+				b.logger.Warn("failed to update liria profile card after reset", slog.Any("err", uErr))
+			}
 		}
 	}
 }
@@ -320,6 +339,10 @@ func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate,
 	switch sub {
 	case "set":
 		msg := strings.TrimSpace(data.String("message"))
+		if msg == "" || utf8.RuneCountInString(msg) > 128 {
+			b.editDeferred(e, "⚠️ ステータスメッセージは 1〜128 文字で指定してください。")
+			return
+		}
 		actType := int(discord.ActivityTypeGame)
 		if t, ok := data.OptInt("type"); ok {
 			actType = t
@@ -358,20 +381,27 @@ func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate,
 			WithTitle("📜 Bot ステータス履歴").
 			WithColor(0x5865F2).
 			WithTimestamp(time.Now().UTC())
-		for _, ent := range entries {
+		usedRunes := utf8.RuneCountInString("📜 Bot ステータス履歴")
+		for i, ent := range entries {
 			setBy := ent.SetBy
 			if setBy != "" {
 				setBy = "<@" + setBy + ">"
 			} else {
 				setBy = "system"
 			}
-			embed = embed.AddField(
-				fmt.Sprintf("%s: %s", activityLabel(ent.ActivityType), ent.Message),
-				fmt.Sprintf("Set by: %s • <t:%d:R>", setBy, ent.CreatedAt.Unix()),
-				false,
-			)
+			name := clampRunes(fmt.Sprintf("%s: %s", activityLabel(ent.ActivityType), ent.Message), 256)
+			val := fmt.Sprintf("Set by: %s • <t:%d:R>", setBy, ent.CreatedAt.Unix())
+			delta := utf8.RuneCountInString(name) + utf8.RuneCountInString(val)
+			if usedRunes+delta > 5800 {
+				embed = embed.WithFooter(fmt.Sprintf("他 %d 件省略", len(entries)-i), "")
+				break
+			}
+			usedRunes += delta
+			embed = embed.AddField(name, val, false)
 		}
-		_, _ = e.Client().Rest.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdate().WithEmbeds(embed))
+		if _, err := e.Client().Rest.UpdateInteractionResponse(e.ApplicationID(), e.Token(), discord.NewMessageUpdate().WithEmbeds(embed)); err != nil {
+			b.logger.Warn("failed to update /status history response", slog.Any("err", err))
+		}
 	}
 }
 
@@ -442,7 +472,7 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, "⛔ ルート先のサーバーで `サーバー管理 (ManageGuild)` 権限が必要です。")
 			return
 		}
-		if svc != "*" {
+		if svc != "*" && !(svc == "system" && b.authz.IsOwner(e.User().ID)) {
 			if _, ok := b.registry.LookupByID(svc); !ok {
 				b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
 				return
@@ -532,7 +562,7 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, "閲覧可能な通知ルートはありません。")
 			return
 		}
-		b.editDeferred(e, "**通知ルート一覧**:\n"+strings.Join(lines, "\n"))
+		b.editDeferred(e, joinLinesWithinLimit("**通知ルート一覧**:\n", lines, 2000))
 	}
 }
 
@@ -642,6 +672,21 @@ func (b *Bot) handleTestCommand(e *events.ApplicationCommandInteractionCreate, d
 		b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のテスト通知を送信する権限がありません。", svc))
 		return
 	}
+	if svc == "system" && b.authz.IsOwner(e.User().ID) {
+		jobID, enqErr := b.dispatcher.EnqueueSystemAlert(
+			"system",
+			"info",
+			"テスト通知",
+			fmt.Sprintf("<@%s> から `/test` によりキュー投入されました。", e.User().ID.String()),
+		)
+		if enqErr != nil {
+			b.logger.Error("failed to enqueue system test alert", slog.Any("err", enqErr))
+			b.editDeferred(e, "❌ テスト通知のキュー投入に失敗しました。時間をおいて再度お試しください。")
+			return
+		}
+		b.editDeferred(e, fmt.Sprintf("✅ テスト通知をキューへ積みました (`%s`)。", jobID))
+		return
+	}
 	profile, ok := b.registry.LookupByID(svc)
 	if !ok {
 		b.editDeferred(e, fmt.Sprintf("⚠️ 未登録のサービスIDです: `%s`", svc))
@@ -688,7 +733,10 @@ func (b *Bot) saveAndApplyBotStatus(ctx context.Context, entry store.BotStatusEn
 		b.logger.Error("failed to save bot status", slog.Any("err", err))
 		return fmt.Errorf("%w: %w", errStatusSaveFailed, err)
 	}
-	if err := b.applyPresence(ctx, b.client, entry.Message, entry.ActivityType); err != nil {
+	b.mu.Lock()
+	client := b.client
+	b.mu.Unlock()
+	if err := b.applyPresence(ctx, client, entry.Message, entry.ActivityType); err != nil {
 		b.logger.Error("failed to apply bot presence after save", slog.Any("err", err))
 		return fmt.Errorf("%w: %w", errStatusPresenceFailed, err)
 	}
@@ -738,8 +786,52 @@ func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, conten
 		e.Token(),
 		discord.NewMessageUpdate().WithContent(content),
 	); err != nil {
-		b.logger.Debug("failed to edit deferred response", slog.Any("err", err))
+		b.logger.Warn("failed to edit deferred response", slog.Any("err", err))
 	}
+}
+
+func clampRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= max-1 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func joinLinesWithinLimit(header string, lines []string, maxRunes int) string {
+	var b strings.Builder
+	b.WriteString(header)
+	used := utf8.RuneCountInString(header)
+	for i, line := range lines {
+		extra := utf8.RuneCountInString(line)
+		if i > 0 {
+			extra++ // '\n'
+		}
+		remNote := ""
+		if i < len(lines)-1 {
+			remNote = fmt.Sprintf("\n-# 他 %d 件", len(lines)-i)
+		}
+		if used+extra+utf8.RuneCountInString(remNote) > maxRunes {
+			b.WriteString(fmt.Sprintf("\n-# 他 %d 件", len(lines)-i))
+			break
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+			used++
+		}
+		b.WriteString(line)
+		used += utf8.RuneCountInString(line)
+	}
+	return b.String()
 }
 
 func parseDiscordWebhookURL(raw string) (string, string, error) {

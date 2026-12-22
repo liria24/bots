@@ -135,7 +135,7 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 		return nil, fmt.Errorf("oidc: unknown kid %q (jwks refresh cooldown active)", kid)
 	}
 
-	_, err, _ := c.sf.Do(issuer, func() (any, error) {
+	ch := c.sf.DoChan(issuer, func() (any, error) {
 		st.mu.Lock()
 		// Re-check inside singleflight in case another caller just refreshed.
 		if _, ok := st.keys[kid]; ok {
@@ -152,7 +152,10 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 		st.lastForcedFetch = nowInner
 		st.mu.Unlock()
 
-		keys, fetchErr := c.fetchJWKS(ctx, jwksURL)
+		// Detach from first caller's request ctx so an early abort cannot poison the 60s cooldown for other callers.
+		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultJWKSFetchTimeout)
+		defer fetchCancel()
+		keys, fetchErr := c.fetchJWKS(fetchCtx, jwksURL)
 		if fetchErr != nil {
 			// Retain existing cached keys on HTTP 503 or transient fetch error!
 			c.logger.Warn("jwks fetch failed; retaining cached keys",
@@ -169,6 +172,14 @@ func (c *JWKSCache) GetKey(ctx context.Context, issuer, jwksURL, kid string) (cr
 		st.mu.Unlock()
 		return nil, nil
 	})
+
+	var err error
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		err = res.Err
+	}
 
 	st.mu.RLock()
 	key, ok := st.keys[kid]

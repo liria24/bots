@@ -6,8 +6,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/liria24/bots/internal/vrcitems"
 )
@@ -267,6 +269,51 @@ func TestCheckBoothRedirect(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, "https://booth.pm/ja/items/1", nil)
 	if err := checkBoothRedirect(req, make([]*http.Request, 5)); err == nil {
 		t.Fatal("expected redirect blocked after 5 hops")
+	}
+}
+
+func TestParseStreamCountWithNestedBoldAndUnclosedParagraph(t *testing.T) {
+	nestedHTML := `<!DOCTYPE html><html><body>
+		<p><b>対象商品 123,456 件</b></p>
+		<ul>
+			<li class="item-card" data-product-id="800001">
+				<div class="item-card__title"><a class="item-card__title-anchor" href="/ja/items/800001">Nested Bold Item</a></div>
+				<div class="price">` + strings.Repeat("9", 60) + `</div>
+			</li>
+		</ul>
+	</body></html>`
+	res, err := ParseStream(bytes.NewBufferString(nestedHTML), DefaultBaseURL, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseStream nested: %v", err)
+	}
+	if res.TotalCount == nil || *res.TotalCount != 123456 {
+		t.Fatalf("expected TotalCount 123456 from <p><b>対象商品 ...</b></p>, got %v", res.TotalCount)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(res.Items))
+	}
+	if gotLen := utf8.RuneCountInString(res.Items[0].Price); gotLen > 40 {
+		t.Fatalf("expected parsed price clamped to <=40 runes, got %d (%q)", gotLen, res.Items[0].Price)
+	}
+
+	unclosedHTML := `<!DOCTYPE html><html><body>
+		<p>` + strings.Repeat("x", 400) + `
+		<ul>
+			<li class="item-card" data-product-id="800002">
+				<div class="item-card__title"><a class="item-card__title-anchor" href="/ja/items/800002">After Unclosed P</a></div>
+				<div class="price">¥ 500</div>
+			</li>
+		</ul>
+	</body></html>`
+	res2, err := ParseStream(bytes.NewBufferString(unclosedHTML), DefaultBaseURL, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseStream unclosed: %v", err)
+	}
+	if res2.TotalCount != nil {
+		t.Fatalf("expected nil TotalCount after unclosed <p> without count text, got %d", *res2.TotalCount)
+	}
+	if len(res2.Items) != 1 || res2.Items[0].ExternalID != "800002" {
+		t.Fatalf("expected item 800002 parsed cleanly after unclosed <p>, got %+v", res2.Items)
 	}
 }
 

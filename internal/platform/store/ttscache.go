@@ -775,6 +775,20 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 			totalEntries--
 		}
 
+		ensureColdMainCandidate := func() error {
+			for !mainExhausted {
+				if mainHasCursor && mainHeap.Len() > 0 {
+					if _, promoted := promotedSizes[mainHeap[0].key]; !promoted {
+						return nil
+					}
+				}
+				if err := refillMain(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
 		// Phase 1: Trim Window (20%) using LRU order and TinyLFU admission against Main (80%).
 		for overCap() && overWindowCap() && !winExhausted {
 			batch, err := s.queryWindowBatch(ctx, tx, entry.CacheKey, winHasCursor, winCurLast, winCurCreate, winCurKey)
@@ -808,10 +822,8 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 						heap.Push(&mainHeap, wc)
 						continue
 					}
-					if mainHeap.Len() == 0 && !mainExhausted {
-						if err := refillMain(); err != nil {
-							return err
-						}
+					if err := ensureColdMainCandidate(); err != nil {
+						return err
 					}
 					if mainHeap.Len() > 0 && wc.decayedScore > mainHeap[0].decayedScore+1e-9 {
 						victim := heap.Pop(&mainHeap).(cacheCandidate)
@@ -836,13 +848,11 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 
 		// Phase 2: If still over capacity, evict lowest time-decayed LFU entries from Main (80%).
 		for overCap() {
+			if err := ensureColdMainCandidate(); err != nil {
+				return err
+			}
 			if mainHeap.Len() == 0 {
-				if err := refillMain(); err != nil {
-					return err
-				}
-				if mainHeap.Len() == 0 {
-					break
-				}
+				break
 			}
 			victim := heap.Pop(&mainHeap).(cacheCandidate)
 			markDeletedMain(victim)

@@ -152,6 +152,7 @@ func TestResolveNotificationRoutesFallback(t *testing.T) {
 
 	routes := []NotificationRoute{
 		{ServiceID: "*", Topic: "*", GuildID: "g1", ChannelID: "c-global"},
+		{ServiceID: "*", Topic: "alert", GuildID: "g1", ChannelID: "c-global-alert"},
 		{ServiceID: "avatio", Topic: "*", GuildID: "g1", ChannelID: "c-avatio-wild"},
 		{ServiceID: "avatio", Topic: "feedback", GuildID: "g1", ChannelID: "c-feedback"},
 	}
@@ -168,10 +169,15 @@ func TestResolveNotificationRoutesFallback(t *testing.T) {
 
 	gotSvcWild, err := s.ResolveNotificationRoutes(ctx, "avatio", "alert")
 	if err != nil || len(gotSvcWild) != 1 || gotSvcWild[0].ChannelID != "c-avatio-wild" {
-		t.Fatalf("expected service wildcard route, got %+v err=%v", gotSvcWild, err)
+		t.Fatalf("expected service wildcard route before (*, topic), got %+v err=%v", gotSvcWild, err)
 	}
 
-	gotGlobalWild, err := s.ResolveNotificationRoutes(ctx, "other-svc", "alert")
+	gotTopicWild, err := s.ResolveNotificationRoutes(ctx, "other-svc", "alert")
+	if err != nil || len(gotTopicWild) != 1 || gotTopicWild[0].ChannelID != "c-global-alert" {
+		t.Fatalf("expected (*, topic) route before (*, *), got %+v err=%v", gotTopicWild, err)
+	}
+
+	gotGlobalWild, err := s.ResolveNotificationRoutes(ctx, "other-svc", "deploy")
 	if err != nil || len(gotGlobalWild) != 1 || gotGlobalWild[0].ChannelID != "c-global" {
 		t.Fatalf("expected global wildcard route, got %+v err=%v", gotGlobalWild, err)
 	}

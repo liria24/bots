@@ -170,3 +170,64 @@ func TestSupervisorPhasedShutdownOrder(t *testing.T) {
 		t.Fatalf("expected shutdown order %v, got %v", want, order)
 	}
 }
+
+type ctxAwareShutdownModule struct {
+	name       string
+	prio       int
+	onShutdown func(context.Context) error
+}
+
+func (m *ctxAwareShutdownModule) Name() string          { return m.name }
+func (m *ctxAwareShutdownModule) ShutdownPriority() int { return m.prio }
+func (m *ctxAwareShutdownModule) Start(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+func (m *ctxAwareShutdownModule) Shutdown(ctx context.Context) error {
+	return m.onShutdown(ctx)
+}
+func (m *ctxAwareShutdownModule) Healthy() bool { return true }
+
+func TestSupervisorReservesDrainBudgetForFinalTier(t *testing.T) {
+	var finalCtxErr error
+	var finalHadRemaining bool
+
+	workerMod := &ctxAwareShutdownModule{
+		name: "workers",
+		prio: ShutdownPriorityWorkers,
+		onShutdown: func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		},
+	}
+	dispatchMod := &ctxAwareShutdownModule{
+		name: "dispatcher",
+		prio: ShutdownPriorityDispatcher,
+		onShutdown: func(ctx context.Context) error {
+			finalCtxErr = ctx.Err()
+			if dl, ok := ctx.Deadline(); ok {
+				finalHadRemaining = time.Until(dl) > 20*time.Millisecond
+			}
+			return nil
+		},
+	}
+
+	sup := NewSupervisor(nil, []Module{workerMod, dispatchMod}, WithShutdownTimeout(300*time.Millisecond))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- sup.Run(ctx)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("supervisor Run returned error: %v", err)
+	}
+	if finalCtxErr != nil {
+		t.Fatalf("expected final tier context non-canceled, got %v", finalCtxErr)
+	}
+	if !finalHadRemaining {
+		t.Fatal("expected reserved remaining drain budget (>20ms) for final tier")
+	}
+}

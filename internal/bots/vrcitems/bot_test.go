@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/vrcitems"
-	"strings"
 )
 
 type fakeChannelGetter struct {
@@ -139,5 +140,23 @@ func TestVRCItemsMultiSourceMapDrivenBot(t *testing.T) {
 				t.Fatalf("unexpected /check source choices: %+v", opt.Choices)
 			}
 		}
+	}
+}
+
+func TestVRCItemsClampRunesAndJoinLinesWithinLimit(t *testing.T) {
+	if got := clampRunes(strings.Repeat("あ", 250), 200); utf8.RuneCountInString(got) != 200 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("unexpected clampRunes result len=%d suffix=%q", utf8.RuneCountInString(got), got[len(got)-3:])
+	}
+
+	var lines []string
+	for i := 0; i < 60; i++ {
+		lines = append(lines, fmt.Sprintf("- [shop] `booth:%d` %s", i, strings.Repeat("r", 60)))
+	}
+	joined := joinLinesWithinLimit("**ブロックリスト**:\n", lines, 2000)
+	if n := utf8.RuneCountInString(joined); n > 2000 {
+		t.Fatalf("expected /blocklist list <= 2000 runes, got %d", n)
+	}
+	if !strings.Contains(joined, "-# 他 ") {
+		t.Fatalf("expected truncation summary line, got %q", joined)
 	}
 }
