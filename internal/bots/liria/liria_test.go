@@ -479,19 +479,17 @@ func TestDispatcherConcurrentEnqueueAndShutdownNoLostJobs(t *testing.T) {
 	prof := services.ServiceProfile{ServiceID: "avatio", DisplayName: "Avatio", BrandColor: 0x3B82F6}
 	var accepted atomic.Int32
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < 20; j++ {
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 20 {
 				if _, err := d.Enqueue(prof, NotificationPayload{
 					Topic: "feedback",
-					Title: fmt.Sprintf("msg-%d-%d", id, j),
+					Title: fmt.Sprintf("msg-%d-%d", i, j),
 				}); err == nil {
 					accepted.Add(1)
 				}
 			}
-		}(i)
+		})
 	}
 	time.Sleep(5 * time.Millisecond)
 	shCtx, shCancel := context.WithTimeout(ctx, 10*time.Second)

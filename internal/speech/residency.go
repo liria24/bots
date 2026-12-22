@@ -326,8 +326,7 @@ func (c *ResidencyController) dispatchPolicyAsyncLocked(_ VoicevoxPoolPolicy) {
 	}
 	if !c.applyStarted {
 		c.applyStarted = true
-		c.wg.Add(1)
-		go c.runPolicyApplier()
+		c.wg.Go(c.runPolicyApplier)
 	}
 	select {
 	case c.applyWakeCh <- struct{}{}:
@@ -336,7 +335,6 @@ func (c *ResidencyController) dispatchPolicyAsyncLocked(_ VoicevoxPoolPolicy) {
 }
 
 func (c *ResidencyController) runPolicyApplier() {
-	defer c.wg.Done()
 	for {
 		select {
 		case <-c.closeCh:

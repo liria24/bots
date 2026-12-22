@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,14 +133,8 @@ func loadWorkerConfig() (workerConfig, error) {
 		lvl = slog.LevelError
 	}
 
-	dicDir := strings.TrimSpace(os.Getenv("OJT_DIC_DIR"))
-	if dicDir == "" {
-		dicDir = defaultDicDir
-	}
-	voiceDir := strings.TrimSpace(os.Getenv("OJT_VOICE_DIR"))
-	if voiceDir == "" {
-		voiceDir = defaultVoiceDir
-	}
+	dicDir := cmp.Or(strings.TrimSpace(os.Getenv("OJT_DIC_DIR")), defaultDicDir)
+	voiceDir := cmp.Or(strings.TrimSpace(os.Getenv("OJT_VOICE_DIR")), defaultVoiceDir)
 
 	return workerConfig{
 		SocketPath: sockPath,

@@ -1,6 +1,7 @@
 package vrcitems
 
 import (
+	"cmp"
 	"context"
 	"net/url"
 	"strings"
@@ -136,9 +137,7 @@ func ShouldShowImage(item CatalogItem, channelIsNSFW bool, mode string) (bool, s
 	if primaryImageURL(item) == "" {
 		return false, ""
 	}
-	if mode == "" {
-		mode = ImageModeSafe
-	}
+	mode = cmp.Or(mode, ImageModeSafe)
 	if mode == ImageModeTextOnly {
 		return false, ""
 	}

@@ -110,6 +110,23 @@ func NewBot(
 	}
 }
 
+// NewAlertFunc adapts a platform.AlertSink into a vrcitems.AlertFunc for silent-breakage alerts.
+func NewAlertFunc(sink platform.AlertSink, logger *slog.Logger) vrcitems.AlertFunc {
+	if sink == nil {
+		return nil
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return func(_ context.Context, sourceID string, consecutiveZeros int) {
+		title := fmt.Sprintf("巡回異常検知: %s で連続 %d 回 0 件", sourceID, consecutiveZeros)
+		body := fmt.Sprintf("HTTP 200 応答にも関わらず商品カードを 0 件しか抽出できない状態が %d 回連続しました。DOM 構造変更または Challenge 画面を確認してください。", consecutiveZeros)
+		if _, err := sink.EnqueueSystemAlert(sourceID, "critical", title, body); err != nil {
+			logger.Error("failed to enqueue silent breakage alert", slog.Any("err", err))
+		}
+	}
+}
+
 // Name returns the supervisor module name.
 func (b *Bot) Name() string { return "vrc-items" }
 
@@ -260,11 +277,9 @@ func (b *Bot) runPollers(ctx context.Context, pollers map[string]*vrcitems.Polle
 	var wg sync.WaitGroup
 	for _, p := range pollers {
 		poller := p
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			poller.Run(ctx)
-		}()
+		})
 	}
 	wg.Wait()
 }

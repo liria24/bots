@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/bots/tts"
 	"github.com/liria24/bots/internal/platform/oidc"
 	"github.com/liria24/bots/internal/platform/services"
 	"github.com/liria24/bots/internal/speech"
@@ -250,11 +252,51 @@ func loadServiceRegistry(cfg AppConfig) (*services.Registry, error) {
 	return services.LoadFromJSON([]byte(cfg.OIDCServicesJSON))
 }
 
-func envOr(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+// TTSConfig builds the structured tts.Config from AppConfig.
+func (c AppConfig) TTSConfig() tts.Config {
+	return tts.Config{
+		Token:        c.TTSToken,
+		OwnerGuildID: c.OwnerGuildID,
+		Voicevox: tts.VoicevoxConfig{
+			Mode:         c.VoicevoxMode,
+			URL:          c.VoicevoxURL,
+			APIKey:       c.VoicevoxAPIKey,
+			Bin:          c.VoicevoxBin,
+			UnixSocket:   c.VoicevoxUnixSocket,
+			ModelsDir:    c.VoicevoxModelsDir,
+			VVMTier:      c.VoicevoxVVMTier,
+			VVMTierSet:   c.VoicevoxVVMTierSet,
+			LazyCacheDir: c.VoicevoxLazyCacheDir,
+			VVMBaseURL:   c.VoicevoxVVMBaseURL,
+			MaxRSSMB:     c.VoicevoxMaxRSSMB,
+			IdleTTL:      c.VoicevoxIdleTTL,
+			StopGrace:    c.VoicevoxStopGrace,
+		},
+		OpenJTalk: tts.OpenJTalkConfig{
+			Bin:            c.OpenJTalkBin,
+			WorkerBin:      c.OpenJTalkWorkerBin,
+			UnixSocket:     c.OpenJTalkUnixSocket,
+			DicDir:         c.OpenJTalkDicDir,
+			VoiceDir:       c.OpenJTalkVoiceDir,
+			MaxConcurrency: c.OpenJTalkConcurrency,
+			IdleTTL:        c.OpenJTalkIdleTTL,
+			StopGrace:      c.OpenJTalkStopGrace,
+		},
+		Chibi: tts.ChibiConfig{
+			ModelsDir:      c.ChibiModelsDir,
+			IdleTTL:        c.ChibiIdleTTL,
+			StopGrace:      c.ChibiStopGrace,
+			MaxConcurrency: c.ChibiMaxConcurrency,
+		},
+		Residency: tts.ResidencyConfig{
+			SingleEngineMode: c.TTSSingleEngineMode,
+		},
+		LogLevel: c.LogLevel,
 	}
-	return def
+}
+
+func envOr(key, def string) string {
+	return cmp.Or(strings.TrimSpace(os.Getenv(key)), def)
 }
 
 func parseCSV(raw string) []string {

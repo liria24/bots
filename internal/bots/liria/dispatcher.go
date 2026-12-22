@@ -103,9 +103,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	stopCh := d.stopCh
 	d.stateMu.Unlock()
 
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
+	d.wg.Go(func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -118,7 +116,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 				d.deliverWithTimeout(job, 15*time.Second)
 			}
 		}
-	}()
+	})
 }
 
 // Shutdown marks the queue closed for new items, signals the worker loop to drain,

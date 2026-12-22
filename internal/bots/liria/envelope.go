@@ -1,6 +1,7 @@
 package liria
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/liria24/bots/internal/platform/services"
+	"github.com/liria24/bots/internal/platform/textutil"
 )
 
 const maxEmbedTotalRunes = 6000
@@ -59,9 +61,7 @@ func NormalizeAndValidatePayload(p NotificationPayload, profile services.Service
 		return p, fmt.Errorf("topic %q is not allowed for service %s", p.Topic, profile.ServiceID)
 	}
 
-	if p.Severity == "" {
-		p.Severity = "info"
-	}
+	p.Severity = cmp.Or(p.Severity, "info")
 	switch p.Severity {
 	case "info", "success", "warning", "error", "critical":
 	default:
@@ -102,10 +102,7 @@ func NormalizeAndValidatePayload(p NotificationPayload, profile services.Service
 }
 
 func embedDisplayAndFooter(profile services.ServiceProfile, topic string) (string, string) {
-	displayName := strings.TrimSpace(profile.DisplayName)
-	if displayName == "" {
-		displayName = profile.ServiceID
-	}
+	displayName := cmp.Or(strings.TrimSpace(profile.DisplayName), profile.ServiceID)
 	displayName = truncateRunes(displayName, 256)
 	footerText := truncateRunes(fmt.Sprintf("service: %s • topic: %s", profile.ServiceID, topic), 2048)
 	return displayName, footerText
@@ -236,19 +233,5 @@ func StampMessage(profile services.ServiceProfile, p NotificationPayload) Stampe
 }
 
 func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(maxRunes)
-	count := 0
-	for _, r := range s {
-		if count >= maxRunes-1 {
-			b.WriteRune('…')
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
+	return textutil.ClampRunes(s, maxRunes)
 }

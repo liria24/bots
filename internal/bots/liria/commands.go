@@ -17,9 +17,11 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/platform/textutil"
 )
 
 const (
@@ -192,29 +194,22 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 }
 
-func liriaAvatarURL(client *bot.Client) string {
-	if client == nil {
-		return ""
-	}
-	if self, ok := client.Caches.SelfUser(); ok {
-		return self.EffectiveAvatarURL()
-	}
-	return ""
-}
-
 func liriaAutoBio() string {
 	return guildprofile.ClampBio("マルチサービス通知ハブ Bot\n/route で通知ルート設定・/whoami で権限確認・/test で疎通確認")
 }
 
+func (b *Bot) profileHandler() *guildprofile.Handler {
+	return guildprofile.NewHandler(guildprofile.HandlerConfig{
+		Prefix:         liriaProfilePrefix,
+		BotDisplayName: "Liria",
+		AccentColor:    liriaAccentColor,
+		AutoBio:        liriaAutoBio,
+		Logger:         b.logger,
+	})
+}
+
 func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
-	member := e.Member()
-	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
-		b.replyEphemeral(e, "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。")
-		return
-	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, "")...,
-	).WithEphemeral(true))
+	b.profileHandler().HandleSlashCommand(e, discordx.HasManageGuild(e.Member()))
 }
 
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
@@ -222,60 +217,7 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このコマンドはサーバー内でのみ利用できます。").WithEphemeral(true))
 		return
 	}
-	member := e.Member()
-	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	guildID := *e.GuildID()
-
-	switch d := e.Data.(type) {
-	case discord.ButtonInteractionData:
-		switch d.CustomID() {
-		case guildprofile.CustomIDEdit(liriaProfilePrefix):
-			_ = e.Modal(guildprofile.BuildEditModal(liriaProfilePrefix))
-		case guildprofile.CustomIDAutoBio(liriaProfilePrefix):
-			if err := e.DeferUpdateMessage(); err != nil {
-				return
-			}
-			bio := liriaAutoBio()
-			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
-			if err != nil {
-				notice = "⚠️ " + err.Error()
-			}
-			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-				e.ApplicationID(),
-				e.Token(),
-				discord.NewMessageUpdateV2(
-					guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
-				),
-			); uErr != nil {
-				b.logger.Warn("failed to update liria profile card after auto-bio", slog.Any("err", uErr))
-			}
-		}
-	case discord.MenuActionItemInteractionData:
-		if d.CustomID() == guildprofile.CustomIDReset(liriaProfilePrefix) {
-			if err := e.DeferUpdateMessage(); err != nil {
-				return
-			}
-			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
-			if err != nil {
-				notice = "⚠️ " + err.Error()
-			}
-			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-				e.ApplicationID(),
-				e.Token(),
-				discord.NewMessageUpdateV2(
-					guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
-				),
-			); uErr != nil {
-				b.logger.Warn("failed to update liria profile card after reset", slog.Any("err", uErr))
-			}
-		}
-	}
+	b.profileHandler().HandleComponent(e, *e.GuildID(), e.Data.CustomID(), discordx.HasManageGuild(e.Member()))
 }
 
 func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
@@ -283,40 +225,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("このコマンドはサーバー内でのみ利用できます。").WithEphemeral(true))
 		return
 	}
-	if e.Data.CustomID != guildprofile.CustomIDModal(liriaProfilePrefix) {
-		return
-	}
-	member := e.Member()
-	if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
-		return
-	}
-	if err := e.DeferCreateMessage(true); err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	in, err := guildprofile.ParseUpdateFromModal(ctx, e.Data, nil)
-	if err != nil {
-		_, _ = e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
-		)
-		return
-	}
-	notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, *e.GuildID(), in)
-	if err != nil {
-		notice = "⚠️ " + err.Error()
-	}
-	_, _ = e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdateV2(
-			guildprofile.BuildCard(liriaProfilePrefix, "Liria", liriaAvatarURL(e.Client()), liriaAutoBio(), liriaAccentColor, notice)...,
-		),
-	)
+	b.profileHandler().HandleModalSubmit(e, *e.GuildID(), discordx.HasManageGuild(e.Member()))
 }
 
 func (b *Bot) handleStatusCommand(e *events.ApplicationCommandInteractionCreate, data discord.SlashCommandInteractionData) {
@@ -467,8 +376,7 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを管理する権限がありません。", svc))
 			return
 		}
-		member := e.Member()
-		if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+		if !discordx.HasManageGuild(e.Member()) {
 			b.editDeferred(e, "⛔ ルート先のサーバーで `サーバー管理 (ManageGuild)` 権限が必要です。")
 			return
 		}
@@ -516,8 +424,7 @@ func (b *Bot) handleRouteCommand(e *events.ApplicationCommandInteractionCreate, 
 			b.editDeferred(e, fmt.Sprintf("⛔ サービス `%s` のルートを削除する権限がありません。", svc))
 			return
 		}
-		member := e.Member()
-		if member == nil || !authz.CanManageGuildRoute(member.Permissions) {
+		if !discordx.HasManageGuild(e.Member()) {
 			b.editDeferred(e, "⛔ サーバー管理権限が必要です。")
 			return
 		}
@@ -775,63 +682,19 @@ func activityLabel(actType int) string {
 }
 
 func (b *Bot) replyEphemeral(e *events.ApplicationCommandInteractionCreate, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil {
-		b.logger.Debug("failed to send ephemeral reply", slog.Any("err", err))
-	}
+	discordx.ReplyEphemeral(e, b.logger, content)
 }
 
 func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, content string) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdate().WithContent(content),
-	); err != nil {
-		b.logger.Warn("failed to edit deferred response", slog.Any("err", err))
-	}
+	discordx.EditDeferred(e, b.logger, slog.LevelWarn, content)
 }
 
-func clampRunes(s string, max int) string {
-	if max <= 0 || utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= max-1 {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	b.WriteRune('…')
-	return b.String()
+func clampRunes(s string, maxRunes int) string {
+	return textutil.ClampRunes(s, maxRunes)
 }
 
 func joinLinesWithinLimit(header string, lines []string, maxRunes int) string {
-	var b strings.Builder
-	b.WriteString(header)
-	used := utf8.RuneCountInString(header)
-	for i, line := range lines {
-		extra := utf8.RuneCountInString(line)
-		if i > 0 {
-			extra++ // '\n'
-		}
-		remNote := ""
-		if i < len(lines)-1 {
-			remNote = fmt.Sprintf("\n-# 他 %d 件", len(lines)-i)
-		}
-		if used+extra+utf8.RuneCountInString(remNote) > maxRunes {
-			b.WriteString(fmt.Sprintf("\n-# 他 %d 件", len(lines)-i))
-			break
-		}
-		if i > 0 {
-			b.WriteByte('\n')
-			used++
-		}
-		b.WriteString(line)
-		used += utf8.RuneCountInString(line)
-	}
-	return b.String()
+	return textutil.JoinLinesWithinLimit(header, lines, maxRunes)
 }
 
 func parseDiscordWebhookURL(raw string) (string, string, error) {

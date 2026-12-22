@@ -32,38 +32,58 @@ const (
 	autoReconnectMaxAgeS = 120
 )
 
-// Config configures the private TTS bot module (`tts`).
-type Config struct {
-	Token                string
-	OwnerGuildID         snowflake.ID
-	VoicevoxMode         string
-	VoicevoxURL          string
-	VoicevoxAPIKey       string
-	VoicevoxBin          string
-	VoicevoxUnixSocket   string
-	VoicevoxModelsDir    string
-	VoicevoxVVMTier      string
-	VoicevoxVVMTierSet   bool
-	VoicevoxLazyCacheDir string
-	VoicevoxVVMBaseURL   string
-	VoicevoxMaxRSSMB     int
-	VoicevoxIdleTTL      time.Duration
-	VoicevoxStopGrace    time.Duration
-	OpenJTalkBin         string
-	OpenJTalkWorkerBin   string
-	OpenJTalkUnixSocket  string
-	OpenJTalkDicDir      string
-	OpenJTalkVoiceDir    string
-	OpenJTalkConcurrency int
-	OpenJTalkIdleTTL     time.Duration
-	OpenJTalkStopGrace   time.Duration
-	ChibiModelsDir       string
-	ChibiIdleTTL         time.Duration
-	ChibiStopGrace       time.Duration
-	ChibiMaxConcurrency  int
+// VoicevoxConfig configures embedded or remote voicevox-go integration.
+type VoicevoxConfig struct {
+	Mode         string
+	URL          string
+	APIKey       string
+	Bin          string
+	UnixSocket   string
+	ModelsDir    string
+	VVMTier      string
+	VVMTierSet   bool
+	LazyCacheDir string
+	VVMBaseURL   string
+	MaxRSSMB     int
+	IdleTTL      time.Duration
+	StopGrace    time.Duration
+}
+
+// OpenJTalkConfig configures the local Open JTalk worker integration.
+type OpenJTalkConfig struct {
+	Bin            string
+	WorkerBin      string
+	UnixSocket     string
+	DicDir         string
+	VoiceDir       string
+	MaxConcurrency int
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
+}
+
+// ChibiConfig configures lazy-loaded Chibi-TTS integration.
+type ChibiConfig struct {
+	ModelsDir      string
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
+	MaxConcurrency int
+}
+
+// ResidencyConfig configures single-engine mutual exclusion behavior.
+type ResidencyConfig struct {
 	SingleEngineMode     bool
 	SingleEngineCooldown time.Duration
-	LogLevel             slog.Level
+}
+
+// Config configures the private TTS bot module (`tts`).
+type Config struct {
+	Token        string
+	OwnerGuildID snowflake.ID
+	Voicevox     VoicevoxConfig
+	OpenJTalk    OpenJTalkConfig
+	Chibi        ChibiConfig
+	Residency    ResidencyConfig
+	LogLevel     slog.Level
 }
 
 // Bot implements the private owner VC reader module (`tts`) supporting built-in Open JTalk,
@@ -336,16 +356,16 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	catalog := speech.NewSpeakerCatalog(st, l)
 	prewarm := speech.NewPrewarmTracker(speech.DefaultPrewarmCooldown)
 
-	mode := strings.ToLower(strings.TrimSpace(cfg.VoicevoxMode))
+	mode := strings.ToLower(strings.TrimSpace(cfg.Voicevox.Mode))
 	if mode == "" {
-		if strings.TrimSpace(cfg.VoicevoxURL) == "" {
+		if strings.TrimSpace(cfg.Voicevox.URL) == "" {
 			mode = speech.VoicevoxModeEmbedded
 		} else {
 			mode = speech.VoicevoxModeRemote
 		}
 	}
 
-	cooldown := cfg.SingleEngineCooldown
+	cooldown := cfg.Residency.SingleEngineCooldown
 	if cooldown <= 0 {
 		cooldown = speech.DefaultSingleEngineCooldown
 	}
@@ -357,7 +377,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		chibi  *speech.ChibiProvider
 	)
 	residency := speech.NewResidencyController(speech.ResidencyControllerConfig{
-		BaseMaxRSSMB: cfg.VoicevoxMaxRSSMB,
+		BaseMaxRSSMB: cfg.Voicevox.MaxRSSMB,
 		ApplyPolicy: func(ctx context.Context, policy speech.VoicevoxPoolPolicy) error {
 			if vv == nil {
 				return nil
@@ -367,12 +387,12 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		Logger: l,
 	})
 	vvOpts := []speech.VoicevoxOption{
-		speech.WithVoicevoxAPIKey(cfg.VoicevoxAPIKey),
+		speech.WithVoicevoxAPIKey(cfg.Voicevox.APIKey),
 		speech.WithSpeakerCatalog(catalog),
 		speech.WithPrewarmTracker(prewarm),
 		speech.WithVoicevoxOnModelUsed(residency.RecordVoicevoxModel),
 	}
-	if cfg.SingleEngineMode {
+	if cfg.Residency.SingleEngineMode {
 		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(_ context.Context) {
 			if !residency.ShouldEnforceSingleEngine() {
 				return
@@ -384,17 +404,17 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	}
 	if mode == speech.VoicevoxModeEmbedded {
 		vvSup = speech.NewVoicevoxSupervisor(speech.VoicevoxSupervisorConfig{
-			BinaryPath:      cfg.VoicevoxBin,
-			SocketPath:      cfg.VoicevoxUnixSocket,
-			ModelsDir:       cfg.VoicevoxModelsDir,
-			OpenJTalkDicDir: cfg.OpenJTalkDicDir,
-			VVMTier:         cfg.VoicevoxVVMTier,
-			VVMTierSet:      cfg.VoicevoxVVMTierSet,
-			LazyCacheDir:    cfg.VoicevoxLazyCacheDir,
-			MaxRSSMB:        cfg.VoicevoxMaxRSSMB,
-			VVMBaseURL:      cfg.VoicevoxVVMBaseURL,
-			IdleTTL:         cfg.VoicevoxIdleTTL,
-			StopGrace:       cfg.VoicevoxStopGrace,
+			BinaryPath:      cfg.Voicevox.Bin,
+			SocketPath:      cfg.Voicevox.UnixSocket,
+			ModelsDir:       cfg.Voicevox.ModelsDir,
+			OpenJTalkDicDir: cfg.OpenJTalk.DicDir,
+			VVMTier:         cfg.Voicevox.VVMTier,
+			VVMTierSet:      cfg.Voicevox.VVMTierSet,
+			LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
+			MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
+			VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
+			IdleTTL:         cfg.Voicevox.IdleTTL,
+			StopGrace:       cfg.Voicevox.StopGrace,
 			LogLevel:        cfg.LogLevel,
 			OnExit:          prewarm.Reset,
 			OnReady: func(ctx context.Context) {
@@ -406,31 +426,31 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		vvOpts = append(vvOpts, speech.WithVoicevoxSupervisor(vvSup))
 		vv = speech.NewVoicevoxClient("", nil, st, l, vvOpts...)
 	} else {
-		wakeup = speech.NewWakeupGate(cfg.VoicevoxURL, l)
-		vv = speech.NewVoicevoxClient(cfg.VoicevoxURL, wakeup, st, l, vvOpts...)
+		wakeup = speech.NewWakeupGate(cfg.Voicevox.URL, l)
+		vv = speech.NewVoicevoxClient(cfg.Voicevox.URL, wakeup, st, l, vvOpts...)
 	}
 
 	sharedEnc := speech.NewOpusEncoder()
 	ojt := speech.NewOpenJTalkProvider(speech.OpenJTalkConfig{
-		BinaryPath:     cfg.OpenJTalkBin,
-		WorkerBin:      cfg.OpenJTalkWorkerBin,
-		SocketPath:     cfg.OpenJTalkUnixSocket,
-		DicDir:         cfg.OpenJTalkDicDir,
-		VoiceDir:       cfg.OpenJTalkVoiceDir,
-		MaxConcurrency: cfg.OpenJTalkConcurrency,
-		IdleTTL:        cfg.OpenJTalkIdleTTL,
-		StopGrace:      cfg.OpenJTalkStopGrace,
+		BinaryPath:     cfg.OpenJTalk.Bin,
+		WorkerBin:      cfg.OpenJTalk.WorkerBin,
+		SocketPath:     cfg.OpenJTalk.UnixSocket,
+		DicDir:         cfg.OpenJTalk.DicDir,
+		VoiceDir:       cfg.OpenJTalk.VoiceDir,
+		MaxConcurrency: cfg.OpenJTalk.MaxConcurrency,
+		IdleTTL:        cfg.OpenJTalk.IdleTTL,
+		StopGrace:      cfg.OpenJTalk.StopGrace,
 		LogLevel:       cfg.LogLevel,
 		OpusEncoder:    sharedEnc,
 	}, l)
 	chibiCfg := speech.ChibiConfig{
-		ModelsDir:      cfg.ChibiModelsDir,
-		IdleTTL:        cfg.ChibiIdleTTL,
-		StopGrace:      cfg.ChibiStopGrace,
-		MaxConcurrency: cfg.ChibiMaxConcurrency,
+		ModelsDir:      cfg.Chibi.ModelsDir,
+		IdleTTL:        cfg.Chibi.IdleTTL,
+		StopGrace:      cfg.Chibi.StopGrace,
+		MaxConcurrency: cfg.Chibi.MaxConcurrency,
 		OpusEncoder:    sharedEnc,
 	}
-	if cfg.SingleEngineMode {
+	if cfg.Residency.SingleEngineMode {
 		chibiCfg.BeforeLoad = func(ctx context.Context) {
 			if vv == nil || !residency.ShouldEnforceSingleEngine() {
 				return

@@ -1,6 +1,7 @@
 package vrcitems
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/appemoji"
 	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/platform/textutil"
 	"golang.org/x/time/rate"
 )
 
@@ -256,17 +258,15 @@ func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []
 	workerCount := min(max(1, b.workers), len(targets))
 	jobs := make(chan store.Subscription)
 	var wg sync.WaitGroup
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workerCount {
+		wg.Go(func() {
 			for sub := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
 				b.sendToSubscription(ctx, client, emojis, sub, source, items, hasCaution)
 			}
-		}()
+		})
 	}
 
 	for _, sub := range targets {
@@ -532,20 +532,11 @@ func buildItemCardContainer(
 	}
 
 	var header strings.Builder
-	title := strings.TrimSpace(item.Title)
-	if title == "" {
-		title = "タイトル不明"
-	}
+	title := cmp.Or(strings.TrimSpace(item.Title), "タイトル不明")
 	fmt.Fprintf(&header, "### %s", clampTextRunes(title, 180))
 
-	price := clampTextRunes(strings.TrimSpace(item.Price), 40)
-	if price == "" {
-		price = "価格不明"
-	}
-	shop := clampTextRunes(strings.TrimSpace(item.ShopName), 80)
-	if shop == "" {
-		shop = "Unknown"
-	}
+	price := cmp.Or(clampTextRunes(strings.TrimSpace(item.Price), 40), "価格不明")
+	shop := cmp.Or(clampTextRunes(strings.TrimSpace(item.ShopName), 80), "Unknown")
 	fmt.Fprintf(&header, "\n**%s** ・ %s", price, shop)
 	if len(badges) > 0 {
 		header.WriteString(" ・ ")
@@ -794,19 +785,6 @@ func buildItemDetailBody(item CatalogItem) string {
 	return clampTextRunes(strings.Join(sections, "\n\n"), 700)
 }
 
-func clampTextRunes(s string, max int) string {
-	if max <= 0 || utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= max-1 {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	b.WriteRune('…')
-	return b.String()
+func clampTextRunes(s string, maxRunes int) string {
+	return textutil.ClampRunes(s, maxRunes)
 }

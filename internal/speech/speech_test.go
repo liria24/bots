@@ -1468,22 +1468,19 @@ func TestLayer4ZeroCopyLockFreePrefetchAsyncCacheAndGain(t *testing.T) {
 	// 2. Concurrent lock-free sessionOpusProvider swap/read/skip/close.
 	sp := newSessionOpusProvider()
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
+	wg.Go(func() {
+		for i := range 200 {
 			sp.SetUtterance(newUtteranceOpusProvider(blob))
 			if i%5 == 0 {
 				sp.SkipCurrent()
 			}
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 500; i++ {
+	})
+	wg.Go(func() {
+		for range 500 {
 			_, _ = sp.ProvideOpusFrame()
 		}
-	}()
+	})
 	wg.Wait()
 	sp.Close()
 	if _, err := sp.ProvideOpusFrame(); err != io.EOF {

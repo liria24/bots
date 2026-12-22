@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/liria24/bots/internal/platform/appemoji"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
@@ -175,13 +176,7 @@ func telemetryWindowLabel(w string) string {
 }
 
 func botAvatarURL(client *bot.Client) string {
-	if client == nil {
-		return ""
-	}
-	if self, ok := client.Caches.SelfUser(); ok {
-		return self.EffectiveAvatarURL()
-	}
-	return ""
+	return discordx.SelfAvatarURL(client)
 }
 
 // headerBlock builds a Section with a Small Thumbnail when avatarURL is non-empty,
@@ -1273,53 +1268,8 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, "")...,
 		).WithEphemeral(true))
 
-	case guildprofile.CustomIDEdit(ttsProfilePrefix):
-		if !canManage {
-			b.replyComponentEphemeral(e, errMsgManageRequired)
-			return
-		}
-		_ = e.Modal(guildprofile.BuildEditModal(ttsProfilePrefix))
-
-	case guildprofile.CustomIDAutoBio(ttsProfilePrefix):
-		if !canManage {
-			b.replyComponentEphemeral(e, errMsgManageRequired)
-			return
-		}
-		if err := e.DeferUpdateMessage(); err != nil {
-			return
-		}
-		bio := b.buildAutoBio()
-		notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
-		if err != nil {
-			notice = "⚠️ " + err.Error()
-		}
-		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdateV2(guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...),
-		); uErr != nil {
-			b.logger.Warn("failed to update tts profile card after auto-bio", slog.Any("err", uErr))
-		}
-
-	case guildprofile.CustomIDReset(ttsProfilePrefix):
-		if !canManage {
-			b.replyComponentEphemeral(e, errMsgManageRequired)
-			return
-		}
-		if err := e.DeferUpdateMessage(); err != nil {
-			return
-		}
-		notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
-		if err != nil {
-			notice = "⚠️ " + err.Error()
-		}
-		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdateV2(guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...),
-		); uErr != nil {
-			b.logger.Warn("failed to update tts profile card after reset", slog.Any("err", uErr))
-		}
+	case guildprofile.CustomIDEdit(ttsProfilePrefix), guildprofile.CustomIDAutoBio(ttsProfilePrefix), guildprofile.CustomIDReset(ttsProfilePrefix):
+		b.profileHandler().HandleComponent(e, guildID, customID, canManage)
 
 	case customIDSettingsToggleProvider:
 		if !canManage {
@@ -1843,35 +1793,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		b.respondModalCardUpdate(e, b.buildSettingsCardForConfig(cfg, botAvatarURL(e.Client()), true, "✅ サーバー既定設定を更新しました。"))
 
 	case customID == guildprofile.CustomIDModal(ttsProfilePrefix):
-		if !canManage {
-			b.replyModalEphemeral(e, errMsgManageRequired)
-			return
-		}
-		if err := e.DeferCreateMessage(true); err != nil {
-			return
-		}
-		pCtx, pCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer pCancel()
-		in, err := guildprofile.ParseUpdateFromModal(pCtx, e.Data, nil)
-		if err != nil {
-			_, _ = e.Client().Rest.UpdateInteractionResponse(
-				e.ApplicationID(),
-				e.Token(),
-				discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
-			)
-			return
-		}
-		notice, err := guildprofile.ApplyUpdate(pCtx, e.Client().Rest, guildID, in)
-		if err != nil {
-			notice = "⚠️ " + err.Error()
-		}
-		_, _ = e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdateV2(
-				guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
-			),
-		)
+		b.profileHandler().HandleModalSubmit(e, guildID, canManage)
 
 	case strings.HasPrefix(customID, customIDModalDictAddPrefix):
 		guildCfg, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildStr)
@@ -1988,13 +1910,9 @@ func (b *Bot) respondModalCardUpdate(e *events.ModalSubmitInteractionCreate, com
 }
 
 func (b *Bot) replyComponentEphemeral(e *events.ComponentInteractionCreate, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil {
-		b.logger.Debug("failed to send ephemeral component reply", slog.Any("err", err))
-	}
+	discordx.ReplyComponentEphemeral(e, b.logger, content)
 }
 
 func (b *Bot) replyModalEphemeral(e *events.ModalSubmitInteractionCreate, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil {
-		b.logger.Debug("failed to send ephemeral modal reply", slog.Any("err", err))
-	}
+	discordx.ReplyModalEphemeral(e, b.logger, content)
 }

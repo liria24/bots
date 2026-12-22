@@ -567,7 +567,7 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxURL: srv.URL}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{URL: srv.URL}}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
 	guildID := snowflake.ID(100)
@@ -662,7 +662,7 @@ func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Unix(1750000000, 0).UTC()
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: srv.URL}}, st, nil, nil)
 	b.nowFn = func() time.Time { return now }
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
@@ -734,7 +734,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	defer st.Close(ctx)
 
 	now := time.Unix(1750000000, 0).UTC()
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
 	b.nowFn = func() time.Time { return now }
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
@@ -754,7 +754,7 @@ func TestShutdownSavesSessionsAndAutoReconnectRules(t *testing.T) {
 	}
 
 	// Fresh Bot simulates restart; auto-reconnect skips if VC is empty and consumes row atomically.
-	b2 := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: "http://127.0.0.1:1"}, st, nil, nil)
+	b2 := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
 	b2.nowFn = func() time.Time { return now.Add(30 * time.Second) }
 	b2.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 
@@ -823,10 +823,12 @@ func TestEmbeddedStartupCatalogSyncRunsOnlyWhenChanged(t *testing.T) {
 	defer st.Close(ctx)
 
 	b := NewBot(Config{
-		VoicevoxMode:      speech.VoicevoxModeEmbedded,
-		VoicevoxBin:       os.Args[0],
-		VoicevoxVVMTier:   "commercial",
-		VoicevoxStopGrace: 100 * time.Millisecond,
+		Voicevox: VoicevoxConfig{
+			Mode:      speech.VoicevoxModeEmbedded,
+			Bin:       os.Args[0],
+			VVMTier:   "commercial",
+			StopGrace: 100 * time.Millisecond,
+		},
 	}, st, nil, nil)
 
 	fp, err := b.VoicevoxSupervisor().BinaryFingerprint()
@@ -891,7 +893,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: srv.URL}}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -998,7 +1000,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote, VoicevoxURL: srv.URL}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: srv.URL}}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1101,7 +1103,7 @@ func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
 	}
 	defer func() { _ = st.Close(context.Background()) }()
 
-	b := NewBot(Config{VoicevoxURL: srv.URL}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{URL: srv.URL}}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	ready := make(chan error, 1)
 	if err := b.pipeline.Join(context.Background(), 100, 200, 300, map[snowflake.ID]struct{}{1: {}}, func(err error) { ready <- err }); err != nil {
@@ -1111,11 +1113,9 @@ func TestRunJoinPrewarmDeduplicatesConcurrentCalls(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			b.runJoinPrewarm(100, 77)
-		}()
+		})
 	}
 	wg.Wait()
 	if got := hits.Load(); got != 1 {
@@ -1131,7 +1131,7 @@ func TestCanControlActiveVCAndUserFacingError(t *testing.T) {
 	}
 	defer func() { _ = st.Close(ctx) }()
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1208,7 +1208,7 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, nil)
+	b := NewBot(Config{Chibi: ChibiConfig{ModelsDir: t.TempDir()}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	voiceID, styleID, label, err := b.parseVoiceSelection(speech.ProviderChibi, "mio")
@@ -1274,7 +1274,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, nil)
+	b := NewBot(Config{Chibi: ChibiConfig{ModelsDir: t.TempDir()}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	voiceOpts := b.buildVoiceSelectOptions(speech.ProviderChibi, "yamato", 0)
@@ -1444,10 +1444,14 @@ func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
 	defer srv.Close()
 
 	b := NewBot(Config{
-		VoicevoxMode:   speech.VoicevoxModeRemote,
-		VoicevoxURL:    srv.URL,
-		ChibiModelsDir: t.TempDir(),
-		ChibiStopGrace: 50 * time.Millisecond,
+		Voicevox: VoicevoxConfig{
+			Mode: speech.VoicevoxModeRemote,
+			URL:  srv.URL,
+		},
+		Chibi: ChibiConfig{
+			ModelsDir: t.TempDir(),
+			StopGrace: 50 * time.Millisecond,
+		},
 	}, st, nil, nil)
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
@@ -1584,11 +1588,15 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 
 	// SingleEngineMode enabled: respects cooldown, then unloads idle voicevox when Chibi attempts cold load.
 	b := NewBot(Config{
-		VoicevoxMode:         speech.VoicevoxModeRemote,
-		VoicevoxURL:          srv.URL,
-		ChibiModelsDir:       t.TempDir(),
-		SingleEngineMode:     true,
-		SingleEngineCooldown: 50 * time.Millisecond,
+		Voicevox: VoicevoxConfig{
+			Mode: speech.VoicevoxModeRemote,
+			URL:  srv.URL,
+		},
+		Chibi: ChibiConfig{ModelsDir: t.TempDir()},
+		Residency: ResidencyConfig{
+			SingleEngineMode:     true,
+			SingleEngineCooldown: 50 * time.Millisecond,
+		},
 	}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1610,11 +1618,15 @@ func TestSingleEngineModeMutualExclusion(t *testing.T) {
 	// SingleEngineMode disabled: never unloads voicevox when Chibi attempts cold load.
 	unloads.Store(0)
 	bOff := NewBot(Config{
-		VoicevoxMode:         speech.VoicevoxModeRemote,
-		VoicevoxURL:          srv.URL,
-		ChibiModelsDir:       t.TempDir(),
-		SingleEngineMode:     false,
-		SingleEngineCooldown: 10 * time.Millisecond,
+		Voicevox: VoicevoxConfig{
+			Mode: speech.VoicevoxModeRemote,
+			URL:  srv.URL,
+		},
+		Chibi: ChibiConfig{ModelsDir: t.TempDir()},
+		Residency: ResidencyConfig{
+			SingleEngineMode:     false,
+			SingleEngineCooldown: 10 * time.Millisecond,
+		},
 	}, st, nil, nil)
 	defer func() { _ = bOff.Shutdown(ctx) }()
 
@@ -1735,9 +1747,7 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 	// 4. Concurrent reads/invalidations leave epoch maps empty and stay race-free.
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 20; j++ {
 				if j%3 == 0 {
 					cache.InvalidateGuild("guild-a")
@@ -1750,7 +1760,7 @@ func TestTTSSettingsCacheKeyScopedInvalidationAndLRU(t *testing.T) {
 				_, _ = cache.ResolveUserPref(ctx, st, "g1", "u1")
 				_, _ = cache.ResolveUserPref(ctx, st, "g2", "u2")
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 
@@ -1792,11 +1802,15 @@ func TestDynamicSingleEngineModeAndSessionLeftHook(t *testing.T) {
 	defer srv.Close()
 
 	b := NewBot(Config{
-		VoicevoxMode:         speech.VoicevoxModeRemote,
-		VoicevoxURL:          srv.URL,
-		ChibiModelsDir:       t.TempDir(),
-		SingleEngineMode:     true,
-		SingleEngineCooldown: 10 * time.Millisecond,
+		Voicevox: VoicevoxConfig{
+			Mode: speech.VoicevoxModeRemote,
+			URL:  srv.URL,
+		},
+		Chibi: ChibiConfig{ModelsDir: t.TempDir()},
+		Residency: ResidencyConfig{
+			SingleEngineMode:     true,
+			SingleEngineCooldown: 10 * time.Millisecond,
+		},
 	}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -1836,7 +1850,7 @@ func TestCrossEngineVoiceSearchAndPatch(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{ChibiModelsDir: t.TempDir()}, st, nil, nil)
+	b := NewBot(Config{Chibi: ChibiConfig{ModelsDir: t.TempDir()}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	// Empty query returns balanced mix across all 3 engines capped at 25.
@@ -1976,7 +1990,7 @@ func TestMessageIgnorePrefixAndVCMembersOnly(t *testing.T) {
 	inVCUser := snowflake.ID(10)
 	outsideUser := snowflake.ID(20)
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
 	b.Pipeline().SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -2021,10 +2035,12 @@ func TestTelemetryOwnerAuthzAndSleepSafeSampling(t *testing.T) {
 	})
 
 	b := NewBot(Config{
-		OwnerGuildID:      1129636085207683092,
-		VoicevoxMode:      speech.VoicevoxModeEmbedded,
-		VoicevoxBin:       "/nonexistent/voicevox-go",
-		VoicevoxStopGrace: 50 * time.Millisecond,
+		OwnerGuildID: 1129636085207683092,
+		Voicevox: VoicevoxConfig{
+			Mode:      speech.VoicevoxModeEmbedded,
+			Bin:       "/nonexistent/voicevox-go",
+			StopGrace: 50 * time.Millisecond,
+		},
 	}, st, az, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
@@ -2055,7 +2071,7 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	guildID := "g-rand"
@@ -2175,7 +2191,7 @@ func TestTTSRejectsNaNAndInfParams(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close(ctx)
-	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &nan); err == nil {

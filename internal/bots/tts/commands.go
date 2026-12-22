@@ -8,17 +8,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/platform/textutil"
 	"github.com/liria24/bots/internal/speech"
 )
 
@@ -262,14 +262,19 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	}
 }
 
+func (b *Bot) profileHandler() *guildprofile.Handler {
+	return guildprofile.NewHandler(guildprofile.HandlerConfig{
+		Prefix:          ttsProfilePrefix,
+		BotDisplayName:  "TTS 読み上げ",
+		AccentColor:     ttsAccentColor,
+		AutoBio:         b.buildAutoBio,
+		Logger:          b.logger,
+		ManageDeniedMsg: errMsgManageRequired,
+	})
+}
+
 func (b *Bot) handleProfileCommand(e *events.ApplicationCommandInteractionCreate) {
-	if !hasManageGuild(e.Member()) {
-		b.replyEphemeral(e, "⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。")
-		return
-	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(
-		guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, "")...,
-	).WithEphemeral(true))
+	b.profileHandler().HandleSlashCommand(e, hasManageGuild(e.Member()))
 }
 
 func (b *Bot) buildAutoBio() string {
@@ -1325,50 +1330,21 @@ func (b *Bot) formatVoiceLabel(provider, voiceID string, styleID int) string {
 }
 
 func clampChoiceName(s string) string {
-	if utf8.RuneCountInString(s) <= 100 {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= 100 {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
+	return textutil.TruncateRunes(s, 100)
 }
 
 func hasManageGuild(member *discord.ResolvedMember) bool {
-	if member == nil {
-		return false
-	}
-	return authz.CanManageGuildRoute(member.Permissions)
+	return discordx.HasManageGuild(member)
 }
 
 func (b *Bot) replyEphemeral(e *events.ApplicationCommandInteractionCreate, content string) {
-	if err := e.CreateMessage(discord.NewMessageCreate().WithContent(content).WithEphemeral(true)); err != nil {
-		b.logger.Debug("failed to send ephemeral reply", slog.Any("err", err))
-	}
+	discordx.ReplyEphemeral(e, b.logger, content)
 }
 
 func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, content string) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdate().WithContent(content),
-	); err != nil {
-		b.logger.Debug("failed to edit deferred response", slog.Any("err", err))
-	}
+	discordx.EditDeferred(e, b.logger, slog.LevelDebug, content)
 }
 
 func (b *Bot) editDeferredV2(e *events.ApplicationCommandInteractionCreate, components []discord.LayoutComponent) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdateV2(components...),
-	); err != nil {
-		b.logger.Debug("failed to edit deferred v2 response", slog.Any("err", err))
-	}
+	discordx.EditDeferredV2(e, b.logger, components)
 }

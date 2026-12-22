@@ -1703,9 +1703,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 	if len(chunks) >= 2 {
 		ch := make(chan prefetchedChunk, 1)
 		ready = ch
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer close(ch)
 			for _, chunkText := range chunks {
 				if taskCtx.Err() != nil || sess.skipGen.Load() != startSkipGen {
@@ -1728,7 +1726,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	for _, chunkText := range chunks {

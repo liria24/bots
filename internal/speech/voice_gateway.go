@@ -2,6 +2,7 @@ package speech
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -232,10 +233,7 @@ func (g *reliableVoiceGateway) open(ctx context.Context, state voice.State) erro
 	g.setStateAndMaybeResetResume(state)
 	g.setStatus(voice.StatusConnecting)
 
-	scheme := g.scheme
-	if scheme == "" {
-		scheme = "wss"
-	}
+	scheme := cmp.Or(g.scheme, "wss")
 	dialer := g.dialer
 	if dialer == nil {
 		dialer = websocket.DefaultDialer

@@ -2,6 +2,7 @@ package guildprofile
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/liria24/bots/internal/platform/textutil"
 )
 
 const (
@@ -94,10 +96,7 @@ func BuildCard(prefix, botDisplayName, avatarURL, autoBioPreview string, accentC
 		items = append(items, titleBlock, bodyBlock)
 	}
 
-	preview := ClampBio(strings.TrimSpace(autoBioPreview))
-	if preview == "" {
-		preview = "このサーバー向けの機能案内テキストを設定できます。"
-	}
+	preview := cmp.Or(ClampBio(strings.TrimSpace(autoBioPreview)), "このサーバー向けの機能案内テキストを設定できます。")
 	items = append(items,
 		discord.NewCollapsible(
 			discord.NewCollapsibleItem(
@@ -150,19 +149,7 @@ func BuildEditModal(prefix string) discord.ModalCreate {
 
 // ClampBio trims s to at most MaxBioRunes runes.
 func ClampBio(s string) string {
-	if utf8.RuneCountInString(s) <= MaxBioRunes {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= MaxBioRunes {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
+	return textutil.TruncateRunes(s, MaxBioRunes)
 }
 
 // FetchAttachmentIcon downloads a Discord CDN image attachment safely (SSRF-guarded, <= 8 MiB,

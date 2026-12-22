@@ -1,6 +1,7 @@
 package services
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,9 +85,7 @@ func NewRegistry(profiles []ServiceProfile, opts ...RegistryOption) (*Registry, 
 		if _, dup := reg.byID[p.ServiceID]; dup {
 			return nil, fmt.Errorf("services[%d]: duplicate service_id %q", i, p.ServiceID)
 		}
-		if p.DisplayName == "" {
-			p.DisplayName = p.ServiceID
-		}
+		p.DisplayName = cmp.Or(p.DisplayName, p.ServiceID)
 		if p.BrandColor <= 0 || p.BrandColor > 0xFFFFFF {
 			p.BrandColor = 0x5865F2
 		}

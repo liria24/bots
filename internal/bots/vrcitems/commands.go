@@ -8,16 +8,16 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/liria24/bots/internal/platform/authz"
+	"github.com/liria24/bots/internal/platform/discordx"
 	"github.com/liria24/bots/internal/platform/guildguard"
 	"github.com/liria24/bots/internal/platform/guildprofile"
 	"github.com/liria24/bots/internal/platform/store"
+	"github.com/liria24/bots/internal/platform/textutil"
 	"github.com/liria24/bots/internal/vrcitems"
 )
 
@@ -172,17 +172,7 @@ func (b *Bot) handleCommand(e *events.ApplicationCommandInteractionCreate) {
 	case "setup", "status", "check", "unregister", "mode":
 		b.handleVRCItemsCommand(e, data, data.CommandName())
 	case "profile":
-		if !hasManageGuild(e.Member()) {
-			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
-			return
-		}
-		avatarURL := ""
-		if self, ok := e.Client().Caches.SelfUser(); ok {
-			avatarURL = self.EffectiveAvatarURL()
-		}
-		_ = e.CreateMessage(discord.NewMessageCreateV2(
-			guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, "")...,
-		).WithEphemeral(true))
+		b.profileHandler("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").HandleSlashCommand(e, hasManageGuild(e.Member()))
 	case "blocklist":
 		if !b.authz.IsOwner(e.User().ID) {
 			_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ ブロックリスト管理はオーナー専用です。").WithEphemeral(true))
@@ -422,6 +412,17 @@ func (b *Bot) handleBlocklistCommand(e *events.ApplicationCommandInteractionCrea
 	}
 }
 
+func (b *Bot) profileHandler(deniedMsg string) *guildprofile.Handler {
+	return guildprofile.NewHandler(guildprofile.HandlerConfig{
+		Prefix:          vrcItemsProfilePrefix,
+		BotDisplayName:  "vrc-items",
+		AccentColor:     vrcItemsAccentColor,
+		AutoBio:         b.buildAutoBio,
+		Logger:          b.logger,
+		ManageDeniedMsg: deniedMsg,
+	})
+}
+
 func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		return
@@ -435,60 +436,15 @@ func (b *Bot) handleComponent(e *events.ComponentInteractionCreate) {
 	defer cancel()
 
 	guildID := *e.GuildID()
-	avatarURL := ""
-	if self, ok := e.Client().Caches.SelfUser(); ok {
-		avatarURL = self.EffectiveAvatarURL()
+	if b.profileHandler("⛔ 通知設定を変更するには「サーバー管理」権限が必要です。").HandleComponent(e, guildID, e.Data.CustomID(), true) {
+		return
 	}
 
 	switch d := e.Data.(type) {
-	case discord.ButtonInteractionData:
-		switch d.CustomID() {
-		case guildprofile.CustomIDEdit(vrcItemsProfilePrefix):
-			// Open modal immediately without Defer.
-			_ = e.Modal(guildprofile.BuildEditModal(vrcItemsProfilePrefix))
-		case guildprofile.CustomIDAutoBio(vrcItemsProfilePrefix):
-			if err := e.DeferUpdateMessage(); err != nil {
-				return
-			}
-			notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{
-				Bio: func() *string { s := b.buildAutoBio(); return &s }(),
-			})
-			if err != nil {
-				notice = "⚠️ " + err.Error()
-			}
-			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-				e.ApplicationID(),
-				e.Token(),
-				discord.NewMessageUpdateV2(
-					guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
-				),
-			); uErr != nil {
-				b.logger.Warn("failed to update vrc-items profile card after auto-bio", slog.Any("err", uErr))
-			}
-		}
-
 	case discord.MenuActionItemInteractionData:
-		switch {
-		case vrcitems.IsCardOpenSetupCustomID(d.CustomID()):
+		if vrcitems.IsCardOpenSetupCustomID(d.CustomID()) {
 			card := vrcitems.BuildSetupCardMessage()
 			_ = e.CreateMessage(discord.NewMessageCreateV2(card.Components...).WithEphemeral(true))
-		case d.CustomID() == guildprofile.CustomIDReset(vrcItemsProfilePrefix):
-			if err := e.DeferUpdateMessage(); err != nil {
-				return
-			}
-			notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
-			if err != nil {
-				notice = "⚠️ " + err.Error()
-			}
-			if _, uErr := e.Client().Rest.UpdateInteractionResponse(
-				e.ApplicationID(),
-				e.Token(),
-				discord.NewMessageUpdateV2(
-					guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
-				),
-			); uErr != nil {
-				b.logger.Warn("failed to update vrc-items profile card after reset", slog.Any("err", uErr))
-			}
 		}
 
 	case discord.ChannelSelectMenuInteractionData:
@@ -568,43 +524,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 	if err := guildguard.RequireGuild(e.GuildID()); err != nil {
 		return
 	}
-	if e.Data.CustomID != guildprofile.CustomIDModal(vrcItemsProfilePrefix) {
-		return
-	}
-	if !hasManageGuild(e.Member()) {
-		_ = e.CreateMessage(discord.NewMessageCreate().WithContent("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").WithEphemeral(true))
-		return
-	}
-	if err := e.DeferCreateMessage(true); err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	in, err := guildprofile.ParseUpdateFromModal(ctx, e.Data, nil)
-	if err != nil {
-		_, _ = e.Client().Rest.UpdateInteractionResponse(
-			e.ApplicationID(),
-			e.Token(),
-			discord.NewMessageUpdate().WithContent("⚠️ "+err.Error()),
-		)
-		return
-	}
-	notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, *e.GuildID(), in)
-	if err != nil {
-		notice = "⚠️ " + err.Error()
-	}
-	avatarURL := ""
-	if self, ok := e.Client().Caches.SelfUser(); ok {
-		avatarURL = self.EffectiveAvatarURL()
-	}
-	_, _ = e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdateV2(
-			guildprofile.BuildCard(vrcItemsProfilePrefix, "vrc-items", avatarURL, b.buildAutoBio(), vrcItemsAccentColor, notice)...,
-		),
-	)
+	b.profileHandler("⛔ サーバー別プロフィールの変更には「サーバー管理」権限が必要です。").HandleModalSubmit(e, *e.GuildID(), hasManageGuild(e.Member()))
 }
 
 func (b *Bot) buildAutoBio() string {
@@ -660,11 +580,7 @@ func buildHelpComponents(avatarURL string) []discord.LayoutComponent {
 }
 
 func (b *Bot) handleHelp(e *events.ApplicationCommandInteractionCreate) {
-	avatarURL := ""
-	if self, ok := e.Client().Caches.SelfUser(); ok {
-		avatarURL = self.EffectiveAvatarURL()
-	}
-	_ = e.CreateMessage(discord.NewMessageCreateV2(buildHelpComponents(avatarURL)...).WithEphemeral(true))
+	_ = e.CreateMessage(discord.NewMessageCreateV2(buildHelpComponents(discordx.SelfAvatarURL(e.Client()))...).WithEphemeral(true))
 }
 
 func (b *Bot) resolveCommandSource(data discord.SlashCommandInteractionData) string {
@@ -700,64 +616,19 @@ func validateGuildNotificationChannel(ctx context.Context, rc guildChannelGetter
 }
 
 func hasManageGuild(member *discord.ResolvedMember) bool {
-	if member == nil {
-		return false
-	}
-	return authz.CanManageGuildRoute(member.Permissions)
+	return discordx.HasManageGuild(member)
 }
 
 func (b *Bot) editDeferred(e *events.ApplicationCommandInteractionCreate, content string) {
-	if _, err := e.Client().Rest.UpdateInteractionResponse(
-		e.ApplicationID(),
-		e.Token(),
-		discord.NewMessageUpdate().WithContent(content),
-	); err != nil {
-		b.logger.Warn("failed to edit deferred response", slog.Any("err", err))
-	}
+	discordx.EditDeferred(e, b.logger, slog.LevelWarn, content)
 }
 
-func clampRunes(s string, max int) string {
-	if max <= 0 || utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count >= max-1 {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	b.WriteRune('…')
-	return b.String()
+func clampRunes(s string, maxRunes int) string {
+	return textutil.ClampRunes(s, maxRunes)
 }
 
 func joinLinesWithinLimit(header string, lines []string, maxRunes int) string {
-	var b strings.Builder
-	b.WriteString(header)
-	used := utf8.RuneCountInString(header)
-	for i, line := range lines {
-		extra := utf8.RuneCountInString(line)
-		if i > 0 {
-			extra++
-		}
-		remNote := ""
-		if i < len(lines)-1 {
-			remNote = fmt.Sprintf("\n-# 他 %d 件", len(lines)-i)
-		}
-		if used+extra+utf8.RuneCountInString(remNote) > maxRunes {
-			b.WriteString(fmt.Sprintf("\n-# 他 %d 件", len(lines)-i))
-			break
-		}
-		if i > 0 {
-			b.WriteByte('\n')
-			used++
-		}
-		b.WriteString(line)
-		used += utf8.RuneCountInString(line)
-	}
-	return b.String()
+	return textutil.JoinLinesWithinLimit(header, lines, maxRunes)
 }
 
 func formatComma(n int64) string {

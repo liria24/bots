@@ -127,11 +127,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		for _, m := range mods {
 			mod := m
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				s.superviseModule(ctx, tierCtx, mod)
-			}()
+			})
 		}
 	}
 
@@ -159,9 +157,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		var shutdownWG sync.WaitGroup
 		for _, m := range h.modules {
 			mod := m
-			shutdownWG.Add(1)
-			go func() {
-				defer shutdownWG.Done()
+			shutdownWG.Go(func() {
 				defer func() {
 					if r := recover(); r != nil {
 						s.logger.Error("module panicked during shutdown",
@@ -176,7 +172,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 					shutdownErrs = append(shutdownErrs, fmt.Errorf("%s shutdown: %w", mod.Name(), err))
 					errMu.Unlock()
 				}
-			}()
+			})
 		}
 		shutdownWG.Wait()
 		if tierCancel != nil {

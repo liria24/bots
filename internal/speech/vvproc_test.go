@@ -373,12 +373,10 @@ func TestVoicevoxSupervisorLifecycleCoalescingStoppingAndRetries(t *testing.T) {
 	// 2. Concurrent EnsureRunning calls coalesce onto a single spawned PID.
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			errs <- sup.EnsureRunning(context.Background())
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

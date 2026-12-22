@@ -2,6 +2,7 @@ package speech
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -63,18 +64,9 @@ func NewOpenJTalkProvider(cfg OpenJTalkConfig, logger *slog.Logger) *OpenJTalkPr
 	if logger == nil {
 		logger = slog.Default()
 	}
-	bin := strings.TrimSpace(cfg.BinaryPath)
-	if bin == "" {
-		bin = DefaultOpenJTalkBin
-	}
-	dic := strings.TrimSpace(cfg.DicDir)
-	if dic == "" {
-		dic = DefaultOpenJTalkDicDir
-	}
-	voiceDir := strings.TrimSpace(cfg.VoiceDir)
-	if voiceDir == "" {
-		voiceDir = DefaultOpenJTalkVoiceDir
-	}
+	bin := cmp.Or(strings.TrimSpace(cfg.BinaryPath), DefaultOpenJTalkBin)
+	dic := cmp.Or(strings.TrimSpace(cfg.DicDir), DefaultOpenJTalkDicDir)
+	voiceDir := cmp.Or(strings.TrimSpace(cfg.VoiceDir), DefaultOpenJTalkVoiceDir)
 	conc := cfg.MaxConcurrency
 	if conc <= 0 {
 		conc = 2

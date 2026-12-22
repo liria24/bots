@@ -62,33 +62,10 @@ func runSmokeTTS() error {
 		_ = st.Close(cCtx)
 	}()
 
-	ttsBot := tts.NewBot(tts.Config{
-		VoicevoxMode:         cfg.VoicevoxMode,
-		VoicevoxBin:          cfg.VoicevoxBin,
-		VoicevoxUnixSocket:   cfg.VoicevoxUnixSocket,
-		VoicevoxModelsDir:    cfg.VoicevoxModelsDir,
-		VoicevoxVVMTier:      cfg.VoicevoxVVMTier,
-		VoicevoxVVMTierSet:   cfg.VoicevoxVVMTierSet,
-		VoicevoxLazyCacheDir: cfg.VoicevoxLazyCacheDir,
-		VoicevoxVVMBaseURL:   cfg.VoicevoxVVMBaseURL,
-		VoicevoxMaxRSSMB:     cfg.VoicevoxMaxRSSMB,
-		VoicevoxIdleTTL:      cfg.VoicevoxIdleTTL,
-		VoicevoxStopGrace:    cfg.VoicevoxStopGrace,
-		OpenJTalkBin:         cfg.OpenJTalkBin,
-		OpenJTalkWorkerBin:   cfg.OpenJTalkWorkerBin,
-		OpenJTalkUnixSocket:  cfg.OpenJTalkUnixSocket,
-		OpenJTalkDicDir:      cfg.OpenJTalkDicDir,
-		OpenJTalkVoiceDir:    cfg.OpenJTalkVoiceDir,
-		OpenJTalkConcurrency: cfg.OpenJTalkConcurrency,
-		OpenJTalkIdleTTL:     cfg.OpenJTalkIdleTTL,
-		OpenJTalkStopGrace:   cfg.OpenJTalkStopGrace,
-		ChibiModelsDir:       cfg.ChibiModelsDir,
-		ChibiIdleTTL:         cfg.ChibiIdleTTL,
-		ChibiStopGrace:       cfg.ChibiStopGrace,
-		ChibiMaxConcurrency:  cfg.ChibiMaxConcurrency,
-		SingleEngineMode:     cfg.TTSSingleEngineMode,
-		LogLevel:             cfg.LogLevel,
-	}, st, nil, logger)
+	ttsCfg := cfg.TTSConfig()
+	ttsCfg.Token = ""
+	ttsCfg.OwnerGuildID = 0
+	ttsBot := tts.NewBot(ttsCfg, st, nil, logger)
 	defer func() {
 		sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer sCancel()

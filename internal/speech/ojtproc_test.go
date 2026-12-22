@@ -243,10 +243,8 @@ func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
 	// 1. Concurrent SynthesizeRaw coalesces onto 1 spawned PID.
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 4 {
+		wg.Go(func() {
 			blob, sErr := p.SynthesizeRaw(context.Background(), SynthesisRequest{
 				Provider: ProviderOpenJTalk,
 				VoiceID:  "mei_normal",
@@ -257,7 +255,7 @@ func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
 				return
 			}
 			errs <- sErr
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

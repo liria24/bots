@@ -52,14 +52,12 @@ func TestConcurrentReadWriteNoBusyError(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 64)
 
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			for i := 0; i < 20; i++ {
+	for w := range 4 {
+		wg.Go(func() {
+			for i := range 20 {
 				if _, err := s.SaveBotStatus(ctx, BotStatusEntry{
 					BotName:      "liria",
-					Message:      fmt.Sprintf("w%d-%d", worker, i),
+					Message:      fmt.Sprintf("w%d-%d", w, i),
 					ActivityType: 0,
 					SetBy:        "owner",
 				}); err != nil {
@@ -67,20 +65,18 @@ func TestConcurrentReadWriteNoBusyError(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 
-	for r := 0; r < 6; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 30; i++ {
+	for range 6 {
+		wg.Go(func() {
+			for range 30 {
 				if _, err := s.ListBotStatuses(ctx, "liria", 5); err != nil {
 					errs <- err
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

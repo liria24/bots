@@ -594,10 +594,8 @@ func (p *Poller) enrichItems(enricher ItemDetailEnricher, items []CatalogItem) {
 	close(jobs)
 
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for idx := range jobs {
 				if totalCtx.Err() != nil {
 					return
@@ -614,7 +612,7 @@ func (p *Poller) enrichItems(enricher ItemDetailEnricher, items []CatalogItem) {
 				}
 				items[idx] = enriched
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -80,22 +81,10 @@ func NewChibiProvider(cfg ChibiConfig, logger *slog.Logger) *ChibiProvider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	modelsDir := strings.TrimSpace(cfg.ModelsDir)
-	if modelsDir == "" {
-		modelsDir = DefaultChibiModelsDir
-	}
-	ttsFile := strings.TrimSpace(cfg.TTSModelFile)
-	if ttsFile == "" {
-		ttsFile = DefaultChibiTTSFile
-	}
-	yomiFile := strings.TrimSpace(cfg.YomiModelFile)
-	if yomiFile == "" {
-		yomiFile = DefaultChibiYomiFile
-	}
-	wordsFile := strings.TrimSpace(cfg.WordsFile)
-	if wordsFile == "" {
-		wordsFile = DefaultChibiWordsFile
-	}
+	modelsDir := cmp.Or(strings.TrimSpace(cfg.ModelsDir), DefaultChibiModelsDir)
+	ttsFile := cmp.Or(strings.TrimSpace(cfg.TTSModelFile), DefaultChibiTTSFile)
+	yomiFile := cmp.Or(strings.TrimSpace(cfg.YomiModelFile), DefaultChibiYomiFile)
+	wordsFile := cmp.Or(strings.TrimSpace(cfg.WordsFile), DefaultChibiWordsFile)
 	idleTTL := cfg.IdleTTL
 	if idleTTL <= 0 {
 		idleTTL = DefaultChibiIdleTTL
