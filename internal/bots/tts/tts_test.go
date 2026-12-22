@@ -19,6 +19,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
+	ttsui "github.com/liria24/bots/internal/bots/tts/ui"
 	"github.com/liria24/bots/internal/platform/authz"
 	"github.com/liria24/bots/internal/platform/store"
 	"github.com/liria24/bots/internal/speech"
@@ -135,7 +136,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		t.Fatalf("/telemetry must force Guild context only")
 	}
 
-	msg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
+	msg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
 	if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) {
 		t.Fatal("help message must set MessageFlagIsComponentsV2")
 	}
@@ -173,7 +174,7 @@ func TestTTSCommandsStructureAndLicenseAttribution(t *testing.T) {
 		t.Fatalf("help overflow menu items exceed 8 limit: %d", overflowMax)
 	}
 
-	ownerHelpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", true)
+	ownerHelpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", true)
 	ownerRaw, err := json.Marshal(ownerHelpMsg.Components)
 	if err != nil {
 		t.Fatalf("marshal owner help components: %v", err)
@@ -278,93 +279,94 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}{
 		{
 			name:      "join panel with avatar",
-			comps:     buildJoinPanelComponents(200, 300, cfg, avatar),
-			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, customIDJoinOpenVoice, customIDJoinSkipAll},
+			comps:     ttsui.BuildJoinPanelComponents(200, 300, toGuildSettingsView(cfg), avatar),
+			wantTypes: []string{`"type":25`, `"type":26`, `"type":11`, `"size":4`, ttsui.CustomIDJoinOpenVoice, ttsui.CustomIDJoinSkipAll},
 		},
 		{
 			name:      "join panel without avatar omits Section",
-			comps:     buildJoinPanelComponents(200, 300, cfg, ""),
-			wantTypes: []string{`"type":25`, `"type":26`, customIDJoinOpenVoice},
+			comps:     ttsui.BuildJoinPanelComponents(200, 300, toGuildSettingsView(cfg), ""),
+			wantTypes: []string{`"type":25`, `"type":26`, ttsui.CustomIDJoinOpenVoice},
 			noSection: true,
 		},
 		{
 			name:      "voice card with avatar",
-			comps:     buildVoiceCardComponents(req, cfg, "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0),
+			comps:     ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "guild_override", "メイ（ノーマル）", avatar, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, `"type":11`},
 		},
 		{
 			name:      "voice card without avatar omits Section",
-			comps:     buildVoiceCardComponents(req, cfg, "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0),
+			comps:     ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "global_pref", "メイ（ノーマル）", "", "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 			noSection: true,
 		},
 		{
 			name: "voice card voicevox 2-step >25 speakers",
-			comps: buildVoiceCardComponents(
+			comps: ttsui.BuildVoiceCard(
 				speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0, PitchScale: 0.075},
-				cfg, "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
+				toGuildSettingsView(cfg), "global_pref", "ずんだもん（ノーマル） (ID: 3)", avatar, "",
 				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ノーマル", "3").WithDefault(true)},
 				[]discord.StringSelectMenuOption{discord.NewStringSelectMenuOption("ずんだもん", "3").WithDefault(true)},
 				30,
+				nil,
 			),
-			wantTypes: []string{customIDVoiceSelectSpeaker, customIDVoiceSelect, "/voice voice:"},
+			wantTypes: []string{ttsui.CustomIDVoiceSelectSpeaker, ttsui.CustomIDVoiceSelect, "/voice voice:"},
 		},
 		{
 			name:      "dict list empty admin",
-			comps:     buildDictListComponents(nil, 0, true, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, customIDDictAddPrefix},
+			comps:     ttsui.BuildDictListComponents(nil, 0, true, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
 		},
 		{
 			name:      "dict list member allowed",
-			comps:     buildDictListComponents(manyEntries[:5], 0, false, true, ""),
-			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, customIDDictAddPrefix},
+			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries[:5]), 0, false, true, ""),
+			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`, ttsui.CustomIDDictAddPrefix},
 		},
 		{
 			name:      "dict list member readonly",
-			comps:     buildDictListComponents(manyEntries[:5], 0, false, false, ""),
+			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries[:5]), 0, false, false, ""),
 			wantTypes: []string{`"type":24`},
 		},
 		{
 			name:      "dict list 25 entries page 1",
-			comps:     buildDictListComponents(manyEntries, 1, true, true, ""),
+			comps:     ttsui.BuildDictListComponents(toDictEntryViews(manyEntries), 1, true, true, ""),
 			wantTypes: []string{`"type":24`, `"type":25`, `"type":26`},
 		},
 		{
 			name:      "settings card admin",
-			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0),
+			comps:     ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "メイ（ノーマル）", avatar, true, "", voiceOpts, nil, 0, nil),
 			wantTypes: []string{`"type":11`, `"size":4`},
 		},
 		{
 			name:      "settings card readonly no avatar",
-			comps:     buildSettingsCardComponents(cfg, "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0),
+			comps:     ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "メイ（ノーマル）", "", false, "", voiceOpts, nil, 0, nil),
 			noSection: true,
 		},
 		{
 			name:      "disconnected panel",
-			comps:     buildDisconnectedPanelComponents(avatar),
+			comps:     ttsui.BuildDisconnectedPanelComponents(avatar),
 			wantTypes: []string{`"type":11`},
 		},
 		{
 			name: "telemetry card current with avatar",
-			comps: buildTelemetryCardComponents(speech.TelemetryResponse{
+			comps: ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{
 				Timestamp: "2026-12-21T00:00:00Z",
 				Runtime: speech.TelemetryRuntimeSnapshot{
 					Residency:   speech.ResidencySnapshot{ActiveVCs: 1, Tier: "eco", RecentVVMs: 2, SingleEngineActive: true, Policy: speech.VoicevoxPoolPolicy{MaxSlots: 2, MaxRSSMB: 440}},
 					ParentRSSMB: 85.2,
 				},
-			}, telemetryWindowCurrent, avatar),
-			wantTypes: []string{`"type":24`, `"type":11`, customIDTelemetryWindowCurrent, customIDTelemetryRefreshPrefix + telemetryWindowCurrent},
+			}, ttsui.TelemetryWindowCurrent, avatar),
+			wantTypes: []string{`"type":24`, `"type":11`, ttsui.CustomIDTelemetryWindowCurrent, ttsui.CustomIDTelemetryRefreshPrefix + ttsui.TelemetryWindowCurrent},
 		},
 		{
 			name:      "telemetry card 24h without avatar",
-			comps:     buildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, telemetryWindow24h, ""),
-			wantTypes: []string{`"type":24`, customIDTelemetryWindow24h},
+			comps:     ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, ttsui.TelemetryWindow24h, ""),
+			wantTypes: []string{`"type":24`, ttsui.CustomIDTelemetryWindow24h},
 			noSection: true,
 		},
 		{
 			name:      "telemetry card 7d with avatar",
-			comps:     buildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, telemetryWindow7d, avatar),
-			wantTypes: []string{`"type":24`, `"type":11`, customIDTelemetryWindow7d},
+			comps:     ttsui.BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-21T00:00:00Z"}, ttsui.TelemetryWindow7d, avatar),
+			wantTypes: []string{`"type":24`, `"type":11`, ttsui.CustomIDTelemetryWindow7d},
 		},
 	}
 
@@ -399,12 +401,12 @@ func TestComponentsV2CardsAndModalsConstraints(t *testing.T) {
 	}
 
 	modals := []discord.ModalCreate{
-		buildVoiceEditModal(req, "global", voiceOpts),
-		buildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
-		buildSettingsEditModal(cfg, voiceOpts),
-		buildDictAddModal(0, true),
-		buildDictAddModal(0, false),
-		buildDictRemoveModal(0),
+		ttsui.BuildVoiceEditModal(req, "global", voiceOpts),
+		ttsui.BuildVoiceEditModal(speech.SynthesisRequest{Provider: speech.ProviderVoicevox, StyleID: 3, SpeedScale: 1.0}, "guild", voiceOpts),
+		ttsui.BuildSettingsEditModal(toGuildSettingsView(cfg), voiceOpts),
+		ttsui.BuildDictAddModal(0, true),
+		ttsui.BuildDictAddModal(0, false),
+		ttsui.BuildDictRemoveModal(0),
 	}
 	for _, m := range modals {
 		if utf8.RuneCountInString(m.Title) > 45 {
@@ -1172,14 +1174,14 @@ func TestChibiTTSValidationSelectionAndResolution(t *testing.T) {
 		t.Fatal("expected unknown provider to be invalid")
 	}
 
-	if got := nextProvider(speech.ProviderOpenJTalk); got != speech.ProviderChibi {
-		t.Fatalf("nextProvider(openjtalk) = %q, want chibi", got)
+	if got := ttsui.NextProvider(speech.ProviderOpenJTalk); got != speech.ProviderChibi {
+		t.Fatalf("NextProvider(openjtalk) = %q, want chibi", got)
 	}
-	if got := nextProvider(speech.ProviderChibi); got != speech.ProviderVoicevox {
-		t.Fatalf("nextProvider(chibi) = %q, want voicevox", got)
+	if got := ttsui.NextProvider(speech.ProviderChibi); got != speech.ProviderVoicevox {
+		t.Fatalf("NextProvider(chibi) = %q, want voicevox", got)
 	}
-	if got := nextProvider(speech.ProviderVoicevox); got != speech.ProviderOpenJTalk {
-		t.Fatalf("nextProvider(voicevox) = %q, want openjtalk", got)
+	if got := ttsui.NextProvider(speech.ProviderVoicevox); got != speech.ProviderOpenJTalk {
+		t.Fatalf("NextProvider(voicevox) = %q, want openjtalk", got)
 	}
 
 	// Pitch bounds [-6.0, +6.0] accepted; out-of-range and alpha rejected.
@@ -1291,7 +1293,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		t.Fatalf("expected yamato option marked default, got %+v", voiceOpts)
 	}
 
-	helpMsg := buildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
+	helpMsg := ttsui.BuildHelpMessage("https://cdn.discordapp.com/embed/avatars/0.png", false)
 	helpRaw, err := json.Marshal(helpMsg.Components)
 	if err != nil {
 		t.Fatalf("marshal help: %v", err)
@@ -1332,17 +1334,17 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}{
 		{
 			name:  "voice card chibi",
-			comps: buildVoiceCardComponents(req, cfg, "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0),
-			must:  []string{"Chibi-TTS", customIDVoiceSelectProvider, customIDVoiceSelect},
+			comps: ttsui.BuildVoiceCard(req, toGuildSettingsView(cfg), "global_pref", "ヤマト（男性・標準）", avatar, "", voiceOpts, nil, 0, nil),
+			must:  []string{"Chibi-TTS", ttsui.CustomIDVoiceSelectProvider, ttsui.CustomIDVoiceSelect},
 		},
 		{
 			name:  "settings card chibi admin",
-			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0),
-			must:  []string{"Chibi-TTS", customIDSettingsSelectProvider, customIDSettingsSelectVoice},
+			comps: ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, true, "", voiceOpts, nil, 0, nil),
+			must:  []string{"Chibi-TTS", ttsui.CustomIDSettingsSelectProvider, ttsui.CustomIDSettingsSelectVoice},
 		},
 		{
 			name:  "settings card chibi readonly",
-			comps: buildSettingsCardComponents(cfg, "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0),
+			comps: ttsui.BuildSettingsCard(toGuildSettingsView(cfg), "ヤマト（男性・標準）", avatar, false, "", voiceOpts, nil, 0, nil),
 			must:  []string{"Chibi-TTS"},
 		},
 	}
@@ -1373,7 +1375,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		})
 	}
 
-	voiceModal := buildVoiceEditModal(req, "global", voiceOpts)
+	voiceModal := ttsui.BuildVoiceEditModal(req, "global", voiceOpts)
 	voiceModalRaw, err := json.Marshal(voiceModal)
 	if err != nil {
 		t.Fatalf("marshal voice modal: %v", err)
@@ -1387,7 +1389,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 		}
 	}
 
-	settingsModal := buildSettingsEditModal(cfg, voiceOpts)
+	settingsModal := ttsui.BuildSettingsEditModal(toGuildSettingsView(cfg), voiceOpts)
 	settingsModalRaw, err := json.Marshal(settingsModal)
 	if err != nil {
 		t.Fatalf("marshal settings modal: %v", err)
@@ -2165,10 +2167,50 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	}
 
 	// Card renders (自動割り当て) indicator and reroll button.
-	card := buildVoiceCardComponents(rerolled, cfg, "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0)
+	card := ttsui.BuildVoiceCard(rerolled, toGuildSettingsView(cfg), "guild_auto_assigned", "メイ（ノーマル）", "", "", nil, nil, 0, nil)
 	rawCard, _ := json.Marshal(card)
-	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), customIDVoiceReroll) {
+	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), ttsui.CustomIDVoiceReroll) {
 		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
+	}
+}
+
+func TestComponentRouterModalRoutesNotAutoDeferred(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	modalRoutes := []string{
+		ttsui.CustomIDVoiceEdit,
+		ttsui.CustomIDSettingsEdit,
+		"tts:profile:edit",
+		ttsui.CustomIDDictAddPrefix + "0",
+		ttsui.CustomIDDictRemovePrefix + "0",
+	}
+	for _, id := range modalRoutes {
+		if !b.componentRouter.IsModalRoute(id) {
+			t.Fatalf("expected modal route %q marked OpensModal=true", id)
+		}
+	}
+
+	nonModalRoutes := []string{
+		ttsui.CustomIDJoinSkip,
+		ttsui.CustomIDJoinOpenVoice,
+		ttsui.CustomIDVoiceReroll,
+		ttsui.CustomIDSettingsToggleProvider,
+		ttsui.CustomIDDictPagePrefix + "1",
+		ttsui.CustomIDTelemetryWindow24h,
+		ttsui.CustomIDTelemetryRefreshPrefix + "current",
+	}
+	for _, id := range nonModalRoutes {
+		if b.componentRouter.IsModalRoute(id) {
+			t.Fatalf("expected non-modal route %q marked OpensModal=false", id)
+		}
 	}
 }
 
