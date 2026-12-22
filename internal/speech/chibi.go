@@ -528,6 +528,26 @@ func (p *ChibiProvider) TryUnloadIfIdleFor(minIdle time.Duration) bool {
 	return false
 }
 
+// ScheduleIdleStop implements IdleManagedProvider.
+func (p *ChibiProvider) ScheduleIdleStop(_ context.Context) {
+	p.ScheduleUnload()
+}
+
+// CancelIdleStop implements IdleManagedProvider.
+func (p *ChibiProvider) CancelIdleStop() {
+	p.CancelScheduledUnload()
+}
+
+// TryEvictIfIdleFor implements EvictableEngine without waking unloaded models.
+func (p *ChibiProvider) TryEvictIfIdleFor(_ context.Context, minIdle time.Duration) bool {
+	return p.TryUnloadIfIdleFor(minIdle)
+}
+
+var (
+	_ IdleManagedProvider = (*ChibiProvider)(nil)
+	_ EvictableEngine     = (*ChibiProvider)(nil)
+)
+
 // Close marks the provider closed, unmaps any loaded models (or defers until in-flight calls finish),
 // and closes its OpusEncoder if owned by this provider.
 func (p *ChibiProvider) Close() error {

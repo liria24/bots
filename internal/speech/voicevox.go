@@ -345,6 +345,37 @@ func (c *VoicevoxClient) TryUnloadIfIdleFor(ctx context.Context, minIdle time.Du
 	return false
 }
 
+// ScheduleIdleStop implements IdleManagedProvider.
+func (c *VoicevoxClient) ScheduleIdleStop(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	if c.supervisor != nil {
+		c.supervisor.ScheduleStop()
+		return
+	}
+	if err := c.UnloadAll(ctx); err != nil {
+		c.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
+	}
+}
+
+// CancelIdleStop implements IdleManagedProvider.
+func (c *VoicevoxClient) CancelIdleStop() {
+	if c != nil && c.supervisor != nil {
+		c.supervisor.CancelScheduledStop()
+	}
+}
+
+// TryEvictIfIdleFor implements EvictableEngine without waking a sleeping engine.
+func (c *VoicevoxClient) TryEvictIfIdleFor(ctx context.Context, minIdle time.Duration) bool {
+	return c.TryUnloadIfIdleFor(ctx, minIdle)
+}
+
+var (
+	_ IdleManagedProvider = (*VoicevoxClient)(nil)
+	_ EvictableEngine     = (*VoicevoxClient)(nil)
+)
+
 // SynthesizeRaw sends a 1-RTT POST /v1/tts request to voicevox-go and returns 4-byte LE
 // length-prefixed Opus frames ready for disgo voice.NewOpusReader.
 func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {

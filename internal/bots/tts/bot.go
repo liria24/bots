@@ -386,6 +386,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		},
 		Logger: l,
 	})
+	arbiter := speech.NewEngineArbiter(residency, cooldown)
 	vvOpts := []speech.VoicevoxOption{
 		speech.WithVoicevoxAPIKey(cfg.Voicevox.APIKey),
 		speech.WithSpeakerCatalog(catalog),
@@ -393,13 +394,8 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		speech.WithVoicevoxOnModelUsed(residency.RecordVoicevoxModel),
 	}
 	if cfg.Residency.SingleEngineMode {
-		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(_ context.Context) {
-			if !residency.ShouldEnforceSingleEngine() {
-				return
-			}
-			if chibi != nil {
-				chibi.TryUnloadIfIdleFor(cooldown)
-			}
+		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(ctx context.Context) {
+			arbiter.BeforeLoad(ctx, speech.ProviderVoicevox)
 		}))
 	}
 	if mode == speech.VoicevoxModeEmbedded {
@@ -452,21 +448,24 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 	}
 	if cfg.Residency.SingleEngineMode {
 		chibiCfg.BeforeLoad = func(ctx context.Context) {
-			if vv == nil || !residency.ShouldEnforceSingleEngine() {
-				return
-			}
-			uCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			vv.TryUnloadIfIdleFor(uCtx, cooldown)
+			arbiter.BeforeLoad(ctx, speech.ProviderChibi)
 		}
 	}
 	chibi = speech.NewChibiProvider(chibiCfg, l)
+	arbiter.Register(chibi, vv)
+	var vvMetrics, ojtMetrics speech.ProcessMetricsSource
+	if vvSup != nil {
+		vvMetrics = vvSup
+	}
+	if ojtSup := ojt.Supervisor(); ojtSup != nil {
+		ojtMetrics = ojtSup
+	}
 	telemetry := speech.NewTelemetryCollector(speech.TelemetryCollectorConfig{
-		Store:               st,
-		Residency:           residency,
-		VoicevoxSupervisor:  vvSup,
-		OpenJTalkSupervisor: ojt.Supervisor(),
-		Logger:              l,
+		Store:            st,
+		Residency:        residency,
+		VoicevoxMetrics:  vvMetrics,
+		OpenJTalkMetrics: ojtMetrics,
+		Logger:           l,
 	})
 	router := speech.NewRouter(st, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
 	dictCache := speech.NewDictCache(st, l)
@@ -496,42 +495,23 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		typingPrewarmGate: make(map[typingGateKey]time.Time),
 	}
 
-	if vvSup != nil {
-		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
-			vvSup.CancelScheduledStop()
-			ojt.CancelScheduledStop()
-			chibi.CancelScheduledUnload()
-			active := pipeline.ActiveSessionCount()
-			residency.OnSessionsChanged(active)
-			telemetry.ObserveActiveVCs(active)
-		})
-		pipeline.SetOnAllSessionsClosed(func(_ context.Context) {
-			b.cancelAllPrewarms()
-			residency.OnSessionsChanged(0)
-			telemetry.ObserveActiveVCs(0)
-			vvSup.ScheduleStop()
-			ojt.ScheduleStop()
-			chibi.ScheduleUnload()
-		})
-	} else {
-		pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
-			ojt.CancelScheduledStop()
-			chibi.CancelScheduledUnload()
-			active := pipeline.ActiveSessionCount()
-			residency.OnSessionsChanged(active)
-			telemetry.ObserveActiveVCs(active)
-		})
-		pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
-			b.cancelAllPrewarms()
-			residency.OnSessionsChanged(0)
-			telemetry.ObserveActiveVCs(0)
-			ojt.ScheduleStop()
-			chibi.ScheduleUnload()
-			if err := b.voicevox.UnloadAll(ctx); err != nil {
-				b.logger.Debug("voicevox /v1/unload failed on zero active sessions", slog.Any("err", err))
-			}
-		})
-	}
+	idleManaged := []speech.IdleManagedProvider{ojt, chibi, vv}
+	pipeline.SetOnSessionJoined(func(_ snowflake.ID) {
+		for _, p := range idleManaged {
+			p.CancelIdleStop()
+		}
+		active := pipeline.ActiveSessionCount()
+		residency.OnSessionsChanged(active)
+		telemetry.ObserveActiveVCs(active)
+	})
+	pipeline.SetOnAllSessionsClosed(func(ctx context.Context) {
+		b.cancelAllPrewarms()
+		residency.OnSessionsChanged(0)
+		telemetry.ObserveActiveVCs(0)
+		for _, p := range idleManaged {
+			p.ScheduleIdleStop(ctx)
+		}
+	})
 	pipeline.SetOnSessionLeft(func(guildID snowflake.ID) {
 		b.cancelGuildPrewarms(guildID)
 		active := pipeline.ActiveSessionCount()

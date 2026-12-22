@@ -141,6 +141,18 @@ func (p *OpenJTalkProvider) CancelScheduledStop() {
 	}
 }
 
+// ScheduleIdleStop implements IdleManagedProvider.
+func (p *OpenJTalkProvider) ScheduleIdleStop(_ context.Context) {
+	p.ScheduleStop()
+}
+
+// CancelIdleStop implements IdleManagedProvider.
+func (p *OpenJTalkProvider) CancelIdleStop() {
+	p.CancelScheduledStop()
+}
+
+var _ IdleManagedProvider = (*OpenJTalkProvider)(nil)
+
 // Name returns ProviderOpenJTalk.
 func (p *OpenJTalkProvider) Name() string {
 	return ProviderOpenJTalk
