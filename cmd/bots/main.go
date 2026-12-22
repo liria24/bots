@@ -184,7 +184,3 @@ func runServer() error {
 	)
 	return sup.Run(ctx)
 }
-
-func openVerifyStore(ctx context.Context, dataDir string) (*store.Store, error) {
-	return store.Open(ctx, dataDir)
-}

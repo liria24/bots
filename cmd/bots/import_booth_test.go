@@ -5,7 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/liria24/bots/internal/platform/store"
 )
+
+func openVerifyStore(ctx context.Context, dataDir string) (*store.Store, error) {
+	return store.Open(ctx, dataDir)
+}
 
 func TestImportBoothKVConsolidatedJSONAndDirectory(t *testing.T) {
 	ctx := context.Background()

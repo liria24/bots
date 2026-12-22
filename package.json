@@ -5,5 +5,5 @@
     "devDependencies": {
         "railway": "^3.26.0"
     },
-    "packageManager": "bun@1.4.5"
+    "packageManager": "bun@1.5.0"
 }

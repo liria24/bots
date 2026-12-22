@@ -656,57 +656,6 @@ func TestTTSAudioCacheWindowLRUAndDecayedLFU(t *testing.T) {
 	}
 }
 
-func TestTTSDictionaryCRUD(t *testing.T) {
-	s := openTestStore(t)
-	ctx := context.Background()
-
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   "w",
-		Reading:   "わら",
-		IsRegex:   false,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert literal short: %v", err)
-	}
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   "VRChat",
-		Reading:   "ブイアールチャット",
-		IsRegex:   false,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert literal long: %v", err)
-	}
-	if err := s.UpsertTTSDictionaryEntry(ctx, TTSDictionaryEntry{
-		GuildID:   "g1",
-		Pattern:   `(?i)ww+`,
-		Reading:   "わらわら",
-		IsRegex:   true,
-		CreatedBy: "u1",
-	}); err != nil {
-		t.Fatalf("upsert regex: %v", err)
-	}
-
-	cnt, err := s.CountTTSDictionary(ctx, "g1")
-	if err != nil || cnt != 3 {
-		t.Fatalf("expected count 3, got %d err=%v", cnt, err)
-	}
-	list, err := s.ListTTSDictionary(ctx, "g1")
-	if err != nil || len(list) != 3 {
-		t.Fatalf("expected 3 entries, got %+v err=%v", list, err)
-	}
-	// Literals ordered longest-first, then regex.
-	if list[0].Pattern != "VRChat" || list[1].Pattern != "w" || !list[2].IsRegex {
-		t.Fatalf("unexpected ordering: %+v", list)
-	}
-
-	deleted, err := s.DeleteTTSDictionaryEntry(ctx, "g1", "w")
-	if err != nil || !deleted {
-		t.Fatalf("expected deleted=true, got %v err=%v", deleted, err)
-	}
-}
-
 func TestStoreRestrictivePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file permissions are verified on Linux/Unix")

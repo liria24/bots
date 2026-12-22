@@ -55,7 +55,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
      curl -fsSL --retry 3 "https://raw.githubusercontent.com/simulacra-inc/chibi-runtime/${CHIBI_RUNTIME_REV}/LICENSE" -o /out/licenses/chibi/LICENSE; \
      echo "${CHIBI_LICENSE_SHA256}  /out/licenses/chibi/LICENSE" | sha256sum -c -
 
-FROM rust:1-slim-trixie AS chibi-builder
+FROM rust:1.100.1-slim-trixie AS chibi-builder
 
 ARG TARGETARCH
 ARG CHIBI_AMD64_CPU="x86-64-v3"
@@ -138,7 +138,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        'Cflags: -I${includedir}' \
        > /out/lib/pkgconfig/openjtalk.pc
 
-FROM golang:1.27-trixie AS builder
+FROM golang:1.27.5-trixie AS builder
 
 ARG TARGETARCH
 ARG LIBDAVE_VERSION=v1.3.0

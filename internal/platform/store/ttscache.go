@@ -89,16 +89,6 @@ type TTSDictEntry struct {
 	UpdatedAt   time.Time
 }
 
-// TTSDictionaryEntry defines a legacy PR #6 per-guild pronunciation replacement rule in bots.db.
-type TTSDictionaryEntry struct {
-	GuildID   string
-	Pattern   string
-	Reading   string
-	IsRegex   bool
-	CreatedBy string
-	UpdatedAt time.Time
-}
-
 // SpeakerCatalogEntry holds a cached VOICEVOX speaker style row synced from voicevox-go.
 type SpeakerCatalogEntry struct {
 	StyleID     int
@@ -1459,91 +1449,6 @@ func (s *Store) ReplaceSpeakerCatalog(ctx context.Context, entries []SpeakerCata
 		}
 		return nil
 	})
-}
-
-// UpsertTTSDictionaryEntry adds or updates a legacy PR #6 per-guild pronunciation replacement rule.
-func (s *Store) UpsertTTSDictionaryEntry(ctx context.Context, entry TTSDictionaryEntry) error {
-	now := entry.UpdatedAt
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	isRegex := 0
-	if entry.IsRegex {
-		isRegex = 1
-	}
-	return withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO tts_dictionary (guild_id, pattern, reading, is_regex, created_by, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(guild_id, pattern) DO UPDATE SET
-			   reading = excluded.reading,
-			   is_regex = excluded.is_regex,
-			   created_by = excluded.created_by,
-			   updated_at = excluded.updated_at;`,
-			entry.GuildID, entry.Pattern, entry.Reading, isRegex, entry.CreatedBy, now.Unix(),
-		)
-		return err
-	})
-}
-
-// DeleteTTSDictionaryEntry deletes a legacy PR #6 dictionary rule for guildID.
-func (s *Store) DeleteTTSDictionaryEntry(ctx context.Context, guildID, pattern string) (bool, error) {
-	var deleted bool
-	err := withImmediateTx(ctx, s.bots.writer, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx,
-			`DELETE FROM tts_dictionary WHERE guild_id = ? AND pattern = ?;`,
-			guildID, pattern,
-		)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		deleted = n > 0
-		return nil
-	})
-	return deleted, err
-}
-
-// ListTTSDictionary returns legacy PR #6 pronunciation rules for guildID.
-func (s *Store) ListTTSDictionary(ctx context.Context, guildID string) ([]TTSDictionaryEntry, error) {
-	rows, err := s.bots.reader.QueryContext(ctx,
-		`SELECT guild_id, pattern, reading, is_regex, created_by, updated_at
-		 FROM tts_dictionary
-		 WHERE guild_id = ?
-		 ORDER BY is_regex ASC, LENGTH(pattern) DESC, pattern ASC;`,
-		guildID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("list tts dictionary: %w", err)
-	}
-	defer rows.Close()
-
-	var out []TTSDictionaryEntry
-	for rows.Next() {
-		var e TTSDictionaryEntry
-		var isRegexInt int
-		var upd int64
-		if err := rows.Scan(&e.GuildID, &e.Pattern, &e.Reading, &isRegexInt, &e.CreatedBy, &upd); err != nil {
-			return nil, fmt.Errorf("scan tts dictionary: %w", err)
-		}
-		e.IsRegex = isRegexInt != 0
-		e.UpdatedAt = time.Unix(upd, 0).UTC()
-		out = append(out, e)
-	}
-	return out, rows.Err()
-}
-
-// CountTTSDictionary returns the number of legacy PR #6 dictionary entries configured for guildID.
-func (s *Store) CountTTSDictionary(ctx context.Context, guildID string) (int, error) {
-	var count int
-	err := s.bots.reader.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM tts_dictionary WHERE guild_id = ?;`,
-		guildID,
-	).Scan(&count)
-	return count, err
 }
 
 // SaveTTSActiveSessions atomically replaces persisted active VC sessions on graceful shutdown.

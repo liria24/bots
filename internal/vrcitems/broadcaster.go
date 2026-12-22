@@ -205,14 +205,7 @@ func (b *Broadcaster) getClientAndEmojis() (DiscordMessenger, *appemoji.Registry
 	return c, e
 }
 
-func (b *Broadcaster) getClient() DiscordMessenger {
-	b.clientMu.RLock()
-	c := b.client
-	b.clientMu.RUnlock()
-	return c
-}
-
-// Broadcast delivers items in 10-embed batches to every subscribed guild watching source.ID().
+// Broadcast delivers items in V2 card batches to every subscribed guild watching source.ID().
 func (b *Broadcaster) Broadcast(ctx context.Context, source ItemSource, items []CatalogItem) error {
 	if len(items) == 0 || b.store == nil {
 		return nil
@@ -816,50 +809,4 @@ func clampTextRunes(s string, max int) string {
 	}
 	b.WriteRune('…')
 	return b.String()
-}
-
-// BuildItemEmbed builds a Discord Embed for a CatalogItem with safe thumbnail handling.
-func BuildItemEmbed(source ItemSource, item CatalogItem, channelIsNSFW bool, imageMode string) discord.Embed {
-	color := source.BrandColor()
-	if color <= 0 {
-		color = 0xFC4D50
-	}
-	ts := item.ScrapedAt
-	if ts.IsZero() {
-		ts = time.Now().UTC()
-	}
-
-	embed := discord.NewEmbed().
-		WithTitle(item.Title).
-		WithURL(item.URL).
-		WithColor(color).
-		AddField("価格", item.Price, true).
-		WithTimestamp(ts)
-
-	if item.ShopName != "" {
-		embed = embed.WithAuthor(item.ShopName, item.ShopURL, "")
-	}
-
-	showImg, suppressedReason := ShouldShowImage(item, channelIsNSFW, imageMode)
-	if showImg && item.ThumbnailURL != "" {
-		embed = embed.WithImage(item.ThumbnailURL)
-	} else if suppressedReason == "nsfw_caution" {
-		embed = embed.WithFooter("※ 安全保護のためサムネイル画像を非表示にしています（NSFWチャンネルまたは /mode で変更可）", "")
-	}
-	return embed
-}
-
-func chunkItems(items []CatalogItem, size int) [][]CatalogItem {
-	if size <= 0 {
-		size = 10
-	}
-	var out [][]CatalogItem
-	for i := 0; i < len(items); i += size {
-		end := i + size
-		if end > len(items) {
-			end = len(items)
-		}
-		out = append(out, items[i:end])
-	}
-	return out
 }
