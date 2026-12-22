@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2152,5 +2153,35 @@ func TestLazyRandomVoiceAssignmentImmutabilityOverrideAndReroll(t *testing.T) {
 	rawCard, _ := json.Marshal(card)
 	if !strings.Contains(string(rawCard), "自動割り当て") || !strings.Contains(string(rawCard), customIDVoiceReroll) {
 		t.Fatalf("expected voice card to show auto-assign indicator and reroll button: %s", string(rawCard))
+	}
+}
+
+func TestTTSRejectsNaNAndInfParams(t *testing.T) {
+	nan := math.NaN()
+	inf := math.Inf(1)
+	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, &nan, nil); err == nil {
+		t.Fatal("expected NaN pitch rejected")
+	}
+	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, &inf, nil); err == nil {
+		t.Fatal("expected Inf pitch rejected")
+	}
+	if _, _, err := validateVoiceSetParams(speech.ProviderOpenJTalk, nil, &nan); err == nil {
+		t.Fatal("expected NaN alpha rejected")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+	b := NewBot(Config{VoicevoxMode: speech.VoicevoxModeRemote}, st, nil, nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &nan); err == nil {
+		t.Fatal("expected NaN speed rejected by patchUserVoice")
+	}
+	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &inf); err == nil {
+		t.Fatal("expected Inf speed rejected by patchUserVoice")
 	}
 }

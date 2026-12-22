@@ -1285,27 +1285,41 @@ func (b *Bot) handleComponentAction(ctx context.Context, e *events.ComponentInte
 			b.replyComponentEphemeral(e, errMsgManageRequired)
 			return
 		}
+		if err := e.DeferUpdateMessage(); err != nil {
+			return
+		}
 		bio := b.buildAutoBio()
 		notice, err := guildprofile.ApplyUpdate(ctx, e.Client().Rest, guildID, guildprofile.UpdateInput{Bio: &bio})
 		if err != nil {
 			notice = "⚠️ " + err.Error()
 		}
-		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
-		))
+		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdateV2(guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...),
+		); uErr != nil {
+			b.logger.Warn("failed to update tts profile card after auto-bio", slog.Any("err", uErr))
+		}
 
 	case guildprofile.CustomIDReset(ttsProfilePrefix):
 		if !canManage {
 			b.replyComponentEphemeral(e, errMsgManageRequired)
 			return
 		}
+		if err := e.DeferUpdateMessage(); err != nil {
+			return
+		}
 		notice, err := guildprofile.ApplyReset(ctx, e.Client().Rest, guildID)
 		if err != nil {
 			notice = "⚠️ " + err.Error()
 		}
-		_ = e.UpdateMessage(discord.NewMessageUpdateV2(
-			guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...,
-		))
+		if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+			e.ApplicationID(),
+			e.Token(),
+			discord.NewMessageUpdateV2(guildprofile.BuildCard(ttsProfilePrefix, "TTS 読み上げ", botAvatarURL(e.Client()), b.buildAutoBio(), ttsAccentColor, notice)...),
+		); uErr != nil {
+			b.logger.Warn("failed to update tts profile card after reset", slog.Any("err", uErr))
+		}
 
 	case customIDSettingsToggleProvider:
 		if !canManage {
@@ -1411,13 +1425,22 @@ func (b *Bot) updateTelemetryCard(ctx context.Context, e *events.ComponentIntera
 		b.replyComponentEphemeral(e, errMsgOwnerGuildOnly)
 		return
 	}
+	if err := e.DeferUpdateMessage(); err != nil {
+		return
+	}
 	snap, err := b.SampleAndTelemetrySnapshot(ctx)
 	if err != nil {
 		b.logger.Error("failed to refresh telemetry snapshot", slog.Any("err", err))
-		b.replyComponentEphemeral(e, errMsgGenericTelemetry)
+		_, _ = e.Client().Rest.CreateFollowupMessage(e.ApplicationID(), e.Token(), discord.NewMessageCreate().WithContent(errMsgGenericTelemetry).WithEphemeral(true))
 		return
 	}
-	_ = e.UpdateMessage(discord.NewMessageUpdateV2(buildTelemetryCardComponents(snap, window, botAvatarURL(e.Client()))...))
+	if _, uErr := e.Client().Rest.UpdateInteractionResponse(
+		e.ApplicationID(),
+		e.Token(),
+		discord.NewMessageUpdateV2(buildTelemetryCardComponents(snap, window, botAvatarURL(e.Client()))...),
+	); uErr != nil {
+		b.logger.Warn("failed to update telemetry card", slog.Any("err", uErr))
+	}
 }
 
 func (b *Bot) updateDictListPage(ctx context.Context, e *events.ComponentInteractionCreate, guildStr string, page int, canManage bool, notice string) {
@@ -1682,14 +1705,14 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 
 		speedRaw := strings.TrimSpace(e.Data.Text("speed"))
 		speed, err := strconv.ParseFloat(speedRaw, 64)
-		if err != nil || speed < speech.MinSpeedScale || speed > speech.MaxSpeedScale {
+		if err != nil || !isFiniteFloat(speed) || speed < speech.MinSpeedScale || speed > speech.MaxSpeedScale {
 			b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 読み上げ速度は `%.2f` 〜 `%.2f` の数値で入力してください。", speech.MinSpeedScale, speech.MaxSpeedScale))
 			return
 		}
 
 		pitchRaw := strings.TrimSpace(e.Data.Text("pitch"))
 		normPitch, err := strconv.ParseFloat(pitchRaw, 64)
-		if err != nil || normPitch < speech.MinNormalizedPitch || normPitch > speech.MaxNormalizedPitch {
+		if err != nil || !isFiniteFloat(normPitch) || normPitch < speech.MinNormalizedPitch || normPitch > speech.MaxNormalizedPitch {
 			b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 声の高さは `%.1f` 〜 `+%.1f` の数値で入力してください。", speech.MinNormalizedPitch, speech.MaxNormalizedPitch))
 			return
 		}
@@ -1728,6 +1751,13 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 			return
 		}
 		b.invalidateUserPref(prefGuildID, userStr)
+		// Switching back to "global" clears any manual guild override so the new global pref takes effect here immediately.
+		if scope == "global" {
+			if _, delErr := b.store.DeleteTTSUserPref(ctx, guildStr, userStr); delErr != nil {
+				b.logger.Warn("failed to clear guild voice override when switching to global", slog.String("guild_id", guildStr), slog.String("user_id", userStr), slog.Any("err", delErr))
+			}
+			b.invalidateUserPref(guildStr, userStr)
+		}
 
 		updatedReq, guildCfg, newSource, err := b.resolveUserSynthesisRequest(ctx, guildStr, userStr)
 		if err != nil {
@@ -1784,7 +1814,7 @@ func (b *Bot) handleModalSubmit(e *events.ModalSubmitInteractionCreate) {
 		}
 		speedRaw := strings.TrimSpace(e.Data.Text("speed"))
 		speed, err := strconv.ParseFloat(speedRaw, 64)
-		if err != nil || speed < speech.MinSpeedScale || speed > speech.MaxSpeedScale {
+		if err != nil || !isFiniteFloat(speed) || speed < speech.MinSpeedScale || speed > speech.MaxSpeedScale {
 			b.replyModalEphemeral(e, fmt.Sprintf("⚠️ 既定の読み上げ速度は `%.2f` 〜 `%.2f` の数値で入力してください。", speech.MinSpeedScale, speech.MaxSpeedScale))
 			return
 		}

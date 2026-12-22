@@ -328,6 +328,9 @@ func (p *OpenJTalkProvider) postWorkerTTS(ctx context.Context, voice OpenJTalkVo
 
 	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
 	if err != nil {
+		if !errors.Is(err, errOpusBodyTooLarge) {
+			return nil, &voicevoxTransportError{op: "ojt /v1/tts", err: err}
+		}
 		return nil, err
 	}
 	return normalizeOpusResponse(resp.Header.Get("Content-Type"), raw)

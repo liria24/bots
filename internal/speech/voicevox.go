@@ -472,6 +472,9 @@ func (c *VoicevoxClient) postV1TTS(ctx context.Context, norm SynthesisRequest) (
 
 	raw, err := readBoundedOpusBody(resp.Body, resp.ContentLength, maxSynthesisOpusBytes)
 	if err != nil {
+		if !errors.Is(err, errOpusBodyTooLarge) {
+			return nil, "", &voicevoxTransportError{op: "/v1/tts", err: err}
+		}
 		return nil, "", err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -534,9 +537,11 @@ var opusBodyBufPool = sync.Pool{
 	},
 }
 
+var errOpusBodyTooLarge = errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+
 func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte, error) {
 	if contentLength > maxBytes {
-		return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+		return nil, errOpusBodyTooLarge
 	}
 	if contentLength > 0 {
 		buf := make([]byte, int(contentLength))
@@ -550,7 +555,7 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 		}
 		if n > 0 {
 			if int64(len(buf))+int64(n) > maxBytes {
-				return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+				return nil, errOpusBodyTooLarge
 			}
 			buf = append(buf, extra[:n]...)
 			if extraErr == nil {
@@ -560,7 +565,7 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 					return nil, fmt.Errorf("voicevox read /v1/tts body: %w", err)
 				}
 				if int64(len(tail)) > remMax {
-					return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+					return nil, errOpusBodyTooLarge
 				}
 				buf = append(buf, tail...)
 			}
@@ -586,7 +591,7 @@ func readBoundedOpusBody(body io.Reader, contentLength, maxBytes int64) ([]byte,
 			buf.Reset()
 			opusBodyBufPool.Put(buf)
 		}
-		return nil, errors.New("voicevox /v1/tts response exceeded 8 MiB limit")
+		return nil, errOpusBodyTooLarge
 	}
 	out := bytes.Clone(buf.Bytes())
 	if buf.Cap() <= opusBodyMaxPoolCap {
