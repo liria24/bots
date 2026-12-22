@@ -3,7 +3,7 @@ module github.com/liria24/bots
 go 1.27.5
 
 require (
-	github.com/disgoorg/disgo v0.21.0
+	github.com/disgoorg/disgo v0.21.1-0.20261222031225-0b150d98e480
 	github.com/disgoorg/godave v0.3.0
 	github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca
 	github.com/disgoorg/omit v1.0.0
