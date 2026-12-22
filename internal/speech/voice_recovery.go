@@ -285,7 +285,7 @@ func (p *Pipeline) RecoverVoiceConn(guildID snowflake.ID, failedConn voice.Conn,
 }
 
 // NewRecoveringConnCreateFunc wraps voice.NewConn with:
-//   - reliableVoiceGateway (fixes false zombie heartbeat race, v8 seq/seq_ack resume, write deadlines, and single-flight reconnect)
+//   - upstream voice.NewGateway (including disgo #693, #696, #697, and v8 seq/seq_ack)
 //   - NewVoiceAudioSender (fixes nil cancelFunc panic, speaking retry, and silent death on transient reconnects)
 //   - Pipeline.RecoverVoiceConn interception for recoverable closes such as Discord 4006.
 func NewRecoveringConnCreateFunc(p *Pipeline) voice.ConnCreateFunc {
@@ -321,7 +321,7 @@ func newRecoveringConnCreateFuncWithGateway(p *Pipeline, baseGW voice.GatewayCre
 					if baseGW != nil {
 						return baseGW(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
 					}
-					return newReliableVoiceGateway(p.logger, daveSession, eventHandlerFunc, wrappedClose)
+					return voice.NewGateway(daveSession, eventHandlerFunc, wrappedClose, gwOpts...)
 				},
 			),
 		)
