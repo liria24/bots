@@ -1668,3 +1668,377 @@ func TestOnboardingShutdownCancelsStuckAsyncTaskAndRejectsNewTasks(t *testing.T)
 		t.Fatal("expected async task submitted after Shutdown to be rejected")
 	}
 }
+
+func makeDenseJapaneseBOOTHItem(idx int) CatalogItem {
+	// Realistic ~115-byte BOOTH pximg URLs.
+	imgs := make([]string, 0, 10)
+	imgCount := 8 + (idx % 3) // 8, 9, or 10 images
+	for j := 0; j < imgCount; j++ {
+		imgs = append(imgs, fmt.Sprintf(
+			"https://booth.pximg.net/c/620x620/01234567-89ab-cdef-0123-%012d/i/%07d/%08d-abcd-ef01-2345-6789abcdef01_base_resized.jpg",
+			idx, 7000000+idx, 10000000+j,
+		))
+	}
+	vars := make([]ItemVariation, 0, 8)
+	for v := 0; v < 8; v++ {
+		vars = append(vars, ItemVariation{
+			Name:  fmt.Sprintf("カラーバリエーション第%d弾モデル", v+1),
+			Price: fmt.Sprintf("¥ %d", 500+v*300),
+		})
+	}
+	tags := []string{
+		"VRChat", "3D衣装", "アバター対応", "lilToon", "ModularAvatar",
+		"PB設定済み", "改変向け", "フルセット", "衣装セット", "テクスチャ付き",
+		"UnityPackage", "Blender", "オリジナル", "新作衣装", "おすすめ",
+	}
+	return CatalogItem{
+		SourceID:      "booth",
+		ExternalID:    fmt.Sprintf("dense-%d", idx),
+		Title:         fmt.Sprintf("【新着%d】サイバーストリート風フルコーディネート衣装セット・複数アバター対応・高精細テクスチャ同梱", idx),
+		Price:         "¥ 2,500",
+		Category:      "3D衣装",
+		Description:   strings.Repeat("これは長文の日本語商品説明テキストです。", 35), // >700 runes
+		ShopName:      fmt.Sprintf("アトリエテストショップ第%d号店", idx),
+		ShopURL:       fmt.Sprintf("https://atelier-test-%d.booth.pm/", idx),
+		ShopAvatarURL: fmt.Sprintf("https://booth.pximg.net/users/000000%02d/icon_image/abcdef01-2345-6789-abcd-ef0123456789_base_resized.jpg", idx),
+		URL:           fmt.Sprintf("https://booth.pm/ja/items/%d", 7000000+idx),
+		ThumbnailURL:  imgs[0],
+		ImageURLs:     imgs,
+		Tags:          tags,
+		Variations:    vars,
+	}
+}
+
+func TestBuildItemV2MessagesSplitsDenseJapaneseBatchWithinByteBudget(t *testing.T) {
+	src := &fakeSource{id: "booth"}
+	for _, count := range []int{5, 8} {
+		items := make([]CatalogItem, count)
+		for i := 0; i < count; i++ {
+			items[i] = makeDenseJapaneseBOOTHItem(i + 1)
+		}
+
+		batches := buildItemV2MessageBatches(src, items, false, ImageModeSafe, nil)
+		msgs := BuildItemV2Messages(src, items, false, ImageModeSafe, nil)
+		if len(msgs) != len(batches) {
+			t.Fatalf("count=%d: BuildItemV2Messages len=%d != batches len=%d", count, len(msgs), len(batches))
+		}
+		naiveMinMsgs := (count + maxCardsPerV2Message - 1) / maxCardsPerV2Message
+		if len(msgs) <= naiveMinMsgs {
+			t.Fatalf("count=%d: expected byte-budget splitting into >%d messages, got %d", count, naiveMinMsgs, len(msgs))
+		}
+
+		var allJSON strings.Builder
+		for mi, batch := range batches {
+			msg := batch.message
+			if !msg.Flags.Has(discord.MessageFlagIsComponentsV2) || !msg.Flags.Has(discord.MessageFlagSuppressNotifications) {
+				t.Fatalf("count=%d msg=%d: missing V2 or suppress-notifications flag: %v", count, mi, msg.Flags)
+			}
+			if msg.Content != "" || len(msg.Embeds) != 0 {
+				t.Fatalf("count=%d msg=%d: V2 message must not set Content or Embeds", count, mi)
+			}
+			total, overflow := inspectV2MessageComponents(t, msg.Components)
+			if total > maxV2ComponentsPerMessage || overflow > 8 {
+				t.Fatalf("count=%d msg=%d: exceeds V2 limits total=%d overflow=%d", count, mi, total, overflow)
+			}
+
+			estBytes := 0
+			if count > 1 {
+				estBytes = v2BatchHeaderReserveBytes
+			}
+			for _, it := range batch.items {
+				_, _, _, cardBytes := buildFittedItemCardContainer(src, it, false, ImageModeSafe, nil, 0)
+				estBytes += cardBytes
+			}
+			if estBytes > maxV2EstimatedBytesPerMessage {
+				t.Fatalf("count=%d msg=%d: estimatedBytes=%d exceeds maxV2EstimatedBytesPerMessage=%d", count, mi, estBytes, maxV2EstimatedBytesPerMessage)
+			}
+
+			raw, err := json.Marshal(msg.Components)
+			if err != nil {
+				t.Fatalf("marshal msg components: %v", err)
+			}
+			allJSON.Write(raw)
+		}
+
+		combined := allJSON.String()
+		for _, it := range items {
+			if !strings.Contains(combined, it.URL) {
+				t.Fatalf("count=%d: rendered messages missing item URL %q", count, it.URL)
+			}
+			if !strings.Contains(combined, fmt.Sprintf("【新着%s】", strings.TrimPrefix(it.ExternalID, "dense-"))) {
+				t.Fatalf("count=%d: rendered messages missing item title prefix for %q", count, it.ExternalID)
+			}
+		}
+	}
+}
+
+func TestBuildItemCardContainerDegradesExtremeSingleCardAndCompactRespectsSafety(t *testing.T) {
+	src := &fakeSource{id: "booth"}
+	longImgs := make([]string, 10)
+	for i := range longImgs {
+		longImgs[i] = fmt.Sprintf("https://booth.pximg.net/c/1000x1000/%02d/%s.jpg", i, strings.Repeat("a", 210))
+	}
+	extreme := CatalogItem{
+		SourceID:      "booth",
+		ExternalID:    "extreme-1",
+		Title:         strings.Repeat("超長タイトル", 40),
+		Price:         "¥ 99,999",
+		Category:      "3Dモデル",
+		Description:   strings.Repeat("とても長い説明文です。", 80),
+		ShopName:      strings.Repeat("超長ショップ名", 20),
+		ShopURL:       "https://extreme-shop.booth.pm/",
+		ShopAvatarURL: "https://booth.pximg.net/users/extreme/icon/" + strings.Repeat("b", 180) + ".jpg",
+		URL:           "https://booth.pm/ja/items/9999999",
+		ThumbnailURL:  longImgs[0],
+		ImageURLs:     longImgs,
+		Tags:          []string{"VRChat", "衣装", "Shader", "Unity", "Blender", "PB", "MA", "オリジナル"},
+		Variations: []ItemVariation{
+			{Name: strings.Repeat("通常版", 15), Price: "¥ 1,000"},
+			{Name: strings.Repeat("豪華版", 15), Price: "¥ 5,000"},
+		},
+	}
+
+	c, cnt, _, estBytes := buildFittedItemCardContainer(src, extreme, false, ImageModeSafe, nil, 0)
+	if estBytes > maxV2SingleCardBytes {
+		t.Fatalf("expected extreme single card degraded to <= %d bytes, got %d", maxV2SingleCardBytes, estBytes)
+	}
+	if cnt > maxV2ComponentsPerMessage {
+		t.Fatalf("extreme card component count exceeds 40: %d", cnt)
+	}
+	wrapped := discord.NewMessageCreateV2(c).AddFlags(discord.MessageFlagSuppressNotifications)
+	if total, overflow := inspectV2MessageComponents(t, wrapped.Components); total > maxV2ComponentsPerMessage || overflow > 8 {
+		t.Fatalf("extreme card violates V2 limits: total=%d overflow=%d", total, overflow)
+	}
+
+	// BuildCompactItemV2Message must suppress all images in text_only mode.
+	compactTextOnly := BuildCompactItemV2Message(src, extreme, true, ImageModeTextOnly, nil)
+	if !compactTextOnly.Flags.Has(discord.MessageFlagIsComponentsV2) || !compactTextOnly.Flags.Has(discord.MessageFlagSuppressNotifications) {
+		t.Fatalf("compact text_only missing required flags: %v", compactTextOnly.Flags)
+	}
+	if total, overflow := inspectV2MessageComponents(t, compactTextOnly.Components); total > maxV2ComponentsPerMessage || overflow > 8 {
+		t.Fatalf("compact text_only violates V2 limits: total=%d overflow=%d", total, overflow)
+	}
+	rawTextOnly, _ := json.Marshal(compactTextOnly.Components)
+	sTextOnly := string(rawTextOnly)
+	if strings.Contains(sTextOnly, "booth.pximg.net") || strings.Contains(sTextOnly, `"type":9`) || strings.Contains(sTextOnly, `"type":11`) || strings.Contains(sTextOnly, `"type":12`) {
+		t.Fatalf("compact text_only leaked images or Section/Thumbnail: %s", sTextOnly)
+	}
+
+	// BuildCompactItemV2Message must suppress all images for NSFW caution items in non-NSFW safe mode.
+	nsfwItem := extreme
+	nsfwItem.IsAdult = true
+	compactNSFWSafe := BuildCompactItemV2Message(src, nsfwItem, false, ImageModeSafe, nil)
+	if total, overflow := inspectV2MessageComponents(t, compactNSFWSafe.Components); total > maxV2ComponentsPerMessage || overflow > 8 {
+		t.Fatalf("compact NSFW safe violates V2 limits: total=%d overflow=%d", total, overflow)
+	}
+	rawNSFWSafe, _ := json.Marshal(compactNSFWSafe.Components)
+	sNSFWSafe := string(rawNSFWSafe)
+	if strings.Contains(sNSFWSafe, "booth.pximg.net") || strings.Contains(sNSFWSafe, `"type":9`) || strings.Contains(sNSFWSafe, `"type":11`) || strings.Contains(sNSFWSafe, `"type":12`) {
+		t.Fatalf("compact NSFW safe leaked images or Section/Thumbnail: %s", sNSFWSafe)
+	}
+
+	// Safe SFW compact card emits at most 1 image and no Section/Thumbnail or Collapsible.
+	compactSFW := BuildCompactItemV2Message(src, extreme, false, ImageModeSafe, nil)
+	if total, overflow := inspectV2MessageComponents(t, compactSFW.Components); total > maxV2ComponentsPerMessage || overflow > 8 {
+		t.Fatalf("compact SFW violates V2 limits: total=%d overflow=%d", total, overflow)
+	}
+	rawSFW, _ := json.Marshal(compactSFW.Components)
+	sSFW := string(rawSFW)
+	if strings.Contains(sSFW, `"type":9`) || strings.Contains(sSFW, `"type":11`) || strings.Contains(sSFW, `"type":24`) {
+		t.Fatalf("compact SFW must omit Section/Thumbnail/Collapsible: %s", sSFW)
+	}
+	if strings.Contains(sSFW, longImgs[1]) || !strings.Contains(sSFW, longImgs[0]) {
+		t.Fatalf("compact SFW must include only the first image URL")
+	}
+}
+
+type mock40005DiscordAPI struct {
+	mu           sync.Mutex
+	onCreate     func(channelID snowflake.ID, msg discord.MessageCreate) error
+	delivered    []discord.MessageCreate
+	allAttempted []discord.MessageCreate
+}
+
+func (m *mock40005DiscordAPI) CreateMessage(channelID snowflake.ID, msg discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.allAttempted = append(m.allAttempted, msg)
+	if m.onCreate != nil {
+		if err := m.onCreate(channelID, msg); err != nil {
+			return nil, err
+		}
+	}
+	m.delivered = append(m.delivered, msg)
+	return &discord.Message{}, nil
+}
+
+func (m *mock40005DiscordAPI) GetChannel(channelID snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	return makeTextChannel(channelID, 1, false), nil
+}
+
+func err40005() error {
+	return &rest.Error{
+		Response: &http.Response{StatusCode: http.StatusRequestEntityTooLarge},
+		Code:     rest.JSONErrorCodeRequestEntityTooLarge,
+		Message:  "Message size exceeds maximum allowed. Oversized fields: message.components=10410",
+	}
+}
+
+func TestBroadcaster40005SplitsMultiCardAndFallsBackToCompactWithoutDroppingLaterMessages(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{id: "booth"}
+
+	makeLightItems := func(n int) []CatalogItem {
+		out := make([]CatalogItem, n)
+		for i := 0; i < n; i++ {
+			out[i] = CatalogItem{
+				SourceID:     "booth",
+				ExternalID:   fmt.Sprintf("item-%d", i+1),
+				Title:        fmt.Sprintf("Item %d", i+1),
+				Price:        "¥ 500",
+				ShopName:     fmt.Sprintf("Shop %d", i+1),
+				ShopURL:      fmt.Sprintf("https://shop-%d.booth.pm/", i+1),
+				URL:          fmt.Sprintf("https://booth.pm/ja/items/%d", i+1),
+				Description:  "テスト説明",
+				ThumbnailURL: fmt.Sprintf("https://img.example/%d.jpg", i+1),
+				Tags:         []string{"VRChat", "衣装", "Unity", "Shader", "PB", "MA"},
+			}
+		}
+		return out
+	}
+
+	containsURL := func(msgs []discord.MessageCreate, targetURL string) bool {
+		for _, msg := range msgs {
+			raw, _ := json.Marshal(msg.Components)
+			if strings.Contains(string(raw), targetURL) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("multi-card 40005 splits batch and continues to later messages", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+		_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g1", ChannelID: "111", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+
+		api := &mock40005DiscordAPI{
+			onCreate: func(_ snowflake.ID, msg discord.MessageCreate) error {
+				raw, _ := json.Marshal(msg.Components)
+				// Reject the first 3-card batch (contains item 1, 2, 3 together).
+				s := string(raw)
+				if strings.Contains(s, "https://booth.pm/ja/items/1") && strings.Contains(s, "https://booth.pm/ja/items/2") {
+					return err40005()
+				}
+				return nil
+			},
+		}
+		bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+		bc.SetClient(api)
+
+		items := makeLightItems(5) // packs as 3 + 2
+		if err := bc.Broadcast(ctx, src, items); err != nil {
+			t.Fatalf("Broadcast: %v", err)
+		}
+
+		// Expect 3 single-card retries + 1 remaining 2-card message = 4 delivered messages.
+		if len(api.delivered) != 4 {
+			t.Fatalf("expected 4 delivered messages (3 split singles + 1 batch of 2), got %d (attempted=%d)", len(api.delivered), len(api.allAttempted))
+		}
+		for _, it := range items {
+			if !containsURL(api.delivered, it.URL) {
+				t.Fatalf("missing delivered item URL %q", it.URL)
+			}
+		}
+		if sub, err := st.GetSubscription(ctx, "g1"); err != nil || sub == nil {
+			t.Fatalf("subscription must not be purged on 40005, got sub=%+v err=%v", sub, err)
+		}
+	})
+
+	t.Run("single-card 40005 retries with compact fallback without dropping later messages", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+		_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g1", ChannelID: "111", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+
+		api := &mock40005DiscordAPI{
+			onCreate: func(_ snowflake.ID, msg discord.MessageCreate) error {
+				raw, _ := json.Marshal(msg.Components)
+				s := string(raw)
+				// Reject full card for item 1 (has Collapsible type 24); accept compact card (no type 24).
+				if strings.Contains(s, "https://booth.pm/ja/items/1") && strings.Contains(s, `"type":24`) {
+					return err40005()
+				}
+				return nil
+			},
+		}
+		bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+		bc.SetClient(api)
+
+		items := makeLightItems(1)
+		if err := bc.Broadcast(ctx, src, items); err != nil {
+			t.Fatalf("Broadcast: %v", err)
+		}
+		if len(api.allAttempted) != 2 || len(api.delivered) != 1 {
+			t.Fatalf("expected 1 failed full + 1 succeeded compact retry, got attempted=%d delivered=%d", len(api.allAttempted), len(api.delivered))
+		}
+		rawDelivered, _ := json.Marshal(api.delivered[0].Components)
+		if strings.Contains(string(rawDelivered), `"type":24`) {
+			t.Fatalf("expected compact fallback without Collapsible, got %s", string(rawDelivered))
+		}
+		if !containsURL(api.delivered, items[0].URL) {
+			t.Fatalf("missing delivered compact item URL %q", items[0].URL)
+		}
+		if sub, err := st.GetSubscription(ctx, "g1"); err != nil || sub == nil {
+			t.Fatalf("subscription must not be purged on 40005, got sub=%+v err=%v", sub, err)
+		}
+	})
+
+	t.Run("compact fallback failure on one item still delivers remaining items in split batch", func(t *testing.T) {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close(ctx)
+		_, _ = st.UpsertSubscription(ctx, store.Subscription{GuildID: "g1", ChannelID: "111", Sources: []string{"booth"}, ImageMode: ImageModeSafe})
+
+		api := &mock40005DiscordAPI{
+			onCreate: func(_ snowflake.ID, msg discord.MessageCreate) error {
+				raw, _ := json.Marshal(msg.Components)
+				// Reject anything containing item 1 (initial 3-card batch, single retry, and compact retry).
+				if strings.Contains(string(raw), "https://booth.pm/ja/items/1") {
+					return err40005()
+				}
+				return nil
+			},
+		}
+		bc := NewBroadcaster(st, nil, WithBroadcastRate(1000))
+		bc.SetClient(api)
+
+		items := makeLightItems(5) // packs as 3 + 2
+		if err := bc.Broadcast(ctx, src, items); err != nil {
+			t.Fatalf("Broadcast: %v", err)
+		}
+
+		// Item 1 fails (batch + single + compact), items 2 & 3 succeed as singles, items 4 & 5 succeed as batch 2.
+		if containsURL(api.delivered, items[0].URL) {
+			t.Fatalf("item 1 should have failed in this scenario")
+		}
+		for _, it := range items[1:] {
+			if !containsURL(api.delivered, it.URL) {
+				t.Fatalf("expected item %q to still be delivered despite item 1 failing", it.URL)
+			}
+		}
+		if len(api.delivered) != 3 {
+			t.Fatalf("expected 3 delivered messages (item 2, item 3, batch 4+5), got %d", len(api.delivered))
+		}
+		if sub, err := st.GetSubscription(ctx, "g1"); err != nil || sub == nil {
+			t.Fatalf("subscription must not be purged on 40005, got sub=%+v err=%v", sub, err)
+		}
+	})
+}

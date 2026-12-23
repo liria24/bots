@@ -301,27 +301,151 @@ func (b *Broadcaster) sendToSubscription(
 		}
 	}
 
-	messages := b.renderer.RenderItemMessages(source, items, channelIsNSFW, sub.ImageMode, emojis)
-	for _, msg := range messages {
-		if err := b.limiter.Wait(ctx); err != nil {
+	var batches []renderedItemMessage
+	if br, ok := b.renderer.(renderedBatchRenderer); ok {
+		batches = br.renderItemMessageBatches(source, items, channelIsNSFW, sub.ImageMode, emojis)
+	} else {
+		messages := b.renderer.RenderItemMessages(source, items, channelIsNSFW, sub.ImageMode, emojis)
+		batches = make([]renderedItemMessage, len(messages))
+		for i, msg := range messages {
+			batches[i] = renderedItemMessage{message: msg}
+		}
+	}
+
+	for _, batch := range batches {
+		err, stop := b.sendMessageWithGuards(ctx, client, sub, channelID, batch.message)
+		if err == nil {
+			continue
+		}
+		if stop {
 			return
 		}
-		if _, err := client.CreateMessage(channelID, msg, rest.WithCtx(ctx)); err != nil {
-			if b.purgeIfMissingTarget(ctx, sub.GuildID, sub.ChannelID, err) {
-				return
-			}
-			if b.recordForbiddenStrikeAndMaybePurge(ctx, sub.GuildID, sub.ChannelID, err) {
-				return
-			}
-			b.logger.Error("failed to send vrc-items v2 message",
+		if IsPayloadTooLargeDiscordErr(err) && len(batch.items) > 0 {
+			b.logger.Warn("vrc-items v2 message exceeded size limit; retrying with smaller fallback",
 				slog.String("guild_id", sub.GuildID),
 				slog.String("channel_id", sub.ChannelID),
+				slog.Int("item_count", len(batch.items)),
 				slog.Any("err", err),
 			)
+			if b.sendOversizedFallback(ctx, client, emojis, sub, channelID, source, batch.items, channelIsNSFW) {
+				return
+			}
+			continue
+		}
+		b.logger.Error("failed to send vrc-items v2 message",
+			slog.String("guild_id", sub.GuildID),
+			slog.String("channel_id", sub.ChannelID),
+			slog.Any("err", err),
+		)
+		if ctx.Err() != nil || !isDiscordClient4xxErr(err) {
 			return
 		}
-		b.clearForbiddenStrike(sub.ChannelID)
 	}
+}
+
+func (b *Broadcaster) sendMessageWithGuards(
+	ctx context.Context,
+	client DiscordMessenger,
+	sub store.Subscription,
+	channelID snowflake.ID,
+	msg discord.MessageCreate,
+) (error, bool) {
+	if err := b.limiter.Wait(ctx); err != nil {
+		return err, true
+	}
+	if _, err := client.CreateMessage(channelID, msg, rest.WithCtx(ctx)); err != nil {
+		if b.purgeIfMissingTarget(ctx, sub.GuildID, sub.ChannelID, err) {
+			return err, true
+		}
+		if IsForbiddenDiscordErr(err) {
+			if !b.recordForbiddenStrikeAndMaybePurge(ctx, sub.GuildID, sub.ChannelID, err) {
+				b.logger.Error("failed to send vrc-items v2 message",
+					slog.String("guild_id", sub.GuildID),
+					slog.String("channel_id", sub.ChannelID),
+					slog.Any("err", err),
+				)
+			}
+			return err, true
+		}
+		return err, false
+	}
+	b.clearForbiddenStrike(sub.ChannelID)
+	return nil, false
+}
+
+func (b *Broadcaster) sendOversizedFallback(
+	ctx context.Context,
+	client DiscordMessenger,
+	emojis *appemoji.Registry,
+	sub store.Subscription,
+	channelID snowflake.ID,
+	source ItemSource,
+	batchItems []CatalogItem,
+	channelIsNSFW bool,
+) bool {
+	if len(batchItems) == 1 {
+		item := batchItems[0]
+		compactMsg := BuildCompactItemV2Message(source, item, channelIsNSFW, sub.ImageMode, emojis)
+		compactErr, stop := b.sendMessageWithGuards(ctx, client, sub, channelID, compactMsg)
+		if stop {
+			return true
+		}
+		if compactErr != nil {
+			b.logger.Error("failed to send vrc-items v2 fallback message",
+				slog.String("guild_id", sub.GuildID),
+				slog.String("channel_id", sub.ChannelID),
+				slog.String("external_id", item.ExternalID),
+				slog.Any("err", compactErr),
+			)
+			if ctx.Err() != nil || !isDiscordClient4xxErr(compactErr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, item := range batchItems {
+		singleMsgs := BuildItemV2Messages(source, []CatalogItem{item}, channelIsNSFW, sub.ImageMode, emojis)
+		if len(singleMsgs) == 0 {
+			continue
+		}
+		itemErr, stop := b.sendMessageWithGuards(ctx, client, sub, channelID, singleMsgs[0])
+		if stop {
+			return true
+		}
+		if itemErr == nil {
+			continue
+		}
+		if IsPayloadTooLargeDiscordErr(itemErr) {
+			compactMsg := BuildCompactItemV2Message(source, item, channelIsNSFW, sub.ImageMode, emojis)
+			compactErr, stop := b.sendMessageWithGuards(ctx, client, sub, channelID, compactMsg)
+			if stop {
+				return true
+			}
+			if compactErr != nil {
+				b.logger.Error("failed to send vrc-items v2 fallback message",
+					slog.String("guild_id", sub.GuildID),
+					slog.String("channel_id", sub.ChannelID),
+					slog.String("external_id", item.ExternalID),
+					slog.Any("err", compactErr),
+				)
+				if ctx.Err() != nil || !isDiscordClient4xxErr(compactErr) {
+					return true
+				}
+			}
+			continue
+		}
+		b.logger.Error("failed to send vrc-items v2 fallback message",
+			slog.String("guild_id", sub.GuildID),
+			slog.String("channel_id", sub.ChannelID),
+			slog.String("external_id", item.ExternalID),
+			slog.Any("err", itemErr),
+		)
+		if ctx.Err() != nil || !isDiscordClient4xxErr(itemErr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broadcaster) resolveChannelNSFW(ctx context.Context, client DiscordMessenger, guildID string, channelID snowflake.ID) (bool, bool) {
@@ -435,6 +559,26 @@ func (b *Broadcaster) recordForbiddenStrikeAndMaybePurge(ctx context.Context, gu
 	delete(b.subscribedChans, channelID)
 	b.nsfwMu.Unlock()
 	return true
+}
+
+// IsPayloadTooLargeDiscordErr reports whether err is a Discord HTTP 413 or error code 40005 payload-size rejection.
+func IsPayloadTooLargeDiscordErr(err error) bool {
+	var rErr *rest.Error
+	if !errors.As(err, &rErr) {
+		return false
+	}
+	if rErr.Response != nil && rErr.Response.StatusCode == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	return rErr.Code == rest.JSONErrorCodeRequestEntityTooLarge
+}
+
+func isDiscordClient4xxErr(err error) bool {
+	var rErr *rest.Error
+	if !errors.As(err, &rErr) || rErr.Response == nil {
+		return false
+	}
+	return rErr.Response.StatusCode >= 400 && rErr.Response.StatusCode < 500
 }
 
 // IsForbiddenDiscordErr reports whether err is a Discord HTTP 403 or missing-permission API error.
