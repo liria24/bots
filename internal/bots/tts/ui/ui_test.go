@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -90,5 +91,29 @@ func TestCardsAndModalsRespectDiscordLimits(t *testing.T) {
 				t.Fatalf("modal %s label description exceeds 100 runes: %q", m.CustomID, lbl.Description)
 			}
 		}
+	}
+
+	// VOICEVOX is labeled as the default provider and telemetry card shows 2-minute recent VVM window.
+	provOpts := BuildProviderSelectOptions(speech.ProviderVoicevox, nil)
+	var sawVVDefault, sawOJTDefault bool
+	for _, opt := range provOpts {
+		if opt.Value == speech.ProviderVoicevox && strings.Contains(opt.Description, "既定") {
+			sawVVDefault = true
+		}
+		if opt.Value == speech.ProviderOpenJTalk && strings.Contains(opt.Description, "既定") {
+			sawOJTDefault = true
+		}
+	}
+	if !sawVVDefault || sawOJTDefault {
+		t.Fatalf("expected （既定） on VOICEVOX only, got %+v", provOpts)
+	}
+
+	telCard := BuildTelemetryCardComponents(speech.TelemetryResponse{Timestamp: "2026-12-23T00:00:00Z"}, TelemetryWindowCurrent, "")
+	rawTel, err := json.Marshal(telCard)
+	if err != nil {
+		t.Fatalf("marshal telemetry card: %v", err)
+	}
+	if !strings.Contains(string(rawTel), "直近2分モデル") || strings.Contains(string(rawTel), "直近5分モデル") {
+		t.Fatalf("expected telemetry card to show 直近2分モデル, got %s", string(rawTel))
 	}
 }

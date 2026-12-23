@@ -10,11 +10,6 @@ import (
 	"github.com/liria24/bots/internal/speech"
 )
 
-type typingGateKey struct {
-	guildID snowflake.ID
-	userID  snowflake.ID
-}
-
 type prewarmCoordinator struct {
 	pipeline *speech.Pipeline
 	prewarm  *speech.PrewarmTracker
@@ -23,11 +18,9 @@ type prewarmCoordinator struct {
 	logger   *slog.Logger
 	nowFn    func() time.Time
 
-	prewarmMu         sync.Mutex
-	prewarmSeq        uint64
-	guildPrewarms     map[snowflake.ID]map[uint64]context.CancelFunc
-	typingGateMu      sync.Mutex
-	typingPrewarmGate map[typingGateKey]time.Time
+	prewarmMu     sync.Mutex
+	prewarmSeq    uint64
+	guildPrewarms map[snowflake.ID]map[uint64]context.CancelFunc
 }
 
 func newPrewarmCoordinator(
@@ -39,68 +32,14 @@ func newPrewarmCoordinator(
 	nowFn func() time.Time,
 ) *prewarmCoordinator {
 	return &prewarmCoordinator{
-		pipeline:          pipeline,
-		prewarm:           prewarm,
-		voicevox:          voicevox,
-		chibi:             chibi,
-		logger:            logger,
-		nowFn:             nowFn,
-		guildPrewarms:     make(map[snowflake.ID]map[uint64]context.CancelFunc),
-		typingPrewarmGate: make(map[typingGateKey]time.Time),
+		pipeline:      pipeline,
+		prewarm:       prewarm,
+		voicevox:      voicevox,
+		chibi:         chibi,
+		logger:        logger,
+		nowFn:         nowFn,
+		guildPrewarms: make(map[snowflake.ID]map[uint64]context.CancelFunc),
 	}
-}
-
-func (c *prewarmCoordinator) claimTypingGate(guildID, userID snowflake.ID) bool {
-	now := c.nowFn()
-	key := typingGateKey{guildID: guildID, userID: userID}
-	c.typingGateMu.Lock()
-	defer c.typingGateMu.Unlock()
-	if c.typingPrewarmGate == nil {
-		c.typingPrewarmGate = make(map[typingGateKey]time.Time)
-	}
-	if last, ok := c.typingPrewarmGate[key]; ok && now.Sub(last) < speech.DefaultPrewarmCooldown {
-		return false
-	}
-	if len(c.typingPrewarmGate) > 1024 {
-		cutoff := now.Add(-speech.DefaultPrewarmCooldown)
-		for k, ts := range c.typingPrewarmGate {
-			if ts.Before(cutoff) {
-				delete(c.typingPrewarmGate, k)
-			}
-		}
-	}
-	c.typingPrewarmGate[key] = now
-	return true
-}
-
-func (c *prewarmCoordinator) rollbackTypingGate(guildID, userID snowflake.ID) {
-	c.typingGateMu.Lock()
-	delete(c.typingPrewarmGate, typingGateKey{guildID: guildID, userID: userID})
-	c.typingGateMu.Unlock()
-}
-
-func (c *prewarmCoordinator) clearGuildTypingGate(guildID snowflake.ID) {
-	c.typingGateMu.Lock()
-	for k := range c.typingPrewarmGate {
-		if k.guildID == guildID {
-			delete(c.typingPrewarmGate, k)
-		}
-	}
-	c.typingGateMu.Unlock()
-}
-
-func (c *prewarmCoordinator) clearUserTypingGate(guildID string, userID snowflake.ID) {
-	c.typingGateMu.Lock()
-	if guildID == "" {
-		for k := range c.typingPrewarmGate {
-			if k.userID == userID {
-				delete(c.typingPrewarmGate, k)
-			}
-		}
-	} else if gid, err := snowflake.Parse(guildID); err == nil {
-		delete(c.typingPrewarmGate, typingGateKey{guildID: gid, userID: userID})
-	}
-	c.typingGateMu.Unlock()
 }
 
 func (c *prewarmCoordinator) beginPrewarmContext(guildID snowflake.ID) (context.Context, func(), bool) {
@@ -165,25 +104,6 @@ func (c *prewarmCoordinator) cancelAllPrewarms() {
 	}
 }
 
-func (c *prewarmCoordinator) runTypingPrewarmResult(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) bool {
-	pCtx, cleanup, ok := c.beginPrewarmContext(guildID)
-	if !ok {
-		c.prewarm.Rollback(lease)
-		return false
-	}
-	defer cleanup()
-	if err := c.voicevox.Prewarm(pCtx, []int{styleID}, true); err != nil {
-		c.prewarm.Rollback(lease)
-		c.logger.Debug("predictive TYPING_START prewarm failed",
-			slog.String("guild_id", guildID.String()),
-			slog.Int("style_id", styleID),
-			slog.Any("err", err),
-		)
-		return false
-	}
-	return true
-}
-
 func (c *prewarmCoordinator) runChibiPrewarm(guildID snowflake.ID) bool {
 	if c.chibi == nil {
 		return false
@@ -214,11 +134,15 @@ func (c *prewarmCoordinator) runJoinPrewarm(guildID snowflake.ID, styleID int) {
 		return
 	}
 	defer cleanup()
-	if err := c.voicevox.Prewarm(pCtx, []int{styleID}, false); err != nil {
+	// Under multi-VC operation, mark /join prewarm as unclaimed so joining a VC never evicts
+	// MinDwell-protected active slots belonging to other VCs.
+	unclaimed := c.pipeline.ActiveSessionCount() > 1
+	if err := c.voicevox.Prewarm(pCtx, []int{styleID}, unclaimed); err != nil {
 		c.prewarm.Rollback(lease)
 		c.logger.Debug("caller /join prewarm failed",
 			slog.String("guild_id", guildID.String()),
 			slog.Int("style_id", styleID),
+			slog.Bool("unclaimed", unclaimed),
 			slog.Any("err", err),
 		)
 	}

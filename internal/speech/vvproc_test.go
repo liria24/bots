@@ -287,34 +287,52 @@ func TestVoicevoxSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	}
 	for _, want := range []string{
 		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2",
+		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
 		"VV_UNIX_SOCKET=/run/voicevox/voicevox.sock",
 		"VV_UNIX_SOCKET_MODE=0660",
 		"VV_WATCH_STDIN=true",
-		"VV_IDLE_EXIT_TTL=30s",
+		"VV_IDLE_EXIT_TTL=20s",
 		"VV_LAZY_VVM_TIER=commercial",
-		"VV_CPU_NUM_THREADS=2",
+		"VV_ACQUIRE_WAIT_TIMEOUT=6s",
+		"VV_CPU_NUM_THREADS=1",
 		"VV_BASE_SLOTS=1",
 		"VV_MAX_SLOTS=2",
-		"VV_BASE_IDLE_TTL=45s",
-		"VV_BURST_IDLE_TTL=45s",
-		"VV_UNCLAIMED_PREWARM_TTL=30s",
-		"VV_MAX_RSS_MB=384",
+		"VV_BASE_IDLE_TTL=1m0s",
+		"VV_BURST_IDLE_TTL=40s",
+		"VV_MIN_DWELL_TTL=15s",
+		"VV_UNCLAIMED_PREWARM_TTL=20s",
+		"VV_MAX_RSS_MB=340",
 		"VV_CORE_ORT_ARENA=disabled",
-		"VV_CORE_ARENA_SHRINK=true",
-		"VV_CORE_GLOBAL_THREADS=2",
+		"VV_CORE_GLOBAL_THREADS=0",
 		"VV_CORE_TALK_ONLY=true",
 		"VV_CORE_LAZY_JTALK=true",
 		"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 		"VV_CORE_DECODE_CHUNK_FRAMES=250",
-		"VV_CORE_PURGE_ALLOCATOR=false",
-		"GOMEMLIMIT=128MiB",
+		"VV_CORE_PURGE_ALLOCATOR=true",
+		"VV_CORE_MMAP_VVM=true",
+		"VV_CORE_ORT_MEM_PATTERN=true",
+		"VV_CORE_ORT_FLUSH_TO_ZERO=true",
+		"GOMEMLIMIT=96MiB",
 	} {
 		if !strings.Contains(workerJoined, want) {
 			t.Fatalf("worker env missing %q\nenv:\n%s", want, workerJoined)
 		}
 	}
+	if strings.Contains(workerJoined, "VV_CORE_ARENA_SHRINK=") {
+		t.Fatalf("dead env VV_CORE_ARENA_SHRINK must not be emitted:\n%s", workerJoined)
+	}
 	assertCommandCredential(t, rootSup.buildCommand(nil, nil, false), true)
+
+	// Threads=2 enables shared global thread pool matching VV_CPU_NUM_THREADS.
+	sup2 := NewVoicevoxSupervisor(VoicevoxSupervisorConfig{
+		BinaryPath: "/usr/local/bin/voicevox-go",
+		Threads:    2,
+		euidFn:     func() int { return 0 },
+	}, nil)
+	env2 := strings.Join(sup2.BuildChildEnv(false), "\n")
+	if !strings.Contains(env2, "VV_CPU_NUM_THREADS=2") || !strings.Contains(env2, "VV_CORE_GLOBAL_THREADS=2") {
+		t.Fatalf("expected Threads=2 to emit VV_CPU_NUM_THREADS=2 and VV_CORE_GLOBAL_THREADS=2:\n%s", env2)
+	}
 
 	dumpEnv := rootSup.BuildChildEnv(true)
 	dumpJoined := strings.Join(dumpEnv, "\n")

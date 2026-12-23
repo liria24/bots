@@ -15,6 +15,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_IDLE_TTL", "")
 	t.Setenv("VOICEVOX_STOP_GRACE", "")
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "")
+	t.Setenv("VOICEVOX_THREADS", "")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "")
 	t.Setenv("CHIBI_IDLE_TTL", "")
 	t.Setenv("TTS_SINGLE_ENGINE_MODE", "")
 	t.Setenv("OPEN_JTALK_WORKER_BIN", "")
@@ -37,17 +39,23 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxVVMTier != speech.DefaultVoicevoxVVMTier || cfg.VoicevoxVVMTierSet {
 		t.Fatalf("expected default commercial tier (unset flag), got tier=%q set=%v", cfg.VoicevoxVVMTier, cfg.VoicevoxVVMTierSet)
 	}
-	if cfg.VoicevoxIdleTTL != 30*time.Second {
-		t.Fatalf("expected 30s idle TTL, got %s", cfg.VoicevoxIdleTTL)
+	if cfg.VoicevoxIdleTTL != speech.DefaultVoicevoxIdleTTL {
+		t.Fatalf("expected %s idle TTL, got %s", speech.DefaultVoicevoxIdleTTL, cfg.VoicevoxIdleTTL)
 	}
 	if cfg.VoicevoxStopGrace != 15*time.Second {
 		t.Fatalf("expected 15s stop grace, got %s", cfg.VoicevoxStopGrace)
 	}
-	if cfg.VoicevoxMaxRSSMB != 384 {
-		t.Fatalf("expected 384 MB max RSS, got %d", cfg.VoicevoxMaxRSSMB)
+	if cfg.VoicevoxMaxRSSMB != speech.DefaultVoicevoxMaxRSSMB {
+		t.Fatalf("expected %d MB max RSS, got %d", speech.DefaultVoicevoxMaxRSSMB, cfg.VoicevoxMaxRSSMB)
 	}
-	if cfg.ChibiIdleTTL != 2*time.Minute {
-		t.Fatalf("expected 2m chibi idle TTL, got %s", cfg.ChibiIdleTTL)
+	if cfg.VoicevoxThreads != speech.DefaultVoicevoxThreads {
+		t.Fatalf("expected %d voicevox threads, got %d", speech.DefaultVoicevoxThreads, cfg.VoicevoxThreads)
+	}
+	if cfg.VoicevoxMaxConcurrency != speech.DefaultVoicevoxMaxConcurrency {
+		t.Fatalf("expected %d voicevox max concurrency, got %d", speech.DefaultVoicevoxMaxConcurrency, cfg.VoicevoxMaxConcurrency)
+	}
+	if cfg.ChibiIdleTTL != speech.DefaultChibiIdleTTL {
+		t.Fatalf("expected %s chibi idle TTL, got %s", speech.DefaultChibiIdleTTL, cfg.ChibiIdleTTL)
 	}
 	if !cfg.TTSSingleEngineMode {
 		t.Fatal("expected TTS_SINGLE_ENGINE_MODE default true")
@@ -55,7 +63,7 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.OpenJTalkWorkerBin != speech.DefaultOpenJTalkWorkerBin {
 		t.Fatalf("unexpected OpenJTalkWorkerBin: %q", cfg.OpenJTalkWorkerBin)
 	}
-	if cfg.OpenJTalkIdleTTL != 45*time.Second || cfg.OpenJTalkStopGrace != 15*time.Second {
+	if cfg.OpenJTalkIdleTTL != speech.DefaultOpenJTalkIdleTTL || cfg.OpenJTalkStopGrace != 15*time.Second {
 		t.Fatalf("unexpected OpenJTalk TTLs: idle=%s grace=%s", cfg.OpenJTalkIdleTTL, cfg.OpenJTalkStopGrace)
 	}
 
@@ -75,6 +83,8 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	t.Setenv("VOICEVOX_IDLE_TTL", "90")
 	t.Setenv("VOICEVOX_STOP_GRACE", "5s")
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "512")
+	t.Setenv("VOICEVOX_THREADS", "2")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "3")
 	t.Setenv("TTS_SINGLE_ENGINE_MODE", "false")
 	cfg, err = LoadConfig()
 	if err != nil {
@@ -89,8 +99,13 @@ func TestLoadConfigVoicevoxModeAndDefaults(t *testing.T) {
 	if cfg.VoicevoxIdleTTL != 90*time.Second || cfg.VoicevoxStopGrace != 5*time.Second {
 		t.Fatalf("unexpected durations: idle=%s grace=%s", cfg.VoicevoxIdleTTL, cfg.VoicevoxStopGrace)
 	}
-	if cfg.VoicevoxMaxRSSMB != 512 || cfg.TTSSingleEngineMode {
-		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v", cfg.VoicevoxMaxRSSMB, cfg.TTSSingleEngineMode)
+	if cfg.VoicevoxMaxRSSMB != 512 || cfg.TTSSingleEngineMode || cfg.VoicevoxThreads != 2 || cfg.VoicevoxMaxConcurrency != 3 {
+		t.Fatalf("unexpected overrides: maxRSS=%d singleEngine=%v threads=%d maxConc=%d",
+			cfg.VoicevoxMaxRSSMB, cfg.TTSSingleEngineMode, cfg.VoicevoxThreads, cfg.VoicevoxMaxConcurrency)
+	}
+	ttsCfg := cfg.TTSConfig()
+	if ttsCfg.Voicevox.Threads != 2 || ttsCfg.Voicevox.MaxConcurrency != 3 {
+		t.Fatalf("expected TTSConfig to propagate Voicevox threads/concurrency, got %+v", ttsCfg.Voicevox)
 	}
 }
 
@@ -122,6 +137,25 @@ func TestLoadConfigVoicevoxValidationErrors(t *testing.T) {
 	t.Setenv("VOICEVOX_MAX_RSS_MB", "0")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("expected non-positive VOICEVOX_MAX_RSS_MB error")
+	}
+
+	t.Setenv("VOICEVOX_MAX_RSS_MB", "340")
+	t.Setenv("VOICEVOX_THREADS", "0")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_THREADS=0 rejected")
+	}
+	t.Setenv("VOICEVOX_THREADS", "5")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_THREADS=5 rejected")
+	}
+	t.Setenv("VOICEVOX_THREADS", "1")
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "0")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=0 rejected")
+	}
+	t.Setenv("VOICEVOX_MAX_CONCURRENCY", "5")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected VOICEVOX_MAX_CONCURRENCY=5 rejected")
 	}
 }
 

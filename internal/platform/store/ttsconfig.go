@@ -76,7 +76,7 @@ type TTSCatalogMeta struct {
 }
 
 func normalizeTTSGuildSettings(st *TTSGuildSettings) {
-	st.DefaultProvider = cmp.Or(st.DefaultProvider, "openjtalk")
+	st.DefaultProvider = cmp.Or(st.DefaultProvider, "voicevox")
 	st.DefaultVoiceID = cmp.Or(st.DefaultVoiceID, "mei_normal")
 	if st.VolumePercent <= 0 {
 		st.VolumePercent = 100
@@ -90,7 +90,7 @@ func normalizeTTSGuildSettings(st *TTSGuildSettings) {
 func (s *Store) GetTTSGuildSettings(ctx context.Context, guildID string) (TTSGuildSettings, error) {
 	def := TTSGuildSettings{
 		GuildID:             guildID,
-		DefaultProvider:     "openjtalk",
+		DefaultProvider:     "voicevox",
 		DefaultVoiceID:      "mei_normal",
 		AutoAssignOpenJTalk: false,
 		StyleID:             3, // ずんだもん（ノーマル）

@@ -65,18 +65,18 @@ func NextProvider(cur string) string {
 
 func BuildProviderSelectOptions(current string, emojis *appemoji.Registry) []discord.StringSelectMenuOption {
 	return []discord.StringSelectMenuOption{
+		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
+			WithDescription("多話者・高表現力（既定）").
+			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSVoicevox, "🗣️")).
+			WithDefault(current == speech.ProviderVoicevox),
 		discord.NewStringSelectMenuOption("Open JTalk", speech.ProviderOpenJTalk).
-			WithDescription("超軽量・10 声種（既定）").
+			WithDescription("超軽量・10 声種").
 			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSOpenJTalk, "🌊")).
 			WithDefault(current == speech.ProviderOpenJTalk),
 		discord.NewStringSelectMenuOption("Chibi-TTS", speech.ProviderChibi).
 			WithDescription("軽量ニューラル・ミオ / ヤマト").
 			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSChibi, "✨")).
 			WithDefault(current == speech.ProviderChibi),
-		discord.NewStringSelectMenuOption("VOICEVOX", speech.ProviderVoicevox).
-			WithDescription("多話者・高表現力（オンデマンド起動）").
-			WithEmoji(emojis.ComponentEmoji(appemoji.EmojiTTSVoicevox, "🗣️")).
-			WithDefault(current == speech.ProviderVoicevox),
 	}
 }
 

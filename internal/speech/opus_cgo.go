@@ -33,11 +33,110 @@ static inline int reset_opus_encoder(OpusEncoder *enc) {
 	return opus_encoder_ctl(enc, OPUS_RESET_STATE);
 }
 
+static inline int reset_opus_decoder(OpusDecoder *dec) {
+	return opus_decoder_ctl(dec, OPUS_RESET_STATE);
+}
+
 static inline void write_le32(unsigned char *dst, uint32_t v) {
 	dst[0] = (unsigned char)(v & 0xffu);
 	dst[1] = (unsigned char)((v >> 8) & 0xffu);
 	dst[2] = (unsigned char)((v >> 16) & 0xffu);
 	dst[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static inline uint32_t read_le32(const unsigned char *src) {
+	return (uint32_t)src[0] |
+		((uint32_t)src[1] << 8) |
+		((uint32_t)src[2] << 16) |
+		((uint32_t)src[3] << 24);
+}
+
+static inline opus_int16 scale_sample_q15(opus_int16 sample, int64_t scale_q15) {
+	int64_t prod = (int64_t)sample * scale_q15;
+	if (prod >= 0) {
+		prod = (prod + 16384) >> 15;
+	} else {
+		prod = -((-prod + 16384) >> 15);
+	}
+	if (prod > 32767) {
+		return 32767;
+	}
+	if (prod < -32768) {
+		return -32768;
+	}
+	return (opus_int16)prod;
+}
+
+static inline int rescale_opus_24k_mono_batch(
+	OpusDecoder *dec,
+	OpusEncoder *enc,
+	const unsigned char *in_buf,
+	size_t in_len,
+	int64_t scale_q15,
+	unsigned char *out_buf,
+	size_t out_cap,
+	size_t *out_written
+) {
+	const int frame_samples = 480; // 20ms at 24kHz
+	const int max_decode_samples = 2880; // 120ms max Opus packet at 24kHz
+	const size_t max_pkt = 4000;
+	opus_int16 dec_pcm[2880];
+	opus_int16 enc_frame[480];
+	int acc = 0;
+	size_t in_pos = 0;
+	size_t out_pos = 0;
+
+	while (in_pos < in_len) {
+		if (in_pos + 4 > in_len) {
+			return -1001;
+		}
+		uint32_t pkt_len = read_le32(in_buf + in_pos);
+		in_pos += 4;
+		if (pkt_len == 0 || pkt_len > max_pkt || in_pos + pkt_len > in_len) {
+			return -1002;
+		}
+		int n_dec = opus_decode(dec, in_buf + in_pos, (opus_int32)pkt_len, dec_pcm, max_decode_samples, 0);
+		if (n_dec < 0) {
+			return n_dec;
+		}
+		in_pos += pkt_len;
+
+		for (int i = 0; i < n_dec; i++) {
+			if (scale_q15 <= 0) {
+				enc_frame[acc++] = 0;
+			} else {
+				enc_frame[acc++] = scale_sample_q15(dec_pcm[i], scale_q15);
+			}
+			if (acc == frame_samples) {
+				if (out_pos + 4 + max_pkt > out_cap) {
+					return -1003;
+				}
+				opus_int32 n_enc = opus_encode(enc, enc_frame, frame_samples, out_buf + out_pos + 4, (opus_int32)max_pkt);
+				if (n_enc < 0) {
+					return (int)n_enc;
+				}
+				write_le32(out_buf + out_pos, (uint32_t)n_enc);
+				out_pos += 4 + (size_t)n_enc;
+				acc = 0;
+			}
+		}
+	}
+
+	if (acc > 0) {
+		memset(enc_frame + acc, 0, (size_t)(frame_samples - acc) * sizeof(opus_int16));
+		if (out_pos + 4 + max_pkt > out_cap) {
+			return -1003;
+		}
+		opus_int32 n_enc = opus_encode(enc, enc_frame, frame_samples, out_buf + out_pos + 4, (opus_int32)max_pkt);
+		if (n_enc < 0) {
+			return (int)n_enc;
+		}
+		write_le32(out_buf + out_pos, (uint32_t)n_enc);
+		out_pos += 4 + (size_t)n_enc;
+	}
+
+	*out_written = out_pos;
+	return 0;
 }
 
 static inline int encode_f32_24k_mono_batch(
@@ -170,9 +269,9 @@ const (
 	opusStereoChannels         = 2
 	opusMonoChannels           = 1
 	maxOpusPacketBytes         = 4000
-	defaultOpusBitrate         = 64000
-	defaultOpusBitrate24kMono  = 48000
-	defaultOpusComplexity      = 5
+	defaultOpusBitrate         = 24000
+	defaultOpusBitrate24kMono  = 24000
+	defaultOpusComplexity      = 3
 	opusSignalVoice            = int(C.OPUS_SIGNAL_VOICE)
 	opusMaxBatchFrames         = 100 // 2s max per CGO call
 	opusEncoderPoolCap         = 4
@@ -208,14 +307,16 @@ type cgoOpusEncoder struct {
 	monoPool    chan *C.OpusEncoder
 	stereoPool  chan *C.OpusEncoder
 	mono24kPool chan *C.OpusEncoder
+	dec24kPool  chan *C.OpusDecoder
 }
 
-// NewOpusEncoder creates an in-process pooled libopus encoder via CGO.
+// NewOpusEncoder creates an in-process pooled libopus encoder/rescaler via CGO.
 func NewOpusEncoder() OpusEncoder {
 	return &cgoOpusEncoder{
 		monoPool:    make(chan *C.OpusEncoder, opusEncoderPoolCap),
 		stereoPool:  make(chan *C.OpusEncoder, opusEncoderPoolCap),
 		mono24kPool: make(chan *C.OpusEncoder, opusEncoderPoolCap),
+		dec24kPool:  make(chan *C.OpusDecoder, opusEncoderPoolCap),
 	}
 }
 
@@ -287,7 +388,51 @@ func (e *cgoOpusEncoder) release(sampleRate, channels int, enc *C.OpusEncoder) {
 	C.opus_encoder_destroy(enc)
 }
 
-// Close destroys all pooled libopus encoder instances.
+func (e *cgoOpusEncoder) acquireDecoder24kMono() (*C.OpusDecoder, error) {
+	e.mu.RLock()
+	closed := e.closed
+	var dec *C.OpusDecoder
+	if !closed {
+		select {
+		case dec = <-e.dec24kPool:
+		default:
+		}
+	}
+	e.mu.RUnlock()
+
+	if dec != nil {
+		if ctl := C.reset_opus_decoder(dec); ctl == C.OPUS_OK {
+			return dec, nil
+		}
+		C.opus_decoder_destroy(dec)
+	}
+
+	var errCode C.int
+	dec = C.opus_decoder_create(C.opus_int32(chibiOpusSampleRate), C.int(opusMonoChannels), &errCode)
+	if errCode != C.OPUS_OK || dec == nil {
+		return nil, fmt.Errorf("opus_decoder_create failed: code %d", int(errCode))
+	}
+	return dec, nil
+}
+
+func (e *cgoOpusEncoder) releaseDecoder24kMono(dec *C.OpusDecoder) {
+	if dec == nil {
+		return
+	}
+	e.mu.RLock()
+	if !e.closed {
+		select {
+		case e.dec24kPool <- dec:
+			e.mu.RUnlock()
+			return
+		default:
+		}
+	}
+	e.mu.RUnlock()
+	C.opus_decoder_destroy(dec)
+}
+
+// Close destroys all pooled libopus encoder and decoder instances.
 func (e *cgoOpusEncoder) Close() error {
 	e.mu.Lock()
 	e.closed = true
@@ -303,7 +448,14 @@ func (e *cgoOpusEncoder) Close() error {
 		}
 	nextPool:
 	}
-	return nil
+	for {
+		select {
+		case dec := <-e.dec24kPool:
+			C.opus_decoder_destroy(dec)
+		default:
+			return nil
+		}
+	}
 }
 
 func (e *cgoOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
@@ -311,8 +463,72 @@ func (e *cgoOpusEncoder) EncodePCM48kStereo(pcm []byte) ([]byte, error) {
 }
 
 func (e *cgoOpusEncoder) EncodePCM48kMono(pcm []byte) ([]byte, error) {
-	return e.encodePCM48k(pcm, opusMonoChannels, C.OPUS_APPLICATION_AUDIO)
+	return e.encodePCM48k(pcm, opusMonoChannels, C.OPUS_APPLICATION_VOIP)
 }
+
+// RescaleOpus24kMono decodes 4-byte LE length-prefixed 24 kHz mono Opus frames,
+// applies linear gainRatio using Q15 fixed-point scaling, and re-encodes at 24 kbps VOIP.
+func (e *cgoOpusEncoder) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error) {
+	if len(blob) == 0 {
+		return nil, errors.New("opus: empty stream for rescale")
+	}
+	if math.IsNaN(gainRatio) || math.IsInf(gainRatio, 0) || gainRatio < 0 {
+		return nil, fmt.Errorf("opus: invalid gain ratio %v", gainRatio)
+	}
+	if math.Abs(gainRatio-1.0) < 1e-6 {
+		return blob, nil
+	}
+
+	dec, err := e.acquireDecoder24kMono()
+	if err != nil {
+		return nil, err
+	}
+	defer e.releaseDecoder24kMono(dec)
+
+	enc, err := e.acquire(chibiOpusSampleRate, opusMonoChannels, C.OPUS_APPLICATION_VOIP, defaultOpusBitrate24kMono)
+	if err != nil {
+		return nil, err
+	}
+	defer e.release(chibiOpusSampleRate, opusMonoChannels, enc)
+
+	scaleQ15 := int64(math.Round(gainRatio * 32768.0))
+	frames := max(CountLE32OpusFrames(blob), 1)
+	// Conservative initial output buffer (~2x input + headroom for re-encoded 24kbps frames).
+	outCap := max(len(blob)*2+maxOpusPacketBytes+64, frames*200+maxOpusPacketBytes+64)
+	for attempt := 0; attempt < 2; attempt++ {
+		out := make([]byte, outCap)
+		var written C.size_t
+		rc := C.rescale_opus_24k_mono_batch(
+			dec,
+			enc,
+			(*C.uchar)(unsafe.Pointer(&blob[0])),
+			C.size_t(len(blob)),
+			C.int64_t(scaleQ15),
+			(*C.uchar)(unsafe.Pointer(&out[0])),
+			C.size_t(len(out)),
+			&written,
+		)
+		runtime.KeepAlive(blob)
+		runtime.KeepAlive(out)
+		if rc == -1003 && attempt == 0 {
+			// Grow buffer once if decoded packets expanded (e.g. >20ms packets).
+			_ = C.reset_opus_decoder(dec)
+			_ = C.reset_opus_encoder(enc)
+			outCap = frames*(maxOpusPacketBytes+4) + maxOpusPacketBytes + 64
+			continue
+		}
+		if rc != 0 {
+			return nil, fmt.Errorf("opus rescale failed: code %d", int(rc))
+		}
+		if written == 0 {
+			return nil, errors.New("opus rescale produced empty stream")
+		}
+		return out[:int(written)], nil
+	}
+	return nil, errors.New("opus rescale buffer exceeded")
+}
+
+var _ OpusRescaler = (*cgoOpusEncoder)(nil)
 
 func (e *cgoOpusEncoder) encodePCM48k(pcm []byte, channels int, application C.int) ([]byte, error) {
 	if len(pcm) == 0 {
@@ -370,7 +586,7 @@ func (e *cgoOpusEncoder) EncodeFloat32_24kMono(samples []float32, gain float64) 
 		return nil, errors.New("opus: empty float32 buffer")
 	}
 
-	enc, err := e.acquire(chibiOpusSampleRate, opusMonoChannels, C.OPUS_APPLICATION_AUDIO, defaultOpusBitrate24kMono)
+	enc, err := e.acquire(chibiOpusSampleRate, opusMonoChannels, C.OPUS_APPLICATION_VOIP, defaultOpusBitrate24kMono)
 	if err != nil {
 		return nil, err
 	}

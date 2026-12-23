@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -57,6 +58,11 @@ type OpenJTalkProvider struct {
 	logger     *slog.Logger
 	sem        chan struct{}
 	testEnv    []string
+	nowFn      func() time.Time
+
+	activityMu   sync.Mutex
+	inFlight     int
+	lastActivity time.Time
 }
 
 // NewOpenJTalkProvider creates a bounded-concurrency Open JTalk SpeechProvider.
@@ -111,6 +117,7 @@ func NewOpenJTalkProvider(cfg OpenJTalkConfig, logger *slog.Logger) *OpenJTalkPr
 		logger:     l,
 		sem:        make(chan struct{}, conc),
 		testEnv:    append([]string(nil), cfg.testEnv...),
+		nowFn:      time.Now,
 	}
 }
 
@@ -151,7 +158,43 @@ func (p *OpenJTalkProvider) CancelIdleStop() {
 	p.CancelScheduledStop()
 }
 
-var _ IdleManagedProvider = (*OpenJTalkProvider)(nil)
+func (p *OpenJTalkProvider) beginActivity() func() {
+	now := p.nowFn()
+	p.activityMu.Lock()
+	p.inFlight++
+	p.lastActivity = now
+	p.activityMu.Unlock()
+	return func() {
+		doneAt := p.nowFn()
+		p.activityMu.Lock()
+		if p.inFlight > 0 {
+			p.inFlight--
+		}
+		p.lastActivity = doneAt
+		p.activityMu.Unlock()
+	}
+}
+
+// TryEvictIfIdleFor stops ojt-worker only when already running, idle (no in-flight requests),
+// and unused for at least minIdle. Registered as a passive victim in EngineArbiter so Open JTalk
+// never evicts voicevox-go.
+func (p *OpenJTalkProvider) TryEvictIfIdleFor(ctx context.Context, minIdle time.Duration) bool {
+	if p == nil || p.supervisor == nil || !p.supervisor.IsRunning() {
+		return false
+	}
+	p.activityMu.Lock()
+	if p.inFlight > 0 || (minIdle > 0 && !p.lastActivity.IsZero() && p.nowFn().Sub(p.lastActivity) < minIdle) {
+		p.activityMu.Unlock()
+		return false
+	}
+	p.activityMu.Unlock()
+	return p.supervisor.TryStopIfRunning(ctx)
+}
+
+var (
+	_ IdleManagedProvider = (*OpenJTalkProvider)(nil)
+	_ EvictableEngine     = (*OpenJTalkProvider)(nil)
+)
 
 // Name returns ProviderOpenJTalk.
 func (p *OpenJTalkProvider) Name() string {
@@ -161,6 +204,7 @@ func (p *OpenJTalkProvider) Name() string {
 // SynthesizeRaw runs `open_jtalk` safely without a shell, reads 48 kHz mono WAV from stdout,
 // applies calibrated volume scaling, and encodes directly into length-prefixed Opus frames.
 func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	req.Provider = ProviderOpenJTalk
 	norm := NormalizeRequest(req)
 	voice, ok := LookupOpenJTalkVoice(norm.VoiceID)
 	if !ok {
@@ -182,6 +226,9 @@ func (p *OpenJTalkProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequ
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+
+	endActivity := p.beginActivity()
+	defer endActivity()
 
 	if p.supervisor != nil {
 		start := time.Now()

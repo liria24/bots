@@ -13,9 +13,9 @@ func providerRadioLabel(label, current string) discord.LabelComponent {
 		label,
 		discord.NewRadioGroup(
 			"provider",
-			discord.NewRadioGroupOption(speech.ProviderOpenJTalk, "Open JTalk").WithDefault(current == speech.ProviderOpenJTalk || (current != speech.ProviderChibi && current != speech.ProviderVoicevox)),
+			discord.NewRadioGroupOption(speech.ProviderVoicevox, "VOICEVOX").WithDefault(current == speech.ProviderVoicevox || (current != speech.ProviderOpenJTalk && current != speech.ProviderChibi)),
+			discord.NewRadioGroupOption(speech.ProviderOpenJTalk, "Open JTalk").WithDefault(current == speech.ProviderOpenJTalk),
 			discord.NewRadioGroupOption(speech.ProviderChibi, "Chibi-TTS").WithDefault(current == speech.ProviderChibi),
-			discord.NewRadioGroupOption(speech.ProviderVoicevox, "VOICEVOX").WithDefault(current == speech.ProviderVoicevox),
 		).WithRequired(true),
 	)
 }

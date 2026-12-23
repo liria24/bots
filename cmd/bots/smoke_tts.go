@@ -191,6 +191,18 @@ func runSmokeTTS() error {
 		return fmt.Errorf("voicevox synthesize failed: hit=%v len=%d err=%w", vvHit, len(vvBlob), err)
 	}
 
+	// Cross-guild canonical vol100 cache sharing: different volume must hit cache via in-process libopus rescale.
+	vvBlob75, vvHit75, err := ttsBot.Router().Synthesize(ctx, speech.SynthesisRequest{
+		Provider:      speech.ProviderVoicevox,
+		StyleID:       speech.DefaultStyleID,
+		Text:          "ずんだもんです",
+		SpeedScale:    1.0,
+		VolumePercent: 75,
+	})
+	if err != nil || !vvHit75 || len(vvBlob75) == 0 {
+		return fmt.Errorf("voicevox vol75 canonical cache rescale failed: hit=%v len=%d err=%w", vvHit75, len(vvBlob75), err)
+	}
+
 	procs, err := findVoicevoxProcesses()
 	if err != nil {
 		return fmt.Errorf("scan /proc after voicevox: %w", err)

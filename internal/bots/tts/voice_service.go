@@ -64,7 +64,7 @@ func applyGuildProviderSwitch(cfg *store.TTSGuildSettings, targetProvider string
 func (b *Bot) defaultGuildSettings(guildID string) store.TTSGuildSettings {
 	return store.TTSGuildSettings{
 		GuildID:             guildID,
-		DefaultProvider:     speech.ProviderOpenJTalk,
+		DefaultProvider:     speech.DefaultProvider,
 		DefaultVoiceID:      speech.DefaultOpenJTalkVoiceID,
 		AutoAssignOpenJTalk: false,
 		StyleID:             speech.DefaultStyleID,
@@ -82,12 +82,7 @@ func (b *Bot) resolveUserSynthesisRequest(ctx context.Context, guildID, userID s
 	if b.store != nil {
 		loaded, err := b.settingsCache.GetGuildSettings(ctx, b.store, guildID)
 		if err != nil {
-			return speech.NormalizeRequest(speech.SynthesisRequest{
-				Provider:      guildCfg.DefaultProvider,
-				VoiceID:       guildCfg.DefaultVoiceID,
-				SpeedScale:    guildCfg.SpeedScale,
-				VolumePercent: guildCfg.VolumePercent,
-			}), guildCfg, "guild_default", err
+			return b.resolveGuildDefaultRequest(guildCfg), guildCfg, "guild_default", err
 		}
 		guildCfg = loaded
 

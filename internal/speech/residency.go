@@ -13,12 +13,13 @@ import (
 
 const (
 	// DefaultRecentVVMWindow bounds the sliding window of distinct VOICEVOX models counted for MaxSlots.
-	DefaultRecentVVMWindow = 5 * time.Minute
+	DefaultRecentVVMWindow = 2 * time.Minute
 	// DefaultDemoteDelay delays tier/slot demotions to avoid thrashing across brief VC reconnects.
-	DefaultDemoteDelay = 105 * time.Second
+	DefaultDemoteDelay = 45 * time.Second
 	// DefaultParentReserveMB is reserved for the parent Go process when GOMEMLIMIT is unset.
 	DefaultParentReserveMB = 512
 
+	nativeParentHeadroomMB = 128
 	maxTrackedRecentModels = 64
 	minChildBudgetMB       = 128
 	cgroupUnlimitedFloor   = int64(1) << 60
@@ -56,6 +57,7 @@ type VoicevoxPoolPolicy struct {
 	MaxSlots            int     `json:"max_slots"`
 	BaseIdleTTLSeconds  float64 `json:"base_idle_ttl_seconds"`
 	BurstIdleTTLSeconds float64 `json:"burst_idle_ttl_seconds"`
+	MinDwellTTLSeconds  float64 `json:"min_dwell_ttl_seconds,omitempty"`
 	MaxRSSMB            int     `json:"max_rss_mb"`
 	PurgeOnEvict        bool    `json:"purge_on_evict"`
 	FreeOSMemOnIdle     bool    `json:"free_os_mem_on_idle"`
@@ -104,6 +106,8 @@ type ResidencyController struct {
 	recentModels      map[string]time.Time
 	demoteTimer       *time.Timer
 	demoteGen         uint64
+	pruneTimer        *time.Timer
+	pruneGen          uint64
 	applyStarted      bool
 	applyWakeCh       chan struct{}
 	closeCh           chan struct{}
@@ -136,7 +140,7 @@ func NewResidencyController(cfg ResidencyControllerConfig) *ResidencyController 
 	parentReserve := cfg.ParentReserveMB
 	if parentReserve <= 0 {
 		if lim := debug.SetMemoryLimit(-1); lim > 0 && lim < (1<<40) {
-			parentReserve = int(lim / (1024 * 1024))
+			parentReserve = int(lim/(1024*1024)) + nativeParentHeadroomMB
 		}
 		if parentReserve <= 0 {
 			parentReserve = DefaultParentReserveMB
@@ -216,10 +220,11 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierSleep
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           1,
-			MaxSlots:            2,
-			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
-			BurstIdleTTLSeconds: 45,
-			MaxRSSMB:            c.baseMaxRSSMB,
+			MaxSlots:            1,
+			BaseIdleTTLSeconds:  30,
+			BurstIdleTTLSeconds: 20,
+			MinDwellTTLSeconds:  DefaultVoicevoxMinDwellTTL.Seconds(),
+			MaxRSSMB:            min(c.baseMaxRSSMB, 256),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}
@@ -227,33 +232,36 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 		tier = TierEco
 		policy = VoicevoxPoolPolicy{
 			BaseSlots:           1,
-			MaxSlots:            clampInt(recentVVMs, 2, 4),
-			BaseIdleTTLSeconds:  60,
-			BurstIdleTTLSeconds: 45,
-			MaxRSSMB:            max(c.baseMaxRSSMB, 440),
+			MaxSlots:            clampInt(recentVVMs, 2, 3),
+			BaseIdleTTLSeconds:  DefaultVoicevoxBaseIdleTTL.Seconds(),
+			BurstIdleTTLSeconds: DefaultVoicevoxBurstIdleTTL.Seconds(),
+			MinDwellTTLSeconds:  DefaultVoicevoxMinDwellTTL.Seconds(),
+			MaxRSSMB:            max(c.baseMaxRSSMB, 340),
 			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}
 	case activeVCs <= 7:
 		tier = TierWarm
 		policy = VoicevoxPoolPolicy{
-			BaseSlots:           3,
-			MaxSlots:            clampInt(recentVVMs, 4, 10),
-			BaseIdleTTLSeconds:  180,
-			BurstIdleTTLSeconds: 90,
-			MaxRSSMB:            950,
-			PurgeOnEvict:        false,
+			BaseSlots:           2,
+			MaxSlots:            clampInt(recentVVMs, 2, 4),
+			BaseIdleTTLSeconds:  75,
+			BurstIdleTTLSeconds: 45,
+			MinDwellTTLSeconds:  20,
+			MaxRSSMB:            480,
+			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     true,
 		}
 	default:
 		tier = TierScale
 		policy = VoicevoxPoolPolicy{
-			BaseSlots:           8,
-			MaxSlots:            clampInt(recentVVMs, 12, 19),
-			BaseIdleTTLSeconds:  600,
-			BurstIdleTTLSeconds: 180,
-			MaxRSSMB:            1600,
-			PurgeOnEvict:        false,
+			BaseSlots:           2,
+			MaxSlots:            clampInt(recentVVMs, 3, 6),
+			BaseIdleTTLSeconds:  90,
+			BurstIdleTTLSeconds: 50,
+			MinDwellTTLSeconds:  20,
+			MaxRSSMB:            640,
+			PurgeOnEvict:        true,
 			FreeOSMemOnIdle:     false,
 		}
 	}
@@ -276,7 +284,7 @@ func (c *ResidencyController) computePolicyLocked(activeVCs int, recentVVMs int)
 func (c *ResidencyController) pruneRecentLocked(now time.Time) {
 	cutoff := now.Add(-c.recentWindow)
 	for k, ts := range c.recentModels {
-		if ts.Before(cutoff) {
+		if !ts.After(cutoff) {
 			delete(c.recentModels, k)
 		}
 	}
@@ -288,6 +296,60 @@ func (c *ResidencyController) cancelDemoteTimerLocked() {
 		c.demoteTimer.Stop()
 		c.demoteTimer = nil
 	}
+}
+
+func (c *ResidencyController) cancelPruneTimerLocked() {
+	c.pruneGen++
+	if c.pruneTimer != nil {
+		c.pruneTimer.Stop()
+		c.pruneTimer = nil
+	}
+}
+
+func (c *ResidencyController) schedulePruneLocked(now time.Time) {
+	if c.closed || c.activeVCs <= 0 || len(c.recentModels) == 0 {
+		c.cancelPruneTimerLocked()
+		return
+	}
+	var earliest time.Time
+	for _, ts := range c.recentModels {
+		if earliest.IsZero() || ts.Before(earliest) {
+			earliest = ts
+		}
+	}
+	if earliest.IsZero() {
+		return
+	}
+	delay := earliest.Add(c.recentWindow).Sub(now) + time.Millisecond
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	c.cancelPruneTimerLocked()
+	gen := c.pruneGen
+	c.pruneTimer = time.AfterFunc(delay, func() {
+		c.runDeferredPrune(gen)
+	})
+}
+
+func (c *ResidencyController) runDeferredPrune(gen uint64) {
+	c.mu.Lock()
+	if c.closed || c.pruneGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.pruneTimer = nil
+	now := c.nowFn()
+	c.pruneRecentLocked(now)
+	if c.activeVCs > 0 {
+		targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
+		if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
+			c.scheduleDemoteLocked()
+		}
+		if len(c.recentModels) > 0 {
+			c.schedulePruneLocked(now)
+		}
+	}
+	c.mu.Unlock()
 }
 
 func (c *ResidencyController) scheduleDemoteLocked() {
@@ -381,17 +443,23 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 		c.mu.Unlock()
 		return
 	}
+	now := c.nowFn()
 	c.activeVCs = activeVCs
-	c.pruneRecentLocked(c.nowFn())
+	c.pruneRecentLocked(now)
 	targetTier, targetPolicy := c.computePolicyLocked(c.activeVCs, len(c.recentModels))
 
 	if activeVCs == 0 {
 		c.cancelDemoteTimerLocked()
+		c.cancelPruneTimerLocked()
 		c.tier = TierSleep
 		c.hasAppliedPolicy = false
 		c.currentPolicy = targetPolicy
 		c.mu.Unlock()
 		return
+	}
+
+	if len(c.recentModels) > 0 && c.pruneTimer == nil {
+		c.schedulePruneLocked(now)
 	}
 
 	if c.tier == TierSleep || targetTier > c.tier || (targetTier == c.tier && targetPolicy.MaxSlots > c.currentPolicy.MaxSlots) {
@@ -417,7 +485,7 @@ func (c *ResidencyController) OnSessionsChanged(activeVCs int) {
 }
 
 // RecordVoicevoxModel tracks a recently synthesized/prewarmed VOICEVOX model identifier
-// and immediately expands MaxSlots if the sliding 5-minute count crosses the current cap.
+// and immediately expands MaxSlots if the sliding recent-model count crosses the current cap.
 func (c *ResidencyController) RecordVoicevoxModel(modelKey string) {
 	key := strings.TrimSpace(modelKey)
 	if key == "" {
@@ -452,7 +520,10 @@ func (c *ResidencyController) RecordVoicevoxModel(modelKey string) {
 			c.tier = targetTier
 			c.currentPolicy = targetPolicy
 			c.dispatchPolicyAsyncLocked(targetPolicy)
+		} else if targetTier < c.tier || (targetTier == c.tier && targetPolicy.MaxSlots < c.currentPolicy.MaxSlots) {
+			c.scheduleDemoteLocked()
 		}
+		c.schedulePruneLocked(now)
 	}
 	c.mu.Unlock()
 }
@@ -519,6 +590,7 @@ func (c *ResidencyController) Close() {
 		close(c.closeCh)
 	}
 	c.cancelDemoteTimerLocked()
+	c.cancelPruneTimerLocked()
 	c.mu.Unlock()
 	c.wg.Wait()
 }

@@ -42,7 +42,7 @@ export default defineRailway(() => {
             RAILWAY_RUN_UID: "0",
             RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
             DATA_DIR: "/data",
-            GOMEMLIMIT: "512MiB",
+            GOMEMLIMIT: "384MiB",
             PUBLIC_BASE_URL: "https://discord.liria.me",
             OIDC_AUDIENCE: "https://discord.liria.me",
             VRCITEMS_MODE: "active",

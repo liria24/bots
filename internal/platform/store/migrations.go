@@ -276,6 +276,22 @@ var ttsCacheMigrations = []migration{
 			 WHERE id = 1;`,
 		},
 	},
+	{
+		version: 4,
+		stmts: []string{
+			`DROP INDEX IF EXISTS idx_tts_audio_cache_lru;`,
+			`ALTER TABLE tts_cache_meta ADD COLUMN total_entries INTEGER NOT NULL DEFAULT 0;`,
+			`ALTER TABLE tts_cache_meta ADD COLUMN window_entries INTEGER NOT NULL DEFAULT 0;`,
+			`INSERT OR IGNORE INTO tts_cache_meta (id, total_bytes, window_bytes, total_entries, window_entries)
+			 VALUES (1, 0, 0, 0, 0);`,
+			`UPDATE tts_cache_meta
+			 SET total_bytes = COALESCE((SELECT SUM(byte_size) FROM tts_audio_cache), 0),
+			     window_bytes = COALESCE((SELECT SUM(byte_size) FROM tts_audio_cache WHERE segment = 'window'), 0),
+			     total_entries = (SELECT COUNT(*) FROM tts_audio_cache),
+			     window_entries = (SELECT COUNT(*) FROM tts_audio_cache WHERE segment = 'window')
+			 WHERE id = 1;`,
+		},
+	},
 }
 
 func migrateBotsDB(ctx context.Context, writer *sql.DB) error {

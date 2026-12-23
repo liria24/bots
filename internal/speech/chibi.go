@@ -22,7 +22,7 @@ const (
 	DefaultChibiTTSFile         = "chibi-tts-int8.gguf"
 	DefaultChibiYomiFile        = "chibi-yomi-int8.gguf"
 	DefaultChibiWordsFile       = "words.tsv"
-	DefaultChibiIdleTTL         = 2 * time.Minute
+	DefaultChibiIdleTTL         = 30 * time.Second
 	DefaultChibiStopGrace       = 15 * time.Second
 	DefaultSingleEngineCooldown = 20 * time.Second
 	DefaultChibiMaxConc         = 2

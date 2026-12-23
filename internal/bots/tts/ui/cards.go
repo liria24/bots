@@ -509,7 +509,7 @@ func BuildTelemetryCardComponents(snap speech.TelemetryResponse, window string, 
 		budgetNote = fmt.Sprintf("（上限目安 `%dMB`）", res.ChildBudgetMB)
 	}
 	headerSummary := fmt.Sprintf(
-		"Tier: `%s` / アクティブ VC: `%d` / 直近5分モデル: `%d` / 単一エンジン排他: `%s`\n本体プロセス: `%.1fMB`%s\nVOICEVOX ワーカー: %s（上限 `%dMB`）\nOpen JTalk ワーカー: %s",
+		"Tier: `%s` / アクティブ VC: `%d` / 直近2分モデル: `%d` / 単一エンジン排他: `%s`\n本体プロセス: `%.1fMB`%s\nVOICEVOX ワーカー: %s（上限 `%dMB`）\nOpen JTalk ワーカー: %s",
 		res.Tier, res.ActiveVCs, res.RecentVVMs, FormatBoolOnOff(res.SingleEngineActive),
 		snap.Runtime.ParentRSSMB, budgetNote,
 		vvState, res.Policy.MaxRSSMB,

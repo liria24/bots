@@ -68,12 +68,12 @@ This repository and its container image bundle or integrate the following third-
 - Library: `discord/libdave` (`v1.3.0`)
 - License: MIT License (with BoringSSL / OpenSSL third-party terms as published upstream)
 
-## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.5.0-minimal`)
+## VOICEVOX (`ghcr.io/liry24/voicevox-go:0.6.0-minimal`)
 
 - Bundled via multi-stage OCI copy inside the `bots` container image and spawned only on demand as an unprivileged child process (`UID 10001`) over a UNIX domain socket.
 - Bundled artifacts:
   - `/usr/local/bin/voicevox-go`
-  - `/usr/local/lib/libvoicevox_core.so` (`liry24/voicevox_core` `v0.17.1-liry.2`, fork of `0.17.1`)
+  - `/usr/local/lib/libvoicevox_core.so` (`liry24/voicevox_core` `v0.17.1-liry.3`, fork of `0.17.1`)
   - `/usr/local/lib/libvoicevox_onnxruntime.so*` (`voicevox_onnxruntime` `1.23.2`)
   - `/var/lib/voicevox/models/0.vvm` (`voicevox_vvm` `0.17.1`)
   - Runtime packages: `libjemalloc2` (loaded via `LD_PRELOAD` exclusively for the `voicevox-go` child process), `libgomp1`
