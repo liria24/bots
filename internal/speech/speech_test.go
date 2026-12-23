@@ -1031,13 +1031,25 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 		t.Fatalf("expected provider not called on cache hit, got %d calls", len(prov.speeds))
 	}
 
-	// Boosted cache miss -> synthesized at boosted speed AND NOT written to cache.
-	missReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "未キャッシュ", SpeedScale: 1.0, VolumePercent: 100, SpeedBoostMultiplier: 1.30}
+	// Short chunk (<= 20 runes) skips burst boost so reusable short phrases always populate normal cache.
+	shortMissReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "未キャッシュ", SpeedScale: 1.0, VolumePercent: 100, SpeedBoostMultiplier: 1.30}
+	if _, hit, err := router.Synthesize(ctx, shortMissReq); err != nil || hit {
+		t.Fatalf("short miss failed: hit=%v err=%v", hit, err)
+	}
+	if math.Abs(prov.speeds[1]-1.0) > 1e-9 {
+		t.Fatalf("expected short chunk (<=20 runes) to skip boost (1.0), got %v", prov.speeds[1])
+	}
+	if _, hit, err := router.Synthesize(ctx, shortMissReq); err != nil || !hit {
+		t.Fatalf("expected short chunk cached for subsequent burst hit, got hit=%v err=%v", hit, err)
+	}
+
+	// Longer chunk (>= 21 runes) boosted cache miss -> synthesized at boosted speed AND NOT written to cache.
+	missReq := SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", Text: "これは二十一文字以上の長い未キャッシュ文章のテストです", SpeedScale: 1.0, VolumePercent: 100, SpeedBoostMultiplier: 1.30}
 	if _, hit, err := router.Synthesize(ctx, missReq); err != nil || hit {
 		t.Fatalf("boosted miss failed: hit=%v err=%v", hit, err)
 	}
-	if math.Abs(prov.speeds[1]-1.30) > 1e-9 {
-		t.Fatalf("expected boosted speed 1.30, got %v", prov.speeds[1])
+	if math.Abs(prov.speeds[2]-1.30) > 1e-9 {
+		t.Fatalf("expected boosted speed 1.30 for >=21 rune chunk, got %v", prov.speeds[2])
 	}
 	normalKey, _ := CacheKeyV3(missReq)
 	if cached, err := st.GetAudioCache(ctx, normalKey, time.Now()); err != nil || cached != nil {
@@ -1045,7 +1057,7 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 	}
 
 	// Multi-chunk message evaluated once per message in runSessionWorker:
-	// with 4 remaining messages queued behind it, every chunk receives 1.30x (clamped at 2.00).
+	// with 4 remaining messages queued behind it, every >=21-rune chunk receives 1.30x (clamped at 2.00).
 	rec := &recordingProvider{name: ProviderOpenJTalk, done: make(chan struct{}), target: 2}
 	r2 := NewRouter(st, nil, nil, rec)
 	defer r2.Shutdown(ctx)
@@ -1059,7 +1071,7 @@ func TestBurstSpeedBoostPerMessageAndCacheBehavior(t *testing.T) {
 	}
 	_ = sess.queue.Push(UtteranceTask{
 		Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal", SpeedScale: 1.0, VolumePercent: 100},
-		Chunks:  []string{"チャンク1", "チャンク2"},
+		Chunks:  []string{"これは一つ目の長いテストチャンク文章になりますよ", "これは二つ目の長いテストチャンク文章になりますよ"},
 	})
 	for i := 0; i < 4; i++ {
 		_ = sess.queue.Push(UtteranceTask{
@@ -2686,5 +2698,442 @@ func TestPipelineVoiceServerUpdateMigrationAndAllClosedTOCTOU(t *testing.T) {
 	<-ready3
 	if after := func() int { mu.Lock(); defer mu.Unlock(); return len(conns) }(); after <= beforeConns {
 		t.Fatalf("expected same-VC Join with closed stream to open a fresh conn (%d -> %d)", beforeConns, after)
+	}
+}
+
+type blockingRawProvider struct {
+	name      string
+	calls     atomic.Int32
+	started   chan SynthesisRequest
+	release   chan struct{}
+	canceled  chan struct{}
+	blob      []byte
+	mu        sync.Mutex
+	seenReqs  []SynthesisRequest
+	closeOnce sync.Once
+}
+
+func (p *blockingRawProvider) Name() string { return p.name }
+func (p *blockingRawProvider) SynthesizeRaw(ctx context.Context, req SynthesisRequest) ([]byte, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.seenReqs = append(p.seenReqs, req)
+	p.mu.Unlock()
+	if p.started != nil {
+		select {
+		case p.started <- req:
+		default:
+		}
+	}
+	if p.release != nil {
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			if p.canceled != nil {
+				p.closeOnce.Do(func() { close(p.canceled) })
+			}
+			return nil, ctx.Err()
+		}
+	}
+	if p.blob != nil {
+		return p.blob, nil
+	}
+	return makeDummyOpusLE32(2), nil
+}
+
+type mockOpusRescaler struct {
+	mu     sync.Mutex
+	ratios []float64
+	err    error
+}
+
+func (m *mockOpusRescaler) RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error) {
+	m.mu.Lock()
+	m.ratios = append(m.ratios, gainRatio)
+	m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
+	}
+	// Encode gain marker cleanly inside a valid 1-frame LE32 Opus blob so callers can distinguish rescaled outputs.
+	marker := byte(math.Round(gainRatio * 100))
+	frame := []byte{0xF8, marker, 0xFE}
+	var out bytes.Buffer
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(frame)))
+	out.Write(hdr[:])
+	out.Write(frame)
+	return out.Bytes(), nil
+}
+
+func TestRouterSingleflightCoalescingCancelAndTelemetry(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	tel := NewTelemetryCollector(TelemetryCollectorConfig{Store: st})
+	prov := &blockingRawProvider{
+		name:    ProviderVoicevox,
+		started: make(chan SynthesisRequest, 4),
+		release: make(chan struct{}),
+		blob:    makeDummyOpusLE32(2),
+	}
+	router := NewRouter(st, nil, []RouterOption{WithRouterTelemetry(tel)}, prov)
+	defer router.Shutdown(ctx)
+
+	req := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "同時リクエストテスト", SpeedScale: 1.0, VolumePercent: 100}
+
+	type res struct {
+		blob []byte
+		hit  bool
+		err  error
+	}
+	ch1 := make(chan res, 1)
+	ch2 := make(chan res, 1)
+	go func() {
+		b, h, e := router.Synthesize(ctx, req)
+		ch1 <- res{b, h, e}
+	}()
+	<-prov.started
+	go func() {
+		b, h, e := router.Synthesize(ctx, req)
+		ch2 <- res{b, h, e}
+	}()
+	// Give follower a moment to attach to the in-flight entry.
+	time.Sleep(30 * time.Millisecond)
+	close(prov.release)
+
+	r1, r2 := <-ch1, <-ch2
+	if r1.err != nil || r2.err != nil {
+		t.Fatalf("coalesced calls failed: r1=%v r2=%v", r1.err, r2.err)
+	}
+	if prov.calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 backend synthesis call, got %d", prov.calls.Load())
+	}
+	if r1.hit == r2.hit {
+		t.Fatalf("expected exactly one leader (hit=false) and one follower (hit=true), got r1=%v r2=%v", r1.hit, r2.hit)
+	}
+	telResp, err := tel.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("tel.Snapshot: %v", err)
+	}
+	snap := telResp.CurrentWindow.Providers[ProviderVoicevox]
+	if snap.Requests != 2 || snap.CacheHits != 1 {
+		t.Fatalf("unexpected telemetry after coalesced flight: %+v", snap)
+	}
+
+	// Waiter-refcounted cancellation: canceling 1 of 2 waiters keeps flight alive; canceling all cancels backend.
+	provCancel := &blockingRawProvider{
+		name:     ProviderVoicevox,
+		started:  make(chan SynthesisRequest, 4),
+		release:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
+	rCancel := NewRouter(nil, nil, nil, provCancel)
+	defer rCancel.Shutdown(ctx)
+
+	reqC := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "キャンセル検証", SpeedScale: 1.0, VolumePercent: 100}
+	ctxA, cancelA := context.WithCancel(ctx)
+	ctxB, cancelB := context.WithCancel(ctx)
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+	go func() { _, _, e := rCancel.Synthesize(ctxA, reqC); errA <- e }()
+	<-provCancel.started
+	go func() { _, _, e := rCancel.Synthesize(ctxB, reqC); errB <- e }()
+	time.Sleep(25 * time.Millisecond)
+
+	cancelA()
+	if e := <-errA; !errors.Is(e, context.Canceled) {
+		t.Fatalf("expected waiter A canceled, got %v", e)
+	}
+	select {
+	case <-provCancel.canceled:
+		t.Fatal("backend flight must NOT cancel while waiter B is still attached")
+	case <-time.After(30 * time.Millisecond):
+	}
+	cancelB()
+	if e := <-errB; !errors.Is(e, context.Canceled) {
+		t.Fatalf("expected waiter B canceled, got %v", e)
+	}
+	select {
+	case <-provCancel.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected backend flight canceled promptly when all waiters left")
+	}
+}
+
+func TestRouterCacheAdmissionAndCanonicalVol100Rescale(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close(ctx)
+
+	rescaler := &mockOpusRescaler{}
+	prov := &blockingRawProvider{
+		name:    ProviderVoicevox,
+		started: make(chan SynthesisRequest, 4),
+		release: make(chan struct{}),
+	}
+	router := NewRouter(st, nil, []RouterOption{WithRouterOpusRescaler(rescaler), WithSyncCacheWrites()}, prov)
+	defer router.Shutdown(ctx)
+
+	// 1. Concurrent misses at VolumePercent=80 and VolumePercent=120 coalesce into ONE vol100 VOICEVOX synthesis!
+	req80 := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おつかれ", SpeedScale: 1.0, VolumePercent: 80}
+	req120 := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おつかれ", SpeedScale: 1.0, VolumePercent: 120}
+
+	type res struct {
+		blob []byte
+		hit  bool
+		err  error
+	}
+	c80 := make(chan res, 1)
+	c120 := make(chan res, 1)
+	go func() { b, h, e := router.Synthesize(ctx, req80); c80 <- res{b, h, e} }()
+	firstReq := <-prov.started
+	if firstReq.VolumePercent != DefaultVolumePercent {
+		t.Fatalf("expected canonical vol100 sent to VOICEVOX, got vol=%d", firstReq.VolumePercent)
+	}
+	go func() { b, h, e := router.Synthesize(ctx, req120); c120 <- res{b, h, e} }()
+	time.Sleep(25 * time.Millisecond)
+	close(prov.release)
+
+	r80, r120 := <-c80, <-c120
+	if r80.err != nil || r120.err != nil {
+		t.Fatalf("cross-volume coalesced synth failed: r80=%v r120=%v", r80.err, r120.err)
+	}
+	if prov.calls.Load() != 1 {
+		t.Fatalf("expected 1 canonical VOICEVOX call across vol80 & vol120 guilds, got %d", prov.calls.Load())
+	}
+	if bytes.Equal(r80.blob, r120.blob) {
+		t.Fatal("expected vol80 and vol120 guilds to receive distinct rescaled blobs")
+	}
+
+	// 2. Subsequent guild at VolumePercent=75 hits canonical vol100 cache with 0 backend calls!
+	req75 := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "おつかれ", SpeedScale: 1.0, VolumePercent: 75}
+	b75, hit75, err := router.Synthesize(ctx, req75)
+	if err != nil || !hit75 || len(b75) == 0 || prov.calls.Load() != 1 {
+		t.Fatalf("expected vol75 cache hit via vol100 rescale: hit=%v calls=%d err=%v", hit75, prov.calls.Load(), err)
+	}
+
+	// 3. Long one-off chunk (> 55 runes) skips SQLite cache admission.
+	prov2 := &blockingRawProvider{name: ProviderVoicevox}
+	router2 := NewRouter(st, nil, []RouterOption{WithSyncCacheWrites()}, prov2)
+	defer router2.Shutdown(ctx)
+
+	longText := strings.Repeat("あ", maxCacheableChunkRunes+5)
+	longReq := SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: longText, SpeedScale: 1.0, VolumePercent: 100}
+	if _, hit, err := router2.Synthesize(ctx, longReq); err != nil || hit {
+		t.Fatalf("long chunk synth failed: hit=%v err=%v", hit, err)
+	}
+	longKey, _ := CacheKeyV3(longReq)
+	if cached, err := st.GetAudioCache(ctx, longKey, time.Now()); err != nil || cached != nil {
+		t.Fatalf("expected >%d-rune chunk NOT admitted to cache, got entry=%+v err=%v", maxCacheableChunkRunes, cached, err)
+	}
+}
+
+func TestChunkerPostDictRepetitionCapDuplicatePlaceholderAndSymbolSkip(t *testing.T) {
+	if DefaultMaxMessageChunks != 3 {
+		t.Fatalf("expected DefaultMaxMessageChunks=3, got %d", DefaultMaxMessageChunks)
+	}
+
+	// Adjacent duplicate placeholders collapse into a single spoken token.
+	if got := SanitizeDiscordText("https://a.example https://b.example https://c.example"); got != "URL省略" {
+		t.Fatalf("expected duplicate URLs collapsed to single URL省略, got %q", got)
+	}
+	if got := SanitizeDiscordText("```\na\n``` ```\nb\n```"); got != "コード省略" {
+		t.Fatalf("expected duplicate code blocks collapsed to single コード省略, got %q", got)
+	}
+	if got := SanitizeDiscordText("||secret1|| ||secret2||"); got != "伏せ字" {
+		t.Fatalf("expected duplicate spoilers collapsed to single 伏せ字, got %q", got)
+	}
+
+	// Digits are never capped; non-digit runs >= 5 cap to 4; regex dict runs BEFORE capping.
+	rules := []DictRule{
+		{Pattern: `w{5,}`, Reading: "だいそうげん", IsRegex: true},
+	}
+	chunks := ChunkTextWithDictionary("100000円 あああああああ wwwwww", DefaultMaxChunkRunes, rules)
+	if len(chunks) != 1 || chunks[0] != "100000円 ああああ だいそうげん" {
+		t.Fatalf("unexpected post-dict normalized chunk: %+v", chunks)
+	}
+
+	// Symbol/punctuation-only chunks are skipped.
+	for _, symOnly := range []string{"...", "???", "！！！", "・・・"} {
+		if got := ChunkTextWithDictionary(symOnly, DefaultMaxChunkRunes, nil); len(got) != 0 {
+			t.Fatalf("expected symbol-only %q skipped, got %+v", symOnly, got)
+		}
+	}
+}
+
+func TestPipelineJustInTimePrefetchSkipsNextChunkOnEarlySkip(t *testing.T) {
+	ctx := context.Background()
+	longBlob := makeDummyOpusLE32(200) // 200 * 20ms = 4s (> chunkPrefetchLead=2s)
+	var (
+		mu       sync.Mutex
+		calls    []string
+		c1Played = make(chan struct{}, 1)
+	)
+	synth := &sequenceBlockingSynth{
+		onSynth: func(_ context.Context, req SynthesisRequest) ([]byte, bool, error) {
+			mu.Lock()
+			calls = append(calls, req.Text)
+			mu.Unlock()
+			if req.Text == "long1" {
+				select {
+				case c1Played <- struct{}{}:
+				default:
+				}
+				return longBlob, false, nil
+			}
+			return makeDummyOpusLE32(2), false, nil
+		},
+	}
+	p := NewPipeline(synth, nil)
+	p.silenceFn = func() time.Duration { return 0 }
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+	sess := &guildSession{
+		guildID:        950,
+		voiceChannelID: 951,
+		textChannelID:  952,
+		queue:          NewGuildQueue(MaxGuildQueueSize),
+		ctx:            sessCtx,
+		cancel:         sessCancel,
+		stream:         newSessionOpusProvider(),
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.playOne(ctx, sess, UtteranceTask{
+			Request: SynthesisRequest{Provider: ProviderOpenJTalk, VoiceID: "mei_normal"},
+			Chunks:  []string{"long1", "c2"},
+		})
+	}()
+	<-c1Played
+	// Skip 60ms into the 4s chunk (well before the 2s JiT prefetch timer fires).
+	time.Sleep(60 * time.Millisecond)
+	sess.skipGen.Add(1)
+	sess.stream.SkipCurrent()
+	sess.mu.Lock()
+	cancel := sess.synthCancel
+	sess.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for playOne after early skip")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls[0] != "long1" {
+		t.Fatalf("expected JiT prefetch NOT to synthesize c2 on early skip, got calls=%v", calls)
+	}
+}
+
+func TestVoicevoxPrewarmModelIDExtractionAndConcurrencyBound(t *testing.T) {
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		ttsHits     atomic.Int32
+	)
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`"0.17.1"`))
+		case "/v1/prewarm":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"results":[{"style_id":3,"model_id":"0.vvm","status":"loaded"}]}`))
+		case "/v1/tts":
+			ttsHits.Add(1)
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			entered <- struct{}{}
+			<-release
+			w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
+			_, _ = w.Write(makeDummyOpusLE32(1))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var (
+		modelsMu sync.Mutex
+		models   []string
+	)
+	gate := NewWakeupGate(srv.URL, nil)
+	vv := NewVoicevoxClient(srv.URL, gate, nil, nil,
+		WithVoicevoxMaxConcurrency(2),
+		WithVoicevoxOnModelUsed(func(modelID string) {
+			modelsMu.Lock()
+			models = append(models, modelID)
+			modelsMu.Unlock()
+		}),
+	)
+
+	// 1. Prewarm extracts actual results[].model_id ("0.vvm") rather than style:3 / speaker UUID.
+	if err := vv.Prewarm(context.Background(), []int{3}, true); err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	modelsMu.Lock()
+	if len(models) != 1 || models[0] != "0.vvm" {
+		modelsMu.Unlock()
+		t.Fatalf("expected onModelUsed([\"0.vvm\"]), got %v", models)
+	}
+	modelsMu.Unlock()
+
+	// 2. MaxConcurrency=2 caps concurrent /v1/tts requests at 2; canceled waiter aborts cleanly without hitting /v1/tts.
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Go(func() {
+			_, err := vv.SynthesizeRaw(context.Background(), SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "並行テスト"})
+			errs <- err
+		})
+	}
+	<-entered
+	<-entered
+	time.Sleep(30 * time.Millisecond)
+	if got := inFlight.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 in-flight /v1/tts calls under MaxConcurrency=2, got %d", got)
+	}
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := vv.SynthesizeRaw(cancelCtx, SynthesisRequest{Provider: ProviderVoicevox, StyleID: 3, Text: "タイムアウト待ち"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected queued caller context deadline exceeded, got %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("SynthesizeRaw failed: %v", e)
+		}
+	}
+	if maxInFlight.Load() != 2 {
+		t.Fatalf("expected maxInFlight == 2, got %d", maxInFlight.Load())
+	}
+	if ttsHits.Load() != 3 {
+		t.Fatalf("expected 3 /v1/tts hits (canceled waiter skipped), got %d", ttsHits.Load())
 	}
 }

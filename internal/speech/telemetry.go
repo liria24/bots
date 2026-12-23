@@ -380,7 +380,7 @@ func (c *TelemetryCollector) countersFor(provider string) *providerCounters {
 	if pc, ok := c.providers[key]; ok {
 		return pc
 	}
-	return c.providers[ProviderOpenJTalk]
+	return c.providers[DefaultProvider]
 }
 
 // ObserveActiveVCs updates current and window-peak active VC counts.
@@ -584,7 +584,7 @@ func (c *TelemetryCollector) FlushWindow(ctx context.Context) error {
 		rows = append(rows, store.TTSTelemetryRollupRow{
 			WindowStart:       oldStart,
 			WindowSeconds:     windowSec,
-			Provider:          ProviderOpenJTalk,
+			Provider:          DefaultProvider,
 			PeakActiveVCs:     peakActive,
 			PeakParentRSSMB:   peakParent,
 			PeakVoicevoxRSSMB: peakVV,

@@ -34,19 +34,21 @@ const (
 
 // VoicevoxConfig configures embedded or remote voicevox-go integration.
 type VoicevoxConfig struct {
-	Mode         string
-	URL          string
-	APIKey       string
-	Bin          string
-	UnixSocket   string
-	ModelsDir    string
-	VVMTier      string
-	VVMTierSet   bool
-	LazyCacheDir string
-	VVMBaseURL   string
-	MaxRSSMB     int
-	IdleTTL      time.Duration
-	StopGrace    time.Duration
+	Mode           string
+	URL            string
+	APIKey         string
+	Bin            string
+	UnixSocket     string
+	ModelsDir      string
+	VVMTier        string
+	VVMTierSet     bool
+	LazyCacheDir   string
+	VVMBaseURL     string
+	MaxRSSMB       int
+	Threads        int
+	MaxConcurrency int
+	IdleTTL        time.Duration
+	StopGrace      time.Duration
 }
 
 // OpenJTalkConfig configures the local Open JTalk worker integration.
@@ -174,6 +176,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		speech.WithSpeakerCatalog(catalog),
 		speech.WithPrewarmTracker(prewarm),
 		speech.WithVoicevoxOnModelUsed(residency.RecordVoicevoxModel),
+		speech.WithVoicevoxMaxConcurrency(cfg.Voicevox.MaxConcurrency),
 	}
 	if cfg.Residency.SingleEngineMode {
 		vvOpts = append(vvOpts, speech.WithVoicevoxBeforeLoad(func(ctx context.Context) {
@@ -190,6 +193,7 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 			VVMTierSet:      cfg.Voicevox.VVMTierSet,
 			LazyCacheDir:    cfg.Voicevox.LazyCacheDir,
 			MaxRSSMB:        cfg.Voicevox.MaxRSSMB,
+			Threads:         cfg.Voicevox.Threads,
 			VVMBaseURL:      cfg.Voicevox.VVMBaseURL,
 			IdleTTL:         cfg.Voicevox.IdleTTL,
 			StopGrace:       cfg.Voicevox.StopGrace,
@@ -234,7 +238,8 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		}
 	}
 	chibi = speech.NewChibiProvider(chibiCfg, l)
-	arbiter.Register(chibi, vv)
+	// Register Open JTalk as a passive eviction victim (ojt never evicts voicevox-go).
+	arbiter.Register(chibi, vv, ojt)
 	var vvMetrics, ojtMetrics speech.ProcessMetricsSource
 	if vvSup != nil {
 		vvMetrics = vvSup
@@ -249,7 +254,11 @@ func NewBot(cfg Config, st *store.Store, az *authz.Authorizer, logger *slog.Logg
 		OpenJTalkMetrics: ojtMetrics,
 		Logger:           l,
 	})
-	router := speech.NewRouter(audioStore, l, []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}, ojt, chibi, vv)
+	routerOpts := []speech.RouterOption{speech.WithRouterTelemetry(telemetry)}
+	if rescaler, ok := sharedEnc.(speech.OpusRescaler); ok {
+		routerOpts = append(routerOpts, speech.WithRouterOpusRescaler(rescaler))
+	}
+	router := speech.NewRouter(audioStore, l, routerOpts, ojt, chibi, vv)
 	dictCache := speech.NewDictCache(configStore, l)
 	pipeline := speech.NewPipeline(router, l)
 
@@ -447,7 +456,6 @@ func (b *Bot) Start(ctx context.Context) error {
 				gateway.IntentGuilds,
 				gateway.IntentGuildVoiceStates,
 				gateway.IntentGuildMessages,
-				gateway.IntentGuildMessageTyping,
 				gateway.IntentMessageContent,
 			),
 			gateway.WithPresenceOpts(
@@ -457,10 +465,12 @@ func (b *Bot) Start(ctx context.Context) error {
 		),
 		bot.WithCacheConfigOpts(
 			cache.WithCaches(
-				cache.FlagGuilds,
 				cache.FlagChannels,
 				cache.FlagVoiceStates,
 			),
+			cache.WithChannelCachePolicy(func(ch discord.GuildChannel) bool {
+				return ch.Type() == discord.ChannelTypeGuildStageVoice
+			}),
 			cache.WithMemberCache(newBotFlagMemberCache()),
 		),
 		bot.WithVoiceManagerConfigOpts(
@@ -479,7 +489,6 @@ func (b *Bot) Start(ctx context.Context) error {
 		bot.WithEventListenerFunc(b.onGuildVoiceStateUpdate),
 		bot.WithEventListenerFunc(b.onVoiceServerUpdate),
 		bot.WithEventListenerFunc(b.onGuildMessageCreate),
-		bot.WithEventListenerFunc(b.onGuildMemberTypingStart),
 	)
 	if err != nil {
 		return fmt.Errorf("tts disgo.New: %w", err)
@@ -758,17 +767,16 @@ func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.
 	if isBot || isSystem || guildID == 0 {
 		return false
 	}
-	content := strings.TrimSpace(rawContent)
-	if shouldIgnoreTTSMessage(content) {
-		return false
-	}
-
 	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
 	if !connected {
 		return false
 	}
-	// Fast-path filter before hitting SQLite.
+	// Fast-path channel filter before string sanitization or SQLite access.
 	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, true) {
+		return false
+	}
+	content := strings.TrimSpace(rawContent)
+	if shouldIgnoreTTSMessage(content) {
 		return false
 	}
 
@@ -810,109 +818,12 @@ func (b *Bot) handleIncomingGuildMessage(guildID, channelID, authorID snowflake.
 	return true
 }
 
-func (b *Bot) onGuildMemberTypingStart(e *events.GuildMemberTypingStart) {
-	if e.GuildID == 0 {
-		return
-	}
-	if e.UserID == e.Client().ID() {
-		return
-	}
-	isBot := e.Member.User.Bot
-	if !isBot && e.Member.User.ID == 0 {
-		if m, ok := e.Client().Caches.Member(e.GuildID, e.UserID); ok && m.User.Bot {
-			isBot = true
-		}
-	}
-	b.handleTypingStart(e.GuildID, e.ChannelID, e.UserID, isBot)
-}
-
-// handleTypingStart enforces the 4 conditions for predictive voicevox-go prewarming:
-//  1. Bot connected to VC in guildID
-//  2. Event channel matches monitored text channel (or TiV when auto_read_text_in_voice enabled)
-//  3. Typing user is a non-bot member currently in that VC
-//  4. Effective voice is voicevox and not warmed/synthesized within the 30s cooldown
-func (b *Bot) handleTypingStart(guildID, channelID, userID snowflake.ID, isBot bool) {
-	if isBot {
-		return
-	}
-	// Condition 1: connected to VC.
-	vcID, monitoredTC, connected := b.pipeline.MonitoredChannels(guildID)
-	if !connected {
-		return
-	}
-	// Fast channel check before DB.
-	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, true) {
-		return
-	}
-	// Condition 3: typing user currently inside that VC.
-	if !b.pipeline.IsMemberInVC(guildID, userID) {
-		return
-	}
-	if !b.claimTypingGate(guildID, userID) {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	req, guildCfg, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String())
-	cancel()
-	if err != nil {
-		b.rollbackTypingGate(guildID, userID)
-		b.logger.Debug("skipping TYPING_START prewarm due to settings lookup error",
-			slog.String("guild_id", guildID.String()),
-			slog.Any("err", err),
-		)
-		return
-	}
-
-	// Condition 2: matches monitored text channel respecting guild auto_read_text_in_voice setting.
-	if !speech.ShouldMonitorChannel(vcID, monitoredTC, channelID, guildCfg.AutoReadTextInVoice) {
-		return
-	}
-	// Condition 4: effective provider is chibi or voicevox and outside 30s cooldown window.
-	if req.Provider == speech.ProviderChibi {
-		go func() {
-			if !b.runChibiPrewarm(guildID) {
-				b.rollbackTypingGate(guildID, userID)
-			}
-		}()
-		return
-	}
-	if req.Provider != speech.ProviderVoicevox {
-		return
-	}
-	lease, ok := b.prewarm.TryAcquirePrewarm(req.StyleID)
-	if !ok {
-		return
-	}
-
-	styleID := req.StyleID
-	go func() {
-		if !b.runTypingPrewarmResult(guildID, styleID, lease) {
-			b.rollbackTypingGate(guildID, userID)
-		}
-	}()
-}
-
-func (b *Bot) claimTypingGate(guildID, userID snowflake.ID) bool {
-	return b.prewarmCoord.claimTypingGate(guildID, userID)
-}
-
-func (b *Bot) rollbackTypingGate(guildID, userID snowflake.ID) {
-	b.prewarmCoord.rollbackTypingGate(guildID, userID)
-}
-
 func (b *Bot) invalidateGuildSettings(guildID string) {
 	b.settingsCache.InvalidateGuild(guildID)
-	if gid, err := snowflake.Parse(guildID); err == nil {
-		b.prewarmCoord.clearGuildTypingGate(gid)
-	}
 }
 
 func (b *Bot) invalidateUserPref(guildID, userID string) {
 	b.settingsCache.InvalidateUser(guildID, userID)
-	if uid, err := snowflake.Parse(userID); err == nil {
-		b.prewarmCoord.clearUserTypingGate(guildID, uid)
-	}
 }
 
 func (b *Bot) cancelGuildPrewarms(guildID snowflake.ID) {
@@ -921,14 +832,6 @@ func (b *Bot) cancelGuildPrewarms(guildID snowflake.ID) {
 
 func (b *Bot) cancelAllPrewarms() {
 	b.prewarmCoord.cancelAllPrewarms()
-}
-
-func (b *Bot) runTypingPrewarm(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) {
-	_ = b.prewarmCoord.runTypingPrewarmResult(guildID, styleID, lease)
-}
-
-func (b *Bot) runTypingPrewarmResult(guildID snowflake.ID, styleID int, lease speech.PrewarmLease) bool {
-	return b.prewarmCoord.runTypingPrewarmResult(guildID, styleID, lease)
 }
 
 func (b *Bot) runChibiPrewarm(guildID snowflake.ID) bool {

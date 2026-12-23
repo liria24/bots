@@ -20,8 +20,11 @@ const (
 	ProviderOpenJTalk = "openjtalk"
 	// ProviderChibi selects the built-in lazy-loaded Chibi-TTS + Chibi-Yomi neural synthesizer.
 	ProviderChibi = "chibi"
-	// ProviderVoicevox selects the external Serverless voicevox-go inference server.
+	// ProviderVoicevox selects the embedded/remote voicevox-go inference server.
 	ProviderVoicevox = "voicevox"
+
+	// DefaultProvider is the default TTS engine for new and unconfigured guilds.
+	DefaultProvider = ProviderVoicevox
 
 	// DefaultStyleID is Zundamon Normal (0.vvm).
 	DefaultStyleID = 3

@@ -19,8 +19,17 @@ import (
 )
 
 const (
-	// DefaultTTSCacheMaxBytes caps /data/tts_cache.db at 128 MiB via Window-LRU + time-decaying LFU.
-	DefaultTTSCacheMaxBytes int64 = 128 * 1024 * 1024
+	// DefaultTTSCacheMaxBytes caps /data/tts_cache.db at 256 MiB via Window-LRU + time-decaying LFU.
+	DefaultTTSCacheMaxBytes int64 = 256 * 1024 * 1024
+
+	// minBurstBoostRunes excludes short reusable phrases (<= 20 runes) from burst speed-boost
+	// so hype/chat bursts still hit and populate normal-speed cache entries.
+	minBurstBoostRunes = 21
+	// maxCacheableChunkRunes skips caching long one-off sentences (> 55 runes) to avoid
+	// SQLite write/WAL/Window churn for ultra-low-repeat utterances.
+	maxCacheableChunkRunes = 55
+	// maxCacheableOpusBytes bounds the largest individual Opus blob admitted to tts_cache.db.
+	maxCacheableOpusBytes = 32 * 1024
 
 	MinSpeedScale = 0.50
 	MaxSpeedScale = 2.00
@@ -43,6 +52,14 @@ const (
 
 // ErrUnknownProvider is returned when a synthesis request specifies an unregistered provider.
 var ErrUnknownProvider = errors.New("speech: unknown TTS provider")
+
+// ErrOpusRescaleUnsupported is returned when in-process libopus rescaling is unavailable.
+var ErrOpusRescaleUnsupported = errors.New("speech: opus rescaling unavailable without CGO/libopus")
+
+// OpusRescaler rescales a 4-byte LE length-prefixed 24 kHz mono Opus stream by linear gainRatio.
+type OpusRescaler interface {
+	RescaleOpus24kMono(blob []byte, gainRatio float64) ([]byte, error)
+}
 
 // SynthesisRequest describes a single chunk synthesis request routed to a SpeechProvider.
 type SynthesisRequest struct {
@@ -165,7 +182,7 @@ func DenormalizePitchFromScale(provider string, normPitch float64) float64 {
 // NormalizeRequest normalizes provider name, text whitespace, voice/style defaults, and acoustic clamps.
 func NormalizeRequest(req SynthesisRequest) SynthesisRequest {
 	out := req
-	out.Provider = cmp.Or(strings.ToLower(strings.TrimSpace(out.Provider)), ProviderOpenJTalk)
+	out.Provider = cmp.Or(strings.ToLower(strings.TrimSpace(out.Provider)), DefaultProvider)
 	out.Text = strings.TrimSpace(out.Text)
 	out.SpeedScale = ClampSpeedScale(out.SpeedScale)
 	out.VolumePercent = NormalizeVolumePercent(out.VolumePercent)
@@ -237,7 +254,10 @@ type Synthesizer interface {
 	Synthesize(ctx context.Context, req SynthesisRequest) (opusBlob []byte, cacheHit bool, err error)
 }
 
-const cacheWriteQueueSize = 16
+const (
+	cacheWriteQueueSize  = 64
+	synthFlightMaxBudget = 2 * time.Minute
+)
 
 type cacheWriteJob struct {
 	entry store.AudioCacheEntry
@@ -249,6 +269,15 @@ type inFlightWrite struct {
 	seq  uint64
 }
 
+type synthFlight struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int
+	done    chan struct{}
+	blob    []byte
+	err     error
+}
+
 // Router dispatches SynthesisRequests to registered SpeechProviders backed by tts_cache.db.
 type Router struct {
 	providers       map[string]SpeechProvider
@@ -257,7 +286,11 @@ type Router struct {
 	logger          *slog.Logger
 	nowFn           func() time.Time
 	telemetry       *TelemetryCollector
+	rescaler        OpusRescaler
 	syncCacheWrites bool
+
+	flightsMu sync.Mutex
+	flights   map[string]*synthFlight
 
 	inFlightMu     sync.RWMutex
 	inFlightWrites map[string]inFlightWrite
@@ -304,6 +337,14 @@ func WithRouterTelemetry(c *TelemetryCollector) RouterOption {
 	}
 }
 
+// WithRouterOpusRescaler enables cross-guild canonical vol100 VOICEVOX cache sharing by rescaling
+// cached 24 kHz mono Opus streams in-process (~1.5 ms) for guilds configured with VolumePercent != 100.
+func WithRouterOpusRescaler(rescaler OpusRescaler) RouterOption {
+	return func(r *Router) {
+		r.rescaler = rescaler
+	}
+}
+
 // NewRouter creates a multi-provider Synthesizer router.
 func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOption, providers ...SpeechProvider) *Router {
 	if logger == nil {
@@ -315,6 +356,7 @@ func NewRouter(st store.AudioCacheStore, logger *slog.Logger, opts []RouterOptio
 		maxCache:  DefaultTTSCacheMaxBytes,
 		logger:    logger.With(slog.String("component", "speech-router")),
 		nowFn:     time.Now,
+		flights:   make(map[string]*synthFlight),
 	}
 	for _, p := range providers {
 		if p != nil {
@@ -374,14 +416,16 @@ func (r *Router) Shutdown(ctx context.Context) {
 	}
 }
 
-// Synthesize resolves cache first (never waking voicevox-go on cache hit), then invokes the
-// target SpeechProvider and persists the resulting Opus frames in tts_cache.db.
+// Synthesize resolves cache first (never waking voicevox-go on cache hit), coalesces concurrent
+// identical misses across guilds via waiter-refcounted singleflight, shares canonical vol100
+// VOICEVOX entries across guilds via fast in-process Opus rescaling, and persists eligible results.
 func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, bool, error) {
 	norm := NormalizeRequest(req)
 	if norm.Text == "" {
 		return nil, false, errors.New("speech: empty synthesis text")
 	}
-	if utf8.RuneCountInString(norm.Text) > HardMaxChunkRunes {
+	runeCount := utf8.RuneCountInString(norm.Text)
+	if runeCount > HardMaxChunkRunes {
 		return nil, false, fmt.Errorf("speech: chunk exceeds hard cap (%d runes)", HardMaxChunkRunes)
 	}
 
@@ -390,78 +434,251 @@ func (r *Router) Synthesize(ctx context.Context, req SynthesisRequest) ([]byte, 
 		return nil, false, fmt.Errorf("%w: %q", ErrUnknownProvider, norm.Provider)
 	}
 
-	cacheKey, textHash := CacheKeyV3(norm)
+	// Only apply burst speed-boost to longer chunks so short high-reuse phrases (<= 20 runes)
+	// always hit and populate the normal-speed cache during active multi-VC chat bursts.
+	boosted := norm.SpeedBoostMultiplier > 1.0 && runeCount >= minBurstBoostRunes
+
+	useCanonicalVol := norm.Provider == ProviderVoicevox && r.rescaler != nil
+	needsRescale := useCanonicalVol && norm.VolumePercent != DefaultVolumePercent
+
+	lookupReq := norm
+	if useCanonicalVol {
+		lookupReq.VolumePercent = DefaultVolumePercent
+	}
+
+	cacheKey, textHash := CacheKeyV3(lookupReq)
 	start := r.nowFn()
 	now := start.UTC()
 
+	if cachedBlob, ok := r.lookupCache(ctx, cacheKey, now); ok {
+		if !needsRescale {
+			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, cachedBlob)
+			return cachedBlob, true, nil
+		}
+		if rescaled, err := r.rescaler.RescaleOpus24kMono(cachedBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent)); err == nil {
+			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, rescaled)
+			return rescaled, true, nil
+		} else if !errors.Is(err, ErrOpusRescaleUnsupported) {
+			r.logger.Warn("failed to rescale cached opus blob; falling back to direct synthesis",
+				slog.Int("volume_percent", norm.VolumePercent),
+				slog.Any("err", err),
+			)
+		}
+		// Fallback when rescaler cannot handle the cached stream: disable canonical volume path for this call.
+		useCanonicalVol = false
+		needsRescale = false
+		lookupReq = norm
+		cacheKey, textHash = CacheKeyV3(norm)
+		if exactBlob, exactOK := r.lookupCache(ctx, cacheKey, now); exactOK {
+			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, exactBlob)
+			return exactBlob, true, nil
+		}
+	}
+
+	var (
+		synthReq     SynthesisRequest
+		flightKey    string
+		shouldCache  bool
+		rescaleAfter bool
+	)
+	if boosted {
+		synthReq = norm
+		synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
+		// Key includes effective speed & volume so boosted misses never collide with normal cache flights.
+		flightKey = fmt.Sprintf("boost|%s|spd%.2f|vol%d", cacheKey, synthReq.SpeedScale, synthReq.VolumePercent)
+		shouldCache = false
+		rescaleAfter = false
+	} else {
+		synthReq = lookupReq
+		flightKey = fmt.Sprintf("norm|%s|spd%.2f|vol%d", cacheKey, synthReq.SpeedScale, synthReq.VolumePercent)
+		shouldCache = r.store != nil && runeCount <= maxCacheableChunkRunes
+		rescaleAfter = needsRescale
+	}
+
+	opusBlob, coalescedHit, err := r.synthesizeCoalesced(ctx, flightKey, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if rescaleAfter {
+		rescaled, rErr := r.rescaler.RescaleOpus24kMono(opusBlob, float64(norm.VolumePercent)/float64(DefaultVolumePercent))
+		if rErr == nil {
+			return rescaled, coalescedHit, nil
+		}
+		if !errors.Is(rErr, ErrOpusRescaleUnsupported) {
+			r.logger.Warn("failed to rescale synthesized opus blob; falling back to direct synthesis",
+				slog.Int("volume_percent", norm.VolumePercent),
+				slog.Any("err", rErr),
+			)
+		}
+		directBlob, dErr := provider.SynthesizeRaw(ctx, norm)
+		if dErr != nil {
+			return nil, false, dErr
+		}
+		return directBlob, false, nil
+	}
+
+	return opusBlob, coalescedHit, nil
+}
+
+func (r *Router) lookupCache(ctx context.Context, cacheKey string, now time.Time) ([]byte, bool) {
 	if r.cacheWriteCh != nil {
 		r.inFlightMu.RLock()
 		pending, ok := r.inFlightWrites[cacheKey]
 		r.inFlightMu.RUnlock()
 		if ok && len(pending.blob) > 0 {
-			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, pending.blob)
-			return pending.blob, true, nil
+			return pending.blob, true
 		}
 	}
-
 	if r.store != nil {
 		if hit, err := r.store.GetAudioCache(ctx, cacheKey, now); err == nil && hit != nil && len(hit.OpusBlob) > 0 {
-			r.telemetry.Record(norm.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, hit.OpusBlob)
-			return hit.OpusBlob, true, nil
+			return hit.OpusBlob, true
 		}
 	}
+	return nil, false
+}
 
-	boosted := norm.SpeedBoostMultiplier > 1.0
-	synthReq := norm
-	if boosted {
-		synthReq.SpeedScale = ClampSpeedScale(norm.SpeedScale * norm.SpeedBoostMultiplier)
-	}
-
-	var sink *SynthesisMetrics
-	synthCtx := ctx
-	if r.telemetry != nil {
-		sink = &SynthesisMetrics{}
-		synthCtx = withMetricsSink(ctx, sink)
-	}
-	opusBlob, err := provider.SynthesizeRaw(synthCtx, synthReq)
-	r.telemetry.Record(norm.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
-	if err != nil {
+func (r *Router) synthesizeCoalesced(
+	ctx context.Context,
+	flightKey string,
+	provider SpeechProvider,
+	synthReq SynthesisRequest,
+	cacheKey string,
+	textHash string,
+	shouldCache bool,
+	start time.Time,
+	now time.Time,
+) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 
-	// Skip caching boosted utterances so normal-speed cache entries are never polluted.
-	if !boosted && r.store != nil && len(opusBlob) > 0 {
-		entry := store.AudioCacheEntry{
-			CacheKey:       cacheKey,
-			Provider:       norm.Provider,
-			VoiceID:        norm.VoiceID,
-			StyleID:        norm.StyleID,
-			SpeedScale:     norm.SpeedScale,
-			TextHash:       textHash,
-			OpusBlob:       opusBlob,
-			ByteSize:       int64(len(opusBlob)),
-			LastAccessedAt: now,
-			CreatedAt:      now,
-			ScoreUpdatedAt: now,
+	r.flightsMu.Lock()
+	f, joined := r.flights[flightKey]
+	if joined {
+		f.waiters++
+	} else {
+		fCtx, fCancel := context.WithTimeout(context.Background(), synthFlightMaxBudget)
+		f = &synthFlight{
+			ctx:     fCtx,
+			cancel:  fCancel,
+			waiters: 1,
+			done:    make(chan struct{}),
 		}
-		if r.syncCacheWrites || r.cacheWriteCh == nil {
-			if err := r.store.PutAudioCache(ctx, entry, r.maxCache); err != nil {
-				r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		r.flights[flightKey] = f
+		go r.runSynthFlight(flightKey, f, provider, synthReq, cacheKey, textHash, shouldCache, start, now)
+	}
+	r.flightsMu.Unlock()
+
+	select {
+	case <-f.done:
+		r.releaseFlightWaiter(flightKey, f)
+		if f.err != nil {
+			if joined {
+				r.telemetry.Record(synthReq.Provider, false, f.err, r.nowFn().Sub(start).Milliseconds(), nil, nil)
 			}
-		} else {
-			r.inFlightMu.Lock()
-			if !r.closed.Load() {
-				r.writeSeq++
-				seq := r.writeSeq
-				select {
-				case r.cacheWriteCh <- cacheWriteJob{entry: entry, seq: seq}:
-					r.inFlightWrites[cacheKey] = inFlightWrite{blob: opusBlob, seq: seq}
-				default:
-					r.logger.Debug("dropping async tts cache write: queue full", slog.String("cache_key", cacheKey[:min(len(cacheKey), 12)]))
-				}
-			}
-			r.inFlightMu.Unlock()
+			return nil, false, f.err
+		}
+		if joined {
+			// Followers reuse the leader's inference without double-counting SynthMsSum or VVMLoads.
+			r.telemetry.Record(synthReq.Provider, true, nil, r.nowFn().Sub(start).Milliseconds(), nil, f.blob)
+			return f.blob, true, nil
+		}
+		return f.blob, false, nil
+	case <-ctx.Done():
+		r.releaseFlightWaiter(flightKey, f)
+		return nil, false, ctx.Err()
+	}
+}
+
+func (r *Router) releaseFlightWaiter(flightKey string, f *synthFlight) {
+	var cancel context.CancelFunc
+	r.flightsMu.Lock()
+	f.waiters--
+	if f.waiters == 0 && r.flights[flightKey] == f {
+		delete(r.flights, flightKey)
+		cancel = f.cancel
+	}
+	r.flightsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *Router) runSynthFlight(
+	flightKey string,
+	f *synthFlight,
+	provider SpeechProvider,
+	synthReq SynthesisRequest,
+	cacheKey string,
+	textHash string,
+	shouldCache bool,
+	start time.Time,
+	now time.Time,
+) {
+	defer f.cancel()
+
+	var sink *SynthesisMetrics
+	synthCtx := f.ctx
+	if r.telemetry != nil {
+		sink = &SynthesisMetrics{}
+		synthCtx = withMetricsSink(f.ctx, sink)
+	}
+	opusBlob, err := provider.SynthesizeRaw(synthCtx, synthReq)
+	r.telemetry.Record(synthReq.Provider, false, err, r.nowFn().Sub(start).Milliseconds(), sink, opusBlob)
+	if err == nil && shouldCache && len(opusBlob) > 0 && len(opusBlob) <= maxCacheableOpusBytes {
+		r.enqueueCacheWrite(f.ctx, synthReq, cacheKey, textHash, opusBlob, now)
+	}
+
+	f.blob = opusBlob
+	f.err = err
+
+	r.flightsMu.Lock()
+	if r.flights[flightKey] == f {
+		delete(r.flights, flightKey)
+	}
+	r.flightsMu.Unlock()
+
+	close(f.done)
+}
+
+func (r *Router) enqueueCacheWrite(
+	ctx context.Context,
+	norm SynthesisRequest,
+	cacheKey string,
+	textHash string,
+	opusBlob []byte,
+	now time.Time,
+) {
+	entry := store.AudioCacheEntry{
+		CacheKey:       cacheKey,
+		Provider:       norm.Provider,
+		VoiceID:        norm.VoiceID,
+		StyleID:        norm.StyleID,
+		SpeedScale:     norm.SpeedScale,
+		TextHash:       textHash,
+		OpusBlob:       opusBlob,
+		ByteSize:       int64(len(opusBlob)),
+		LastAccessedAt: now,
+		CreatedAt:      now,
+		ScoreUpdatedAt: now,
+	}
+	if r.syncCacheWrites || r.cacheWriteCh == nil {
+		if err := r.store.PutAudioCache(ctx, entry, r.maxCache); err != nil {
+			r.logger.Warn("failed to write tts_cache.db", slog.Any("err", err))
+		}
+		return
+	}
+	r.inFlightMu.Lock()
+	if !r.closed.Load() {
+		r.writeSeq++
+		seq := r.writeSeq
+		select {
+		case r.cacheWriteCh <- cacheWriteJob{entry: entry, seq: seq}:
+			r.inFlightWrites[cacheKey] = inFlightWrite{blob: opusBlob, seq: seq}
+		default:
+			r.logger.Debug("dropping async tts cache write: queue full", slog.String("cache_key", cacheKey[:min(len(cacheKey), 12)]))
 		}
 	}
-	return opusBlob, false, nil
+	r.inFlightMu.Unlock()
 }

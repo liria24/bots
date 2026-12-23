@@ -77,9 +77,9 @@ func buildSlashCommands(includeTelemetry bool) []discord.ApplicationCommandCreat
 	maxVolume := speech.MaxVolumePercent
 
 	providerChoices := []discord.ApplicationCommandOptionChoiceString{
+		{Name: "VOICEVOX", Value: speech.ProviderVoicevox},
 		{Name: "Open JTalk", Value: speech.ProviderOpenJTalk},
 		{Name: "Chibi-TTS", Value: speech.ProviderChibi},
-		{Name: "VOICEVOX", Value: speech.ProviderVoicevox},
 	}
 
 	cmds := []discord.ApplicationCommandCreate{
@@ -988,7 +988,7 @@ func (b *Bot) resolveAutocompleteProvider(ctx context.Context, guildID, userID, 
 			}
 		}
 	}
-	return speech.ProviderOpenJTalk
+	return speech.DefaultProvider
 }
 
 func encodeCrossEngineVoiceValue(provider, voiceID string, styleID int) string {

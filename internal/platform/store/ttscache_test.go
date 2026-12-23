@@ -48,8 +48,8 @@ func TestTTSCacheExistenceFilterSkipsReaderOnMiss(t *testing.T) {
 }
 
 func TestTTSCacheMaxEntriesEvictionAndFilterSync(t *testing.T) {
-	if MaxTTSCacheEntries != 32768 {
-		t.Fatalf("expected MaxTTSCacheEntries=32768, got %d", MaxTTSCacheEntries)
+	if MaxTTSCacheEntries != 65536 {
+		t.Fatalf("expected MaxTTSCacheEntries=65536, got %d", MaxTTSCacheEntries)
 	}
 
 	dir := t.TempDir()
@@ -237,16 +237,20 @@ func TestTTSCacheTinyLFULoadsColdMainBeforeEvictingPromotedWindow(t *testing.T) 
 			t.Fatalf("insert raw %s: %v", key, err)
 		}
 		winDelta := 0
+		winCountDelta := 0
 		if seg == AudioCacheSegmentWindow {
 			winDelta = size
+			winCountDelta = 1
 		}
 		if _, err := s.ttsCache.writer.ExecContext(ctx,
-			`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes)
-			 VALUES (1, ?, ?)
+			`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes, total_entries, window_entries)
+			 VALUES (1, ?, ?, 1, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 			   total_bytes = tts_cache_meta.total_bytes + ?,
-			   window_bytes = tts_cache_meta.window_bytes + ?;`,
-			size, winDelta, size, winDelta,
+			   window_bytes = tts_cache_meta.window_bytes + ?,
+			   total_entries = tts_cache_meta.total_entries + 1,
+			   window_entries = tts_cache_meta.window_entries + ?;`,
+			size, winDelta, winCountDelta, size, winDelta, winCountDelta,
 		); err != nil {
 			t.Fatalf("update meta for %s: %v", key, err)
 		}
@@ -289,5 +293,96 @@ func TestTTSCacheTinyLFULoadsColdMainBeforeEvictingPromotedWindow(t *testing.T) 
 	c2, _ := s.GetAudioCache(ctx, coldMainKey2, t0.Add(21*time.Second))
 	if c1 != nil && c2 != nil {
 		t.Fatal("expected cold Main entry to be evicted to admit hotter Window entry")
+	}
+}
+
+func TestTTSCacheMigrationV3ToV4DropsLRUIndexTracksMetaAndHysteresis(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	cachePath := filepath.Join(dir, "tts_cache.db")
+
+	// Seed a v3 tts_cache.db with idx_tts_audio_cache_lru and rows in both window and main.
+	w, err := sql.Open("sqlite", buildSQLiteDSN(cachePath, true))
+	if err != nil {
+		t.Fatalf("open v3 cache writer: %v", err)
+	}
+	if err := applyMigrations(ctx, w, ttsCacheMigrations[:3]); err != nil {
+		_ = w.Close()
+		t.Fatalf("apply v1..v3: %v", err)
+	}
+	t0 := time.Unix(1750000000, 0).UTC().Unix()
+	for i, seg := range []string{AudioCacheSegmentWindow, AudioCacheSegmentWindow, AudioCacheSegmentMain} {
+		k := sha256HexKey(fmt.Sprintf("v3-seed-%d", i))
+		blob := make([]byte, 10+i)
+		if _, err := w.ExecContext(ctx,
+			`INSERT INTO tts_audio_cache
+			 (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size, segment, hit_score, score_updated_at, last_accessed_at, created_at)
+			 VALUES (?, 'voicevox', '', 3, 1.0, ?, ?, ?, ?, 1.0, ?, ?, ?);`,
+			k, k, blob, len(blob), seg, t0, t0+int64(i), t0,
+		); err != nil {
+			_ = w.Close()
+			t.Fatalf("seed v3 row %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close v3 writer: %v", err)
+	}
+
+	// Reopen via Store.Open -> applies migration v4.
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("Open (v3->v4): %v", err)
+	}
+	defer s.Close(ctx)
+
+	var ver int
+	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&ver); err != nil || ver != 4 {
+		t.Fatalf("expected tts_cache schema version 4, got %d err=%v", ver, err)
+	}
+	var idxCount int
+	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_tts_audio_cache_lru';`).Scan(&idxCount); err != nil || idxCount != 0 {
+		t.Fatalf("expected idx_tts_audio_cache_lru dropped by v4, count=%d err=%v", idxCount, err)
+	}
+	var totalBytes, winBytes, totalEntries, winEntries int64
+	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT total_bytes, window_bytes, total_entries, window_entries FROM tts_cache_meta WHERE id=1;`).Scan(&totalBytes, &winBytes, &totalEntries, &winEntries); err != nil {
+		t.Fatalf("read tts_cache_meta: %v", err)
+	}
+	if totalEntries != 3 || winEntries != 2 || totalBytes != 33 || winBytes != 21 {
+		t.Fatalf("unexpected migrated meta: totalBytes=%d winBytes=%d totalEntries=%d winEntries=%d",
+			totalBytes, winBytes, totalEntries, winEntries)
+	}
+
+	var journalLimit int64
+	if err := s.ttsCache.writer.QueryRowContext(ctx, `PRAGMA journal_size_limit;`).Scan(&journalLimit); err != nil {
+		t.Fatalf("PRAGMA journal_size_limit: %v", err)
+	}
+	if journalLimit != 16777216 {
+		t.Fatalf("expected journal_size_limit=16777216, got %d", journalLimit)
+	}
+
+	// Verify 2% low-water eviction hysteresis when maxEntries >= 256.
+	s2 := openTestStore(t)
+	s2.maxTTSCacheEntries = 256
+	base := time.Unix(1750001000, 0).UTC()
+	for i := 0; i < 257; i++ {
+		k := sha256HexKey(fmt.Sprintf("hyst-%d", i))
+		ts := base.Add(time.Duration(i) * time.Second)
+		if err := s2.PutAudioCache(ctx, AudioCacheEntry{
+			CacheKey: k, Provider: "voicevox", StyleID: 3, TextHash: k,
+			OpusBlob: []byte{1, 2, 3, 4}, LastAccessedAt: ts, CreatedAt: ts,
+		}, 128*1024*1024); err != nil {
+			t.Fatalf("PutAudioCache %d: %v", i, err)
+		}
+	}
+	// 256 - 256/50 = 251 target entries after hysteresis trim.
+	var actualCount, metaCount int64
+	if err := s2.TTSCacheReader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tts_audio_cache;`).Scan(&actualCount); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if err := s2.TTSCacheReader().QueryRowContext(ctx, `SELECT total_entries FROM tts_cache_meta WHERE id=1;`).Scan(&metaCount); err != nil {
+		t.Fatalf("read meta total_entries: %v", err)
+	}
+	if actualCount > 251 || actualCount != metaCount {
+		t.Fatalf("expected hysteresis trim to <=251 entries and exact meta sync, actual=%d meta=%d", actualCount, metaCount)
 	}
 }

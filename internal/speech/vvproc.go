@@ -25,11 +25,15 @@ const (
 	DefaultVoicevoxBin            = "/usr/local/bin/voicevox-go"
 	DefaultVoicevoxModelsDir      = "/var/lib/voicevox/models"
 	DefaultVoicevoxVVMTier        = "commercial"
-	DefaultVoicevoxIdleTTL        = 30 * time.Second
-	DefaultVoicevoxBaseIdleTTL    = 45 * time.Second
+	DefaultVoicevoxIdleTTL        = 20 * time.Second
+	DefaultVoicevoxBaseIdleTTL    = 60 * time.Second
+	DefaultVoicevoxBurstIdleTTL   = 40 * time.Second
+	DefaultVoicevoxMinDwellTTL    = 15 * time.Second
 	DefaultVoicevoxStopGrace      = 15 * time.Second
 	DefaultVoicevoxLazyCacheMaxMB = 512
-	DefaultVoicevoxMaxRSSMB       = 384
+	DefaultVoicevoxMaxRSSMB       = 340
+	DefaultVoicevoxThreads        = 1
+	DefaultVoicevoxMaxConcurrency = 2
 	DefaultEmbeddedHTTPTimeout    = 70 * time.Second
 
 	defaultDumpSpeakersMaxBytes = 4 * 1024 * 1024
@@ -46,6 +50,7 @@ type VoicevoxSupervisorConfig struct {
 	LazyCacheDir        string
 	LazyCacheMaxMB      int
 	MaxRSSMB            int
+	Threads             int
 	VVMBaseURL          string
 	IdleTTL             time.Duration
 	StopGrace           time.Duration
@@ -82,6 +87,9 @@ func NewVoicevoxSupervisor(cfg VoicevoxSupervisorConfig, logger *slog.Logger) *V
 	}
 	if cfg.MaxRSSMB <= 0 {
 		cfg.MaxRSSMB = DefaultVoicevoxMaxRSSMB
+	}
+	if cfg.Threads < 1 || cfg.Threads > 4 {
+		cfg.Threads = DefaultVoicevoxThreads
 	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = DefaultVoicevoxIdleTTL
@@ -161,8 +169,19 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 		if !s.cfg.skipJemallocPreload {
 			env = append(env,
 				"LD_PRELOAD=libjemalloc.so.2",
-				"MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2",
+				"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2",
 			)
+		}
+		threads := s.cfg.Threads
+		if threads < 1 || threads > 4 {
+			threads = DefaultVoicevoxThreads
+		}
+		globalThreads := threads
+		if threads == 1 {
+			// Setting global_threads=0 with cpu_num_threads=1 runs ORT intra-op directly on the
+			// calling thread per session, enabling parallel execution across distinct VVMs with
+			// zero background thread-pool overhead.
+			globalThreads = 0
 		}
 		env = append(env,
 			"VV_UNIX_SOCKET="+s.ResolvedSocketPath(),
@@ -172,22 +191,26 @@ func (s *VoicevoxSupervisor) BuildChildEnv(forDumpSpeakers bool) []string {
 			"VV_OPEN_JTALK_DIC_DIR="+s.cfg.OpenJTalkDicDir,
 			"VV_LAZY_CACHE_DIR="+cacheDir,
 			"VV_LAZY_CACHE_MAX_MB="+strconv.Itoa(s.cfg.LazyCacheMaxMB),
-			"VV_CPU_NUM_THREADS=2",
+			"VV_ACQUIRE_WAIT_TIMEOUT=6s",
+			"VV_CPU_NUM_THREADS="+strconv.Itoa(threads),
 			"VV_BASE_SLOTS=1",
 			"VV_MAX_SLOTS=2",
 			"VV_BASE_IDLE_TTL="+DefaultVoicevoxBaseIdleTTL.String(),
-			"VV_BURST_IDLE_TTL=45s",
-			"VV_UNCLAIMED_PREWARM_TTL=30s",
+			"VV_BURST_IDLE_TTL="+DefaultVoicevoxBurstIdleTTL.String(),
+			"VV_MIN_DWELL_TTL="+DefaultVoicevoxMinDwellTTL.String(),
+			"VV_UNCLAIMED_PREWARM_TTL=20s",
 			"VV_MAX_RSS_MB="+strconv.Itoa(s.cfg.MaxRSSMB),
 			"VV_CORE_ORT_ARENA=disabled",
-			"VV_CORE_ARENA_SHRINK=true",
-			"VV_CORE_GLOBAL_THREADS=2",
+			"VV_CORE_GLOBAL_THREADS="+strconv.Itoa(globalThreads),
 			"VV_CORE_TALK_ONLY=true",
 			"VV_CORE_LAZY_JTALK=true",
 			"VV_CORE_PURGE_JTALK_ON_EMPTY=true",
 			"VV_CORE_DECODE_CHUNK_FRAMES=250",
-			"VV_CORE_PURGE_ALLOCATOR=false",
-			"GOMEMLIMIT=128MiB",
+			"VV_CORE_PURGE_ALLOCATOR=true",
+			"VV_CORE_MMAP_VVM=true",
+			"VV_CORE_ORT_MEM_PATTERN=true",
+			"VV_CORE_ORT_FLUSH_TO_ZERO=true",
+			"GOMEMLIMIT=96MiB",
 		)
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.VVMBaseURL), "/"); baseURL != "" {
 			env = append(env, "VV_VVM_BASE_URL="+baseURL)

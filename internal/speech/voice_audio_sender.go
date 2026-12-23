@@ -15,7 +15,7 @@ import (
 
 // NewVoiceAudioSender returns a race-free, reconnect-tolerant voice.AudioSender that:
 //   - initializes its cancel func before Open() and guards Close() with sync.Once
-//   - uses a monotonic 20ms ticker instead of wall-clock sleeps
+//   - uses a monotonic 20ms ticker while speaking and parks at 0 Hz (0 CGO calls) when silent
 //   - matches wrapped io.EOF via errors.Is
 //   - only flips speaking state after SetSpeaking succeeds
 //   - stays alive across transient ErrShardNotReady / ErrGatewayNotConnected / net.ErrClosed
@@ -58,26 +58,66 @@ func (s *resilientAudioSender) Open() {
 }
 
 func (s *resilientAudioSender) run() {
-	ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
-	defer ticker.Stop()
+	wp, wakeable := s.opusProvider.(wakeableOpusProvider)
+	if !wakeable {
+		ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				s.send(nil)
+			}
+		}
+	}
+
 	for {
+		if s.ctx.Err() != nil {
+			return
+		}
+		ticker := time.NewTicker(voice.OpusFrameSizeMs * time.Millisecond)
+		for {
+			if s.send(wp) {
+				ticker.Stop()
+				break
+			}
+			select {
+			case <-s.ctx.Done():
+				ticker.Stop()
+				return
+			case <-ticker.C:
+			}
+		}
+
+		// Park at 0 Hz / 0 CGO calls until the next utterance arrives or the sender closes.
+		// Never drain wakeCh before blocking so a concurrent SetUtterance cannot be lost.
+		if wp.HasUtterance() {
+			continue
+		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
-			s.send()
+		case <-wp.Wake():
 		}
 	}
 }
 
-func (s *resilientAudioSender) send() {
+// send processes one 20ms tick and reports true only when completely idle and safe to park.
+func (s *resilientAudioSender) send(wp wakeableOpusProvider) bool {
 	if s.opusProvider == nil || s.conn == nil {
-		return
+		return false
 	}
+
+	// Fast idle exit before invoking dave.Ready() (which performs 2 CGO transitions into libdave).
+	if wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance() {
+		return true
+	}
+
 	dave := s.conn.DAVE()
 	udp := s.conn.UDP()
 	if dave == nil || udp == nil || !dave.Ready() {
-		return
+		return false
 	}
 
 	var opus []byte
@@ -89,7 +129,7 @@ func (s *resilientAudioSender) send() {
 		opus, err = s.opusProvider.ProvideOpusFrame()
 		if err != nil && !errors.Is(err, io.EOF) {
 			s.logger.Error("error while reading opus frame", slog.Any("err", err))
-			return
+			return false
 		}
 	}
 
@@ -97,21 +137,23 @@ func (s *resilientAudioSender) send() {
 		if s.silentFrames > 0 {
 			if _, err := udp.Write(voice.SilenceAudioFrame); err != nil {
 				s.handleErr(err)
-				return
+				return false
 			}
 			s.silentFrames--
-		} else if s.sentSpeakingStart && !s.sentSpeakingStop {
+			return false
+		}
+		if s.sentSpeakingStart && !s.sentSpeakingStop {
 			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 			err := s.conn.SetSpeaking(ctx, voice.SpeakingFlagNone)
 			cancel()
 			if err != nil {
 				s.handleErr(err)
-				return
+				return false
 			}
 			s.sentSpeakingStop = true
 			s.sentSpeakingStart = false
 		}
-		return
+		return wp != nil && len(s.pendingFrame) == 0 && s.silentFrames == 0 && !s.sentSpeakingStart && !wp.HasUtterance()
 	}
 
 	if !s.sentSpeakingStart {
@@ -122,7 +164,7 @@ func (s *resilientAudioSender) send() {
 			// Retain the frame so brief reconnects do not clip the start of speech.
 			s.pendingFrame = opus
 			s.handleErr(err)
-			return
+			return false
 		}
 		s.sentSpeakingStart = true
 		s.sentSpeakingStop = false
@@ -132,6 +174,7 @@ func (s *resilientAudioSender) send() {
 	if _, err := udp.Write(opus); err != nil {
 		s.handleErr(err)
 	}
+	return false
 }
 
 func (s *resilientAudioSender) handleErr(err error) {

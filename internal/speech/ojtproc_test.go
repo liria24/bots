@@ -193,12 +193,12 @@ func TestOpenJTalkSupervisorEnvAllowlistAndPrivilegeConfig(t *testing.T) {
 	}
 	for _, want := range []string{
 		"LD_PRELOAD=libjemalloc.so.2",
-		"MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2",
+		"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1",
 		"OJT_UNIX_SOCKET=/run/openjtalk/openjtalk.sock",
 		"OJT_UNIX_SOCKET_MODE=0660",
 		"OJT_WATCH_STDIN=true",
-		"OJT_IDLE_EXIT_TTL=45s",
-		"OJT_LRU_VOICES=3",
+		"OJT_IDLE_EXIT_TTL=20s",
+		"OJT_LRU_VOICES=2",
 		"GOMEMLIMIT=32MiB",
 	} {
 		if !strings.Contains(envJoined, want) {
@@ -303,5 +303,49 @@ func TestOpenJTalkProviderWorkerLifecycleRetryAndIdleExit(t *testing.T) {
 		if lastPID, err := strconv.Atoi(readLines(pidLog)[1]); err == nil && isProcessAlive(lastPID) {
 			t.Fatalf("expected idle-exited PID %d reaped", lastPID)
 		}
+	}
+}
+
+func TestOpenJTalkProviderTryEvictIfIdleFor(t *testing.T) {
+	sup := newTestOJTSupervisor(t, nil, 2*time.Second)
+	p := NewOpenJTalkProvider(OpenJTalkConfig{
+		supervisor: sup,
+	}, nil)
+	defer func() { _ = p.Shutdown(context.Background()) }()
+
+	// Stopped worker must not wake or report eviction.
+	if p.TryEvictIfIdleFor(context.Background(), 10*time.Millisecond) {
+		t.Fatal("expected TryEvictIfIdleFor=false when ojt-worker is not running")
+	}
+
+	if _, err := p.SynthesizeRaw(context.Background(), SynthesisRequest{
+		VoiceID: "mei_normal",
+		Text:    "退避テスト",
+	}); err != nil {
+		t.Fatalf("SynthesizeRaw: %v", err)
+	}
+	if !sup.IsRunning() {
+		t.Fatal("expected ojt-worker running after synthesis")
+	}
+
+	// Within cooldown -> must NOT evict.
+	if p.TryEvictIfIdleFor(context.Background(), 5*time.Second) {
+		t.Fatal("expected TryEvictIfIdleFor=false while within minIdle")
+	}
+	if !sup.IsRunning() {
+		t.Fatal("expected ojt-worker still running during cooldown")
+	}
+
+	// Past minIdle -> evicts cleanly and returns true.
+	time.Sleep(30 * time.Millisecond)
+	if !p.TryEvictIfIdleFor(context.Background(), 15*time.Millisecond) {
+		t.Fatal("expected TryEvictIfIdleFor=true after minIdle elapsed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sup.IsRunning() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sup.IsRunning() {
+		t.Fatal("expected ojt-worker stopped after TryEvictIfIdleFor")
 	}
 }

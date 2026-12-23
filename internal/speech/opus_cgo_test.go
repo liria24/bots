@@ -77,7 +77,7 @@ func TestCGOOpusEncoder24kFloatBatchComplexitySignalAndClose(t *testing.T) {
 	enc := NewOpusEncoder().(*cgoOpusEncoder)
 	defer func() { _ = enc.Close() }()
 
-	// Verify OPUS_SET_COMPLEXITY(5) and OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE) across all 3 encoder pools.
+	// Verify OPUS_SET_COMPLEXITY(defaultOpusComplexity) and OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE) across all 3 encoder pools.
 	if _, err := enc.EncodePCM48kMono(make([]byte, opusFrameSamplesPerChannel*2)); err != nil {
 		t.Fatalf("warm 48k mono: %v", err)
 	}
@@ -169,8 +169,78 @@ func TestCGOOpusEncoder24kFloatBatchComplexitySignalAndClose(t *testing.T) {
 	if err := enc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 {
-		t.Fatalf("expected all pools empty after Close, got mono=%d stereo=%d mono24k=%d",
-			len(enc.monoPool), len(enc.stereoPool), len(enc.mono24kPool))
+	if len(enc.monoPool) != 0 || len(enc.stereoPool) != 0 || len(enc.mono24kPool) != 0 || len(enc.dec24kPool) != 0 {
+		t.Fatalf("expected all pools empty after Close, got mono=%d stereo=%d mono24k=%d dec24k=%d",
+			len(enc.monoPool), len(enc.stereoPool), len(enc.mono24kPool), len(enc.dec24kPool))
+	}
+}
+
+func TestCGOOpusRescale24kMono(t *testing.T) {
+	enc := NewOpusEncoder().(*cgoOpusEncoder)
+	defer func() { _ = enc.Close() }()
+
+	if _, ok := any(enc).(OpusRescaler); !ok {
+		t.Fatal("expected *cgoOpusEncoder to implement OpusRescaler")
+	}
+
+	// Build a 10-frame (200ms) 24kHz mono 440Hz sine wave at 0.4 amplitude.
+	totalSamples := 10 * opusFrameSamples24k
+	wave := make([]float32, totalSamples)
+	for i := range wave {
+		wave[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(chibiOpusSampleRate)))
+	}
+	baseBlob, err := enc.EncodeFloat32_24kMono(wave, 1.0)
+	if err != nil {
+		t.Fatalf("EncodeFloat32_24kMono: %v", err)
+	}
+	baseFrames := countLE32OpusFrames(t, baseBlob)
+	if baseFrames != 10 {
+		t.Fatalf("expected 10 base frames, got %d", baseFrames)
+	}
+
+	// Unity gain fast path returns exact identical bytes without allocating decoder.
+	sameBlob, err := enc.RescaleOpus24kMono(baseBlob, 1.0)
+	if err != nil || !bytes.Equal(sameBlob, baseBlob) {
+		t.Fatalf("expected unity gain fast path identical bytes, err=%v", err)
+	}
+
+	// Half gain & 1.5x gain preserve frame count and decode cleanly.
+	halfBlob, err := enc.RescaleOpus24kMono(baseBlob, 0.5)
+	if err != nil {
+		t.Fatalf("RescaleOpus24kMono(0.5): %v", err)
+	}
+	if got := countLE32OpusFrames(t, halfBlob); got != baseFrames {
+		t.Fatalf("half gain frame count = %d, want %d", got, baseFrames)
+	}
+	if bytes.Equal(halfBlob, baseBlob) {
+		t.Fatal("expected 0.5x rescaled opus stream to differ from base stream")
+	}
+
+	boostBlob, err := enc.RescaleOpus24kMono(baseBlob, 1.5)
+	if err != nil {
+		t.Fatalf("RescaleOpus24kMono(1.5): %v", err)
+	}
+	if got := countLE32OpusFrames(t, boostBlob); got != baseFrames {
+		t.Fatalf("1.5x gain frame count = %d, want %d", got, baseFrames)
+	}
+
+	zeroBlob, err := enc.RescaleOpus24kMono(baseBlob, 0)
+	if err != nil {
+		t.Fatalf("RescaleOpus24kMono(0): %v", err)
+	}
+	if got := countLE32OpusFrames(t, zeroBlob); got != baseFrames {
+		t.Fatalf("zero gain frame count = %d, want %d", got, baseFrames)
+	}
+
+	if len(enc.dec24kPool) != 1 || len(enc.mono24kPool) != 1 {
+		t.Fatalf("expected pooled decoder & 24k encoder reused (len 1 each), got dec=%d enc=%d",
+			len(enc.dec24kPool), len(enc.mono24kPool))
+	}
+
+	if err := enc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(enc.dec24kPool) != 0 || len(enc.mono24kPool) != 0 {
+		t.Fatalf("expected pools drained after Close, got dec=%d enc=%d", len(enc.dec24kPool), len(enc.mono24kPool))
 	}
 }

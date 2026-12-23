@@ -72,15 +72,34 @@ func (p *utteranceOpusProvider) markDone() {
 	})
 }
 
+// wakeableOpusProvider is an optional OpusFrameProvider extension allowing AudioSender
+// to park at 0 Hz / 0 CGO calls while silent and wake immediately on SetUtterance.
+type wakeableOpusProvider interface {
+	voice.OpusFrameProvider
+	Wake() <-chan struct{}
+	HasUtterance() bool
+}
+
 // sessionOpusProvider is registered once per voice.Conn and swaps active utteranceOpusProvider
 // instances lock-free without tearing down or recreating disgo's audioSender goroutine between chunks.
 type sessionOpusProvider struct {
 	closed  atomic.Bool
 	current atomic.Pointer[utteranceOpusProvider]
+	wakeCh  chan struct{}
 }
 
 func newSessionOpusProvider() *sessionOpusProvider {
-	return &sessionOpusProvider{}
+	return &sessionOpusProvider{
+		wakeCh: make(chan struct{}, 1),
+	}
+}
+
+func (s *sessionOpusProvider) Wake() <-chan struct{} {
+	return s.wakeCh
+}
+
+func (s *sessionOpusProvider) HasUtterance() bool {
+	return !s.closed.Load() && s.current.Load() != nil
 }
 
 func (s *sessionOpusProvider) ProvideOpusFrame() ([]byte, error) {
@@ -111,6 +130,12 @@ func (s *sessionOpusProvider) SetUtterance(prov *utteranceOpusProvider) {
 	if s.closed.Load() && prov != nil && s.current.CompareAndSwap(prov, nil) {
 		prov.Skip()
 		prov.Close()
+	} else if prov != nil {
+		// Signal AFTER Swap so a sender parking after checking HasUtterance cannot miss the wakeup.
+		select {
+		case s.wakeCh <- struct{}{}:
+		default:
+		}
 	}
 	if old != nil {
 		old.Skip()

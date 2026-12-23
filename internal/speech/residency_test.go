@@ -30,10 +30,10 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 	appliedCh := make(chan VoicevoxPoolPolicy, 16)
 
 	rc := NewResidencyController(ResidencyControllerConfig{
-		BaseMaxRSSMB:     384,
+		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
 		CgroupLimitBytes: 4 << 30, // 4 GiB -> plenty of room
 		ParentReserveMB:  512,
-		RecentWindow:     5 * time.Minute,
+		RecentWindow:     2 * time.Minute,
 		DemoteDelay:      60 * time.Millisecond,
 		Now:              clock,
 		ApplyPolicy: func(_ context.Context, p VoicevoxPoolPolicy) error {
@@ -65,10 +65,11 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("initial snapshot unexpected: %+v", s)
 	}
 
-	// 1 VC -> immediate promotion to TierEco (Base=1, Max=2, PurgeOnEvict=true).
+	// 1 VC -> immediate promotion to TierEco (Base=1, Max=2, BaseIdle=60s, BurstIdle=40s, MinDwell=15s, MaxRSS=340).
 	rc.OnSessionsChanged(1)
 	p := waitPolicy(t, "eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 2 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 440 {
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || p.BaseIdleTTLSeconds != 60 || p.BurstIdleTTLSeconds != 40 ||
+		p.MinDwellTTLSeconds != 15 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 340 {
 		t.Fatalf("unexpected eco policy: %+v", p)
 	}
 	if !rc.ShouldEnforceSingleEngine() {
@@ -90,18 +91,30 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatal("expected single-engine disabled at 2 VCs")
 	}
 
-	// 3 VCs -> immediate promotion to TierWarm (Base=3, Max=4, PurgeOnEvict=false).
+	// 3 VCs -> immediate promotion to TierWarm (Base=2, Max=3 with 3 recent VVMs, MaxRSS=480, PurgeOnEvict=true).
 	rc.OnSessionsChanged(3)
 	p = waitPolicy(t, "warm")
-	if p.BaseSlots != 3 || p.MaxSlots != 4 || p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 950 {
+	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 75 || p.BurstIdleTTLSeconds != 45 ||
+		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || !p.FreeOSMemOnIdle || p.MaxRSSMB != 480 {
 		t.Fatalf("unexpected warm policy: %+v", p)
 	}
 
-	// 8 VCs -> immediate promotion to TierScale (Base=8, Max=12, both purge flags false).
+	// 8 VCs -> immediate promotion to TierScale (Base=2, Max=3..6, MaxRSS=640, PurgeOnEvict=true, FreeOSMemOnIdle=false).
 	rc.OnSessionsChanged(8)
 	p = waitPolicy(t, "scale")
-	if p.BaseSlots != 8 || p.MaxSlots != 12 || p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 1600 {
+	if p.BaseSlots != 2 || p.MaxSlots != 3 || p.BaseIdleTTLSeconds != 90 || p.BurstIdleTTLSeconds != 50 ||
+		p.MinDwellTTLSeconds != 20 || !p.PurgeOnEvict || p.FreeOSMemOnIdle || p.MaxRSSMB != 640 {
 		t.Fatalf("unexpected scale policy: %+v", p)
+	}
+	// Expanding recent VVMs to 6 expands TierScale MaxSlots to 6.
+	rc.RecordVoicevoxModel("m4")
+	rc.RecordVoicevoxModel("m5")
+	rc.RecordVoicevoxModel("m6")
+	for {
+		p = waitPolicy(t, "scale-6-vvms")
+		if p.MaxSlots == 6 {
+			break
+		}
 	}
 
 	// Demote 8 -> 2 is debounced; re-promoting to 8 cancels the pending demotion.
@@ -115,11 +128,11 @@ func TestResidencyControllerTiersHysteresisAndRecentModels(t *testing.T) {
 		t.Fatalf("expected re-promotion to cancel pending demote, got %+v", rc.Snapshot())
 	}
 
-	// Advance past 5-minute window so old models expire, then demote 8 -> 1 and wait for debounce.
-	advance(6 * time.Minute)
+	// Advance past 2-minute window so old models expire, then demote 8 -> 1 and wait for debounce.
+	advance(3 * time.Minute)
 	rc.OnSessionsChanged(1)
 	p = waitPolicy(t, "debounced-eco")
-	if p.BaseSlots != 1 || p.MaxSlots != 2 || !p.PurgeOnEvict {
+	if p.BaseSlots != 1 || p.MaxSlots != 2 || !p.PurgeOnEvict || p.MaxRSSMB != 340 {
 		t.Fatalf("unexpected demoted eco policy: %+v", p)
 	}
 	if s := rc.Snapshot(); s.Tier != "eco" || s.RecentVVMs != 0 || !s.SingleEngineActive {
@@ -282,5 +295,59 @@ func TestResidencyControllerCoalescesPolicyUpdatesSerially(t *testing.T) {
 	}
 	if got := applied[len(applied)-1]; got != want {
 		t.Fatalf("expected final applied policy %+v to match CurrentPolicy %+v (all=%+v)", got, want, applied)
+	}
+}
+
+func TestResidencyControllerPrunesRecentModelsWithoutVCChurn(t *testing.T) {
+	appliedCh := make(chan VoicevoxPoolPolicy, 16)
+	rc := NewResidencyController(ResidencyControllerConfig{
+		BaseMaxRSSMB:     DefaultVoicevoxMaxRSSMB,
+		CgroupLimitBytes: 4 << 30,
+		ParentReserveMB:  512,
+		RecentWindow:     50 * time.Millisecond,
+		DemoteDelay:      35 * time.Millisecond,
+		ApplyPolicy: func(_ context.Context, p VoicevoxPoolPolicy) error {
+			select {
+			case appliedCh <- p:
+			default:
+			}
+			return nil
+		},
+	})
+	defer rc.Close()
+
+	// 1 VC + 3 models -> TierEco MaxSlots=3.
+	rc.OnSessionsChanged(1)
+	rc.RecordVoicevoxModel("0.vvm")
+	rc.RecordVoicevoxModel("1.vvm")
+	rc.RecordVoicevoxModel("2.vvm")
+
+	waitUntil(t, time.Second, "MaxSlots expanded to 3", func() bool {
+		return rc.CurrentPolicy().MaxSlots == 3
+	})
+
+	// Changing VC count within the same tier (1 -> 2) must NOT cancel pruneTimer.
+	rc.OnSessionsChanged(2)
+
+	// Without any further VC churn or RecordVoicevoxModel calls, pruneTimer -> demoteTimer shrinks MaxSlots back to 2.
+	waitUntil(t, 2*time.Second, "MaxSlots shrunk back to 2 after recentWindow + demoteDelay", func() bool {
+		snap := rc.Snapshot()
+		return snap.Policy.MaxSlots == 2 && snap.RecentVVMs == 0
+	})
+
+	// Verify the shrunk policy was pushed to ApplyPolicy.
+	var sawShrunk bool
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !sawShrunk {
+		select {
+		case p := <-appliedCh:
+			if p.MaxSlots == 2 && rc.Snapshot().RecentVVMs == 0 {
+				sawShrunk = true
+			}
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if !sawShrunk {
+		t.Fatal("expected shrunk MaxSlots=2 policy applied after recent model expiration")
 	}
 }

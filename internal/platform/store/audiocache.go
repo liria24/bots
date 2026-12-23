@@ -21,12 +21,14 @@ const (
 	// AudioCacheDecayHalfLife halves an entry's frequency score every 24 hours without hits.
 	AudioCacheDecayHalfLife = 24 * time.Hour
 	// MaxTTSCacheEntries caps the number of rows in tts_audio_cache so the in-memory existence filter
-	// stays strictly bounded (~1.1 MiB) even when many tiny audio chunks are cached.
-	MaxTTSCacheEntries = 32768
+	// stays strictly bounded (~2.2 MiB) even when many tiny audio chunks are cached.
+	MaxTTSCacheEntries = 65536
 
-	audioCacheTouchThrottle = 5 * time.Minute
-	evictScanBatchSize      = 64
-	evictDeleteBatchSize    = 500
+	audioCacheTouchThrottle   = 5 * time.Minute
+	evictScanBatchSize        = 64
+	evictDeleteBatchSize      = 500
+	evictHysteresisMinBytes   = 1 << 20 // enable 2% low-water target at >= 1 MiB
+	evictHysteresisMinEntries = 256     // enable 2% low-water target at >= 256 entries
 )
 
 // AudioCacheEntry represents a cached TTS Opus utterance in tts_cache.db.
@@ -438,6 +440,8 @@ type cacheEvictionState struct {
 	excludeKey        string
 	maxBytes          int64
 	maxEntries        int
+	targetBytes       int64
+	targetEntries     int
 	windowBudget      int64
 	mainBudget        int64
 	windowEntryBudget int
@@ -477,16 +481,26 @@ func newCacheEvictionState(
 	totalEntries, windowEntries int,
 	evalNowUnix int64,
 ) *cacheEvictionState {
-	windowBudget := max(int64(1), maxBytes/5)
-	windowEntryBudget := max(1, maxEntries/5)
+	targetBytes := maxBytes
+	if maxBytes >= evictHysteresisMinBytes {
+		targetBytes = max(int64(1), (maxBytes*98)/100)
+	}
+	targetEntries := maxEntries
+	if maxEntries >= evictHysteresisMinEntries {
+		targetEntries = max(1, (maxEntries*98)/100)
+	}
+	windowBudget := max(int64(1), targetBytes/5)
+	windowEntryBudget := max(1, targetEntries/5)
 	st := &cacheEvictionState{
 		excludeKey:        excludeKey,
 		maxBytes:          maxBytes,
 		maxEntries:        maxEntries,
+		targetBytes:       targetBytes,
+		targetEntries:     targetEntries,
 		windowBudget:      windowBudget,
-		mainBudget:        maxBytes - windowBudget,
+		mainBudget:        targetBytes - windowBudget,
 		windowEntryBudget: windowEntryBudget,
-		mainEntryBudget:   maxEntries - windowEntryBudget,
+		mainEntryBudget:   targetEntries - windowEntryBudget,
 		evalNowUnix:       evalNowUnix,
 		total:             total,
 		windowBytes:       windowBytes,
@@ -501,16 +515,16 @@ func newCacheEvictionState(
 }
 
 func (st *cacheEvictionState) overCap() bool {
-	return (st.maxBytes > 0 && st.total > st.maxBytes) || (st.maxEntries > 0 && st.totalEntries > st.maxEntries)
+	return (st.targetBytes > 0 && st.total > st.targetBytes) || (st.targetEntries > 0 && st.totalEntries > st.targetEntries)
 }
 
 func (st *cacheEvictionState) overWindowCap() bool {
-	return (st.maxBytes > 0 && st.windowBytes > st.windowBudget) || (st.maxEntries > 0 && st.windowEntries > st.windowEntryBudget)
+	return (st.targetBytes > 0 && st.windowBytes > st.windowBudget) || (st.targetEntries > 0 && st.windowEntries > st.windowEntryBudget)
 }
 
 func (st *cacheEvictionState) canFitMain(sz int64) bool {
-	byteOK := st.maxBytes <= 0 || st.mainBytes+sz <= st.mainBudget
-	entryOK := st.maxEntries <= 0 || st.mainEntries+1 <= st.mainEntryBudget
+	byteOK := st.targetBytes <= 0 || st.mainBytes+sz <= st.mainBudget
+	entryOK := st.targetEntries <= 0 || st.mainEntries+1 <= st.mainEntryBudget
 	return byteOK && entryOK
 }
 
@@ -618,36 +632,18 @@ func (s *Store) putAudioCache(ctx context.Context, entry AudioCacheEntry, maxByt
 	defer s.flushMu.Unlock()
 
 	err := withImmediateTx(ctx, s.ttsCache.writer, func(tx *sql.Tx) error {
-		var existed bool
 		var total, windowBytes int64
+		var totalEntries, windowEntries int
 		var err error
-		existed, insertedNew, total, windowBytes, err = s.upsertAudioCacheRowTx(ctx, tx, entry, segment, scoreUpdatedUnix, lastUnix, now.Unix())
+		_, insertedNew, total, windowBytes, totalEntries, windowEntries, err = s.upsertAudioCacheRowTx(ctx, tx, entry, segment, scoreUpdatedUnix, lastUnix, now.Unix())
 		if err != nil {
 			return err
 		}
 
-		s.cacheKeysMu.RLock()
-		projectedEntries := s.knownCacheEntries
-		s.cacheKeysMu.RUnlock()
-		if !existed {
-			projectedEntries++
-		}
-
 		needByteEvict := maxBytes > 0 && total > maxBytes
-		needEntryEvict := maxEntries > 0 && projectedEntries > maxEntries
+		needEntryEvict := maxEntries > 0 && totalEntries > maxEntries
 		if !needByteEvict && !needEntryEvict {
 			return nil
-		}
-
-		var totalEntries, windowEntries int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tts_audio_cache;`).Scan(&totalEntries); err != nil {
-			return fmt.Errorf("count audio cache entries: %w", err)
-		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM tts_audio_cache WHERE segment = ?;`,
-			AudioCacheSegmentWindow,
-		).Scan(&windowEntries); err != nil {
-			return fmt.Errorf("count window audio cache entries: %w", err)
 		}
 
 		// Flush buffered hits so LFU scores and recency timestamps are exact prior to eviction.
@@ -695,18 +691,20 @@ func (s *Store) upsertAudioCacheRowTx(
 	entry AudioCacheEntry,
 	segment string,
 	scoreUpdatedUnix, lastUnix, nowUnix int64,
-) (existed, insertedNew bool, total, windowBytes int64, err error) {
+) (existed, insertedNew bool, total, windowBytes int64, totalEntries, windowEntries int, err error) {
 	initScore := entry.HitScore
 	if initScore <= 0 {
 		initScore = 1.0
 	}
 	var (
-		oldSize       int64
-		oldSeg        string
-		oldScore      float64
-		oldScoreUpd   int64
-		oldLastAccess int64
-		windowDelta   int64
+		oldSize          int64
+		oldSeg           string
+		oldScore         float64
+		oldScoreUpd      int64
+		oldLastAccess    int64
+		windowDelta      int64
+		totalEntryDelta  int
+		windowEntryDelta int
 	)
 	qErr := tx.QueryRowContext(ctx,
 		`SELECT byte_size, segment, hit_score, score_updated_at, last_accessed_at
@@ -731,13 +729,14 @@ func (s *Store) upsertAudioCacheRowTx(
 			entry.Provider, entry.VoiceID, entry.StyleID, entry.SpeedScale, entry.TextHash,
 			entry.OpusBlob, entry.ByteSize, bumped, scoreUpdatedUnix, lastUnix, entry.CacheKey,
 		); err != nil {
-			return false, false, 0, 0, fmt.Errorf("update audio cache: %w", err)
+			return false, false, 0, 0, 0, 0, fmt.Errorf("update audio cache: %w", err)
 		}
 		if oldSeg == AudioCacheSegmentWindow {
 			windowDelta = entry.ByteSize - oldSize
 		}
 	case errors.Is(qErr, sql.ErrNoRows):
 		insertedNew = true
+		totalEntryDelta = 1
 		if _, err = tx.ExecContext(ctx,
 			`INSERT INTO tts_audio_cache
 			   (cache_key, provider, voice_id, style_id, speed_scale, text_hash, opus_blob, byte_size,
@@ -746,13 +745,14 @@ func (s *Store) upsertAudioCacheRowTx(
 			entry.CacheKey, entry.Provider, entry.VoiceID, entry.StyleID, entry.SpeedScale, entry.TextHash,
 			entry.OpusBlob, entry.ByteSize, segment, initScore, scoreUpdatedUnix, lastUnix, nowUnix,
 		); err != nil {
-			return false, false, 0, 0, fmt.Errorf("insert audio cache: %w", err)
+			return false, false, 0, 0, 0, 0, fmt.Errorf("insert audio cache: %w", err)
 		}
 		if segment == AudioCacheSegmentWindow {
 			windowDelta = entry.ByteSize
+			windowEntryDelta = 1
 		}
 	default:
-		return false, false, 0, 0, fmt.Errorf("query existing audio cache: %w", qErr)
+		return false, false, 0, 0, 0, 0, fmt.Errorf("query existing audio cache: %w", qErr)
 	}
 
 	totalDelta := entry.ByteSize - oldSize
@@ -760,21 +760,24 @@ func (s *Store) upsertAudioCacheRowTx(
 		totalDelta = entry.ByteSize
 	}
 	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes)
-		 VALUES (1, MAX(0, ?), MAX(0, ?))
+		`INSERT INTO tts_cache_meta (id, total_bytes, window_bytes, total_entries, window_entries)
+		 VALUES (1, MAX(0, ?), MAX(0, ?), MAX(0, ?), MAX(0, ?))
 		 ON CONFLICT(id) DO UPDATE SET
 		   total_bytes = MAX(0, tts_cache_meta.total_bytes + ?),
-		   window_bytes = MAX(0, tts_cache_meta.window_bytes + ?);`,
-		totalDelta, windowDelta, totalDelta, windowDelta,
+		   window_bytes = MAX(0, tts_cache_meta.window_bytes + ?),
+		   total_entries = MAX(0, tts_cache_meta.total_entries + ?),
+		   window_entries = MAX(0, tts_cache_meta.window_entries + ?);`,
+		totalDelta, windowDelta, totalEntryDelta, windowEntryDelta,
+		totalDelta, windowDelta, totalEntryDelta, windowEntryDelta,
 	); err != nil {
-		return false, false, 0, 0, fmt.Errorf("update audio cache meta: %w", err)
+		return false, false, 0, 0, 0, 0, fmt.Errorf("update audio cache meta: %w", err)
 	}
 	if err = tx.QueryRowContext(ctx,
-		`SELECT total_bytes, window_bytes FROM tts_cache_meta WHERE id = 1;`,
-	).Scan(&total, &windowBytes); err != nil {
-		return false, false, 0, 0, fmt.Errorf("read audio cache meta: %w", err)
+		`SELECT total_bytes, window_bytes, total_entries, window_entries FROM tts_cache_meta WHERE id = 1;`,
+	).Scan(&total, &windowBytes, &totalEntries, &windowEntries); err != nil {
+		return false, false, 0, 0, 0, 0, fmt.Errorf("read audio cache meta: %w", err)
 	}
-	return existed, insertedNew, total, windowBytes, nil
+	return existed, insertedNew, total, windowBytes, totalEntries, windowEntries, nil
 }
 
 // trimWindowAndAdmitTx trims Window (20%) using LRU order and TinyLFU admission against Main (80%).
@@ -898,9 +901,11 @@ func (s *Store) applyEvictionBatchesTx(ctx context.Context, tx *sql.Tx, st *cach
 	}
 	total := max(int64(0), st.total)
 	windowBytes := max(int64(0), st.windowBytes)
+	totalEntries := max(0, st.totalEntries)
+	windowEntries := max(0, st.windowEntries)
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE tts_cache_meta SET total_bytes = ?, window_bytes = ? WHERE id = 1;`,
-		total, windowBytes,
+		`UPDATE tts_cache_meta SET total_bytes = ?, window_bytes = ?, total_entries = ?, window_entries = ? WHERE id = 1;`,
+		total, windowBytes, totalEntries, windowEntries,
 	); err != nil {
 		return fmt.Errorf("finalize audio cache meta: %w", err)
 	}

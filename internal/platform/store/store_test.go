@@ -246,8 +246,8 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err := s.TTSCacheReader().QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations;`).Scan(&cacheVersion); err != nil {
 		t.Fatalf("query tts_cache schema_migrations: %v", err)
 	}
-	if cacheVersion != 3 {
-		t.Fatalf("expected tts_cache.db schema_migrations version 3, got %d", cacheVersion)
+	if cacheVersion != 4 {
+		t.Fatalf("expected tts_cache.db schema_migrations version 4, got %d", cacheVersion)
 	}
 	if got := s.BotsReader().Stats().MaxOpenConnections; got != 4 {
 		t.Fatalf("expected BotsReader MaxOpenConnections=4, got %d", got)
@@ -276,10 +276,22 @@ func TestTTSGuildSettingsDefaultAndVolumePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTTSGuildSettings default: %v", err)
 	}
-	if def.DefaultProvider != "openjtalk" || def.DefaultVoiceID != "mei_normal" || def.AutoAssignOpenJTalk ||
+	if def.DefaultProvider != "voicevox" || def.DefaultVoiceID != "mei_normal" || def.AutoAssignOpenJTalk ||
 		def.StyleID != 3 || def.SpeedScale != 1.0 || def.VolumePercent != 100 || def.MaxChars != 90 || !def.AutoReadTextInVoice ||
 		def.ReadVCMembersOnly || !def.AllowMemberDict {
 		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	// Existing guild explicitly configured with openjtalk stays untouched.
+	existing := def
+	existing.GuildID = "guild-existing-ojt"
+	existing.DefaultProvider = "openjtalk"
+	if err := s.UpsertTTSGuildSettings(ctx, existing); err != nil {
+		t.Fatalf("UpsertTTSGuildSettings existing openjtalk: %v", err)
+	}
+	gotExisting, err := s.GetTTSGuildSettings(ctx, "guild-existing-ojt")
+	if err != nil || gotExisting.DefaultProvider != "openjtalk" {
+		t.Fatalf("expected existing openjtalk guild preserved, got %+v err=%v", gotExisting, err)
 	}
 
 	def.DefaultProvider = "voicevox"

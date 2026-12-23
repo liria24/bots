@@ -155,3 +155,135 @@ func TestVoiceAudioSenderSurvivesTransientReconnectAndRetriesSpeaking(t *testing
 		}
 	}
 }
+
+type countingDave struct {
+	godave.Session
+	ready atomic.Bool
+	calls atomic.Int32
+}
+
+func (d *countingDave) Ready() bool {
+	d.calls.Add(1)
+	return d.ready.Load()
+}
+
+func TestVoiceAudioSenderZeroHzIdleParkAndInstantWake(t *testing.T) {
+	stream := newSessionOpusProvider()
+	dave := &countingDave{}
+	dave.ready.Store(true)
+	udp := &recordingUDP{}
+	conn := &stubSenderConn{dave: dave, udp: udp}
+
+	sender := NewVoiceAudioSender(nil, stream, conn)
+	sender.Open()
+	defer sender.Close()
+
+	// Wait for the initial 5 startup silence frames to finish flushing.
+	waitUntil(t, 2*time.Second, "initial 5 silence frames flushed", func() bool {
+		udp.mu.Lock()
+		defer udp.mu.Unlock()
+		return len(udp.writes) == 5
+	})
+	// Allow one tick for the sender goroutine to enter the 0 Hz parked select.
+	time.Sleep(40 * time.Millisecond)
+
+	callsBeforePark := dave.calls.Load()
+	time.Sleep(150 * time.Millisecond)
+	callsAfterPark := dave.calls.Load()
+	if callsAfterPark != callsBeforePark {
+		t.Fatalf("expected 0 dave.Ready() CGO calls while parked, got %d -> %d", callsBeforePark, callsAfterPark)
+	}
+
+	// Inject an utterance -> sender wakes immediately and transmits 2 speech + 5 silence frames.
+	stream.SetUtterance(newUtteranceOpusProvider(makeDummyOpusLE32(2)))
+	waitUntil(t, 2*time.Second, "utterance playback and speaking stop", func() bool {
+		conn.mu.Lock()
+		n := len(conn.speakingLog)
+		var last voice.SpeakingFlags
+		if n > 0 {
+			last = conn.speakingLog[n-1]
+		}
+		conn.mu.Unlock()
+		return n >= 2 && last == voice.SpeakingFlagNone
+	})
+
+	udp.mu.Lock()
+	totalWrites := len(udp.writes)
+	udp.mu.Unlock()
+	if totalWrites != 12 { // 5 initial silence + 2 speech + 5 trailing silence
+		t.Fatalf("expected 12 UDP writes total, got %d", totalWrites)
+	}
+
+	// Must re-park cleanly at 0 Hz after speaking stops.
+	time.Sleep(40 * time.Millisecond)
+	callsAfterSpeech := dave.calls.Load()
+	time.Sleep(150 * time.Millisecond)
+	if got := dave.calls.Load(); got != callsAfterSpeech {
+		t.Fatalf("expected 0 dave.Ready() calls after returning to idle park, got %d -> %d", callsAfterSpeech, got)
+	}
+}
+
+func TestVoiceAudioSenderStaysActiveWhileDaveNotReadyOrSpeakingStopRetries(t *testing.T) {
+	stream := newSessionOpusProvider()
+	dave := &countingDave{}
+	dave.ready.Store(false)
+	udp := &recordingUDP{}
+	var stopFails atomic.Int32
+	conn := &stubSenderConn{
+		dave: dave,
+		udp:  udp,
+		speakingFn: func(flags voice.SpeakingFlags) error {
+			if flags == voice.SpeakingFlagNone && stopFails.Add(1) == 1 {
+				return discord.ErrShardNotReady
+			}
+			return nil
+		},
+	}
+
+	sender := NewVoiceAudioSender(nil, stream, conn)
+	sender.Open()
+	defer sender.Close()
+
+	// While DAVE is not ready, initial silence frames must wait (not drop or park prematurely).
+	time.Sleep(60 * time.Millisecond)
+	udp.mu.Lock()
+	if len(udp.writes) != 0 {
+		udp.mu.Unlock()
+		t.Fatalf("expected 0 writes before dave.Ready(), got %d", len(udp.writes))
+	}
+	udp.mu.Unlock()
+
+	dave.ready.Store(true)
+	stream.SetUtterance(newUtteranceOpusProvider(makeDummyOpusLE32(1)))
+
+	waitUntil(t, 2*time.Second, "speaking stop retried and succeeded", func() bool {
+		conn.mu.Lock()
+		n := len(conn.speakingLog)
+		var last voice.SpeakingFlags
+		if n > 0 {
+			last = conn.speakingLog[n-1]
+		}
+		conn.mu.Unlock()
+		return n >= 2 && last == voice.SpeakingFlagNone
+	})
+	if stopFails.Load() < 2 {
+		t.Fatalf("expected SetSpeaking(None) retried after ErrShardNotReady, attempts=%d", stopFails.Load())
+	}
+}
+
+func TestVoiceAudioSenderCloseWhileParkedRaceFree(t *testing.T) {
+	stream := newSessionOpusProvider()
+	dave := &countingDave{}
+	dave.ready.Store(true)
+	udp := &recordingUDP{}
+	sender := NewVoiceAudioSender(nil, stream, &stubSenderConn{dave: dave, udp: udp})
+	sender.Open()
+	waitUntil(t, 2*time.Second, "initial silence flushed", func() bool {
+		udp.mu.Lock()
+		defer udp.mu.Unlock()
+		return len(udp.writes) == 5
+	})
+	time.Sleep(40 * time.Millisecond)
+	sender.Close()
+	sender.Close()
+}

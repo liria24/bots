@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/liry24/voicevox-go:0.5.0-minimal AS voicevox-dist
+FROM ghcr.io/liry24/voicevox-go:0.6.0-minimal AS voicevox-dist
 
 FROM debian:trixie-slim AS voices-downloader
 

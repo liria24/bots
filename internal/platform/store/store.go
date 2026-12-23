@@ -195,6 +195,7 @@ func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) stri
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "journal_size_limit(16777216)")
 	if cacheSizeKB != 0 {
 		q.Add("_pragma", fmt.Sprintf("cache_size(%d)", cacheSizeKB))
 	}

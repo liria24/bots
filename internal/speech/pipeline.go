@@ -27,6 +27,10 @@ const (
 
 	// defaultSwitchAckWait bounds waiting for disconnect ACK during VC switches, forced moves, and retries.
 	defaultSwitchAckWait = 400 * time.Millisecond
+
+	// chunkPrefetchLead starts synthesizing chunk k+1 this long before chunk k finishes playing
+	// so inter-chunk gaps stay zero while early /skip avoids wasting chunk k+1 CPU.
+	chunkPrefetchLead = 2 * time.Second
 )
 
 // Pipeline orchestrates per-guild voice connections, async VC opening, bounded FIFO playback,
@@ -52,7 +56,7 @@ type Pipeline struct {
 	inspector VoiceChannelInspector
 
 	cbMu                sync.Mutex
-	mu                  sync.Mutex
+	mu                  sync.RWMutex
 	shuttingDown        bool
 	sessionSeq          uint64
 	sessions            map[snowflake.ID]*guildSession
@@ -194,8 +198,8 @@ func (p *Pipeline) SetOnSessionLeft(fn func(guildID snowflake.ID)) {
 
 // ActiveSessions returns a snapshot of all currently connected guild VC sessions.
 func (p *Pipeline) ActiveSessions() []SessionSnapshot {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	out := make([]SessionSnapshot, 0, len(p.sessions))
 	for _, sess := range p.sessions {
 		out = append(out, SessionSnapshot{
@@ -208,9 +212,9 @@ func (p *Pipeline) ActiveSessions() []SessionSnapshot {
 }
 
 func (p *Pipeline) isShuttingDown() bool {
-	p.mu.Lock()
+	p.mu.RLock()
 	sd := p.shuttingDown
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	return sd
 }
 
@@ -257,15 +261,15 @@ func ShouldMonitorChannel(vcID, textChID, targetChID snowflake.ID, autoReadTextI
 
 // ActiveSessionCount returns the total number of guilds with an active VC session.
 func (p *Pipeline) ActiveSessionCount() int {
-	p.mu.Lock()
+	p.mu.RLock()
 	n := len(p.sessions)
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	return n
 }
 
 // IsMemberInVC reports whether userID is currently tracked inside the bot's active VC in guildID.
 func (p *Pipeline) IsMemberInVC(guildID, userID snowflake.ID) bool {
-	p.mu.Lock()
+	p.mu.RLock()
 	sess, ok := p.sessions[guildID]
 	var vcID snowflake.ID
 	var fallbackPresent bool
@@ -273,7 +277,7 @@ func (p *Pipeline) IsMemberInVC(guildID, userID snowflake.ID) bool {
 		vcID = sess.voiceChannelID
 		_, fallbackPresent = sess.vcMembers[vcID][userID]
 	}
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	if !ok {
 		return false
 	}
@@ -484,8 +488,8 @@ func (p *Pipeline) SetAutoReadVCChat(guildID snowflake.ID, enabled bool) {
 
 // ShouldReadChannel reports whether messages posted in channelID should be spoken for guildID.
 func (p *Pipeline) ShouldReadChannel(guildID, channelID snowflake.ID) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	sess, ok := p.sessions[guildID]
 	if !ok {
 		return false
@@ -602,14 +606,14 @@ func (p *Pipeline) EnqueueText(
 	maxChunkRunes int,
 	autoReadTextInVoice bool,
 ) (int, error) {
-	p.mu.Lock()
+	p.mu.RLock()
 	sess, ok := p.sessions[guildID]
 	var vcID, monitoredCh snowflake.ID
 	if ok {
 		vcID = sess.voiceChannelID
 		monitoredCh = sess.textChannelID
 	}
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
 	if !ok || !ShouldMonitorChannel(vcID, monitoredCh, textChannelID, autoReadTextInVoice) {
 		return 0, nil
@@ -677,8 +681,8 @@ func (p *Pipeline) Skip(guildID snowflake.ID) bool {
 
 // MonitoredChannels returns (voiceChannelID, textChannelID, connected) for guildID.
 func (p *Pipeline) MonitoredChannels(guildID snowflake.ID) (snowflake.ID, snowflake.ID, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	sess, ok := p.sessions[guildID]
 	if !ok {
 		return 0, 0, false
@@ -906,22 +910,41 @@ func (p *Pipeline) HandleVoiceStateUpdate(vs discord.VoiceState, isBot bool) {
 	}
 
 	// Case 2: Human/other member voice state update -> check live inspector or tracked map.
-	for chID, members := range sess.vcMembers {
-		delete(members, vs.UserID)
-		if len(members) == 0 {
-			delete(sess.vcMembers, chID)
+	// When an inspector is attached, track fallback membership ONLY for the connected VC so
+	// unrelated channels in large guilds do not allocate map entries.
+	vcID := sess.voiceChannelID
+	if inspector != nil {
+		if members := sess.vcMembers[vcID]; members != nil {
+			delete(members, vs.UserID)
+			if len(members) == 0 {
+				delete(sess.vcMembers, vcID)
+			}
 		}
-	}
-	if !isBot && vs.ChannelID != nil && *vs.ChannelID != 0 {
-		members := sess.vcMembers[*vs.ChannelID]
-		if members == nil {
-			members = make(map[snowflake.ID]struct{})
-			sess.vcMembers[*vs.ChannelID] = members
+		if !isBot && vs.ChannelID != nil && *vs.ChannelID == vcID {
+			members := sess.vcMembers[vcID]
+			if members == nil {
+				members = make(map[snowflake.ID]struct{})
+				sess.vcMembers[vcID] = members
+			}
+			members[vs.UserID] = struct{}{}
 		}
-		members[vs.UserID] = struct{}{}
+	} else {
+		for chID, members := range sess.vcMembers {
+			delete(members, vs.UserID)
+			if len(members) == 0 {
+				delete(sess.vcMembers, chID)
+			}
+		}
+		if !isBot && vs.ChannelID != nil && *vs.ChannelID != 0 {
+			members := sess.vcMembers[*vs.ChannelID]
+			if members == nil {
+				members = make(map[snowflake.ID]struct{})
+				sess.vcMembers[*vs.ChannelID] = members
+			}
+			members[vs.UserID] = struct{}{}
+		}
 	}
 
-	vcID := sess.voiceChannelID
 	remaining := len(sess.vcMembers[vcID])
 	if inspector != nil {
 		p.mu.Unlock()
@@ -1092,13 +1115,24 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		wg.Wait()
 	}()
 
-	var ready <-chan prefetchedChunk
+	var (
+		ready      <-chan prefetchedChunk
+		prefetchCh chan struct{}
+	)
 	if len(chunks) >= 2 {
 		ch := make(chan prefetchedChunk, 1)
+		prefetchCh = make(chan struct{}, len(chunks))
 		ready = ch
 		wg.Go(func() {
 			defer close(ch)
-			for _, chunkText := range chunks {
+			for idx, chunkText := range chunks {
+				if idx > 0 {
+					select {
+					case <-prefetchCh:
+					case <-taskCtx.Done():
+						return
+					}
+				}
 				if taskCtx.Err() != nil || sess.skipGen.Load() != startSkipGen {
 					return
 				}
@@ -1122,7 +1156,7 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		})
 	}
 
-	for _, chunkText := range chunks {
+	for idx, chunkText := range chunks {
 		if taskCtx.Err() != nil {
 			return taskCtx.Err()
 		}
@@ -1176,6 +1210,33 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		prov := newUtteranceOpusProvider(res.opusBlob)
 		stream.SetUtterance(prov)
 
+		// Just-in-time prefetch for chunk idx+1: wait until ~chunkPrefetchLead before chunk idx
+		// finishes playing so early /skip avoids wasting CPU on unplayed chunks while preserving
+		// zero inter-chunk gaps.
+		var (
+			prefetchTimer *time.Timer
+			prefetchOnce  sync.Once
+		)
+		triggerNextPrefetch := func() {
+			if prefetchCh == nil || idx+1 >= len(chunks) {
+				return
+			}
+			prefetchOnce.Do(func() {
+				select {
+				case prefetchCh <- struct{}{}:
+				default:
+				}
+			})
+		}
+		if prefetchCh != nil && idx+1 < len(chunks) {
+			estDur := time.Duration(CountLE32OpusFrames(res.opusBlob)) * voice.OpusFrameSizeMs * time.Millisecond
+			if estDur <= chunkPrefetchLead {
+				triggerNextPrefetch()
+			} else {
+				prefetchTimer = time.AfterFunc(estDur-chunkPrefetchLead, triggerNextPrefetch)
+			}
+		}
+
 		pbTimeout := defaultPlaybackTimeout(res.opusBlob)
 		if p.playbackTimeoutFn != nil {
 			pbTimeout = p.playbackTimeoutFn(res.opusBlob)
@@ -1184,11 +1245,23 @@ func (p *Pipeline) playOne(ctx context.Context, sess *guildSession, task Utteran
 		select {
 		case <-taskCtx.Done():
 			pbTimer.Stop()
+			if prefetchTimer != nil {
+				prefetchTimer.Stop()
+			}
 			prov.Skip()
 			return taskCtx.Err()
 		case <-prov.Done():
 			pbTimer.Stop()
+			if prefetchTimer != nil {
+				prefetchTimer.Stop()
+			}
+			if sess.skipGen.Load() == startSkipGen {
+				triggerNextPrefetch()
+			}
 		case <-pbTimer.C:
+			if prefetchTimer != nil {
+				prefetchTimer.Stop()
+			}
 			prov.Skip()
 			prov.Close()
 			return fmt.Errorf("speech: playback timed out after %s (voice/DAVE may be stalled)", pbTimeout)

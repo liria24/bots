@@ -11,7 +11,7 @@ import (
 
 const (
 	DefaultOpenJTalkWorkerBin = "/usr/local/bin/ojt-worker"
-	DefaultOpenJTalkIdleTTL   = 45 * time.Second
+	DefaultOpenJTalkIdleTTL   = 20 * time.Second
 	DefaultOpenJTalkStopGrace = 15 * time.Second
 	defaultOJTHTTPTimeout     = 30 * time.Second
 )
@@ -96,7 +96,7 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 	if !s.cfg.skipJemallocPreload {
 		env = append(env,
 			"LD_PRELOAD=libjemalloc.so.2",
-			"MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2",
+			"MALLOC_CONF=background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:1",
 		)
 	}
 	env = append(env,
@@ -106,7 +106,7 @@ func (s *OpenJTalkSupervisor) BuildChildEnv() []string {
 		"OJT_IDLE_EXIT_TTL="+s.cfg.IdleTTL.String(),
 		"OJT_DIC_DIR="+s.cfg.DicDir,
 		"OJT_VOICE_DIR="+s.cfg.VoiceDir,
-		"OJT_LRU_VOICES=3",
+		"OJT_LRU_VOICES=2",
 		"OJT_LOG_LEVEL="+slogLevelName(s.cfg.LogLevel),
 		"GOMEMLIMIT=32MiB",
 	)

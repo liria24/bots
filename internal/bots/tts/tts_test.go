@@ -592,51 +592,42 @@ func TestVoiceResolutionPriorityAndPrewarmRollbackAndDBErrorGuard(t *testing.T) 
 	}
 	<-ready
 
-	// M-1: First TYPING_START prewarm fails (400) -> cooldown rolls back -> immediate retry succeeds!
-	b.handleTypingStart(guildID, tcID, userVV, false)
-	time.Sleep(80 * time.Millisecond)
-	b.handleTypingStart(guildID, tcID, userVV, false)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(calls)
-		mu.Unlock()
-		if n >= 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// M-1: First /join prewarm fails (400) -> cooldown rolls back -> immediate retry succeeds with unclaimed=false (1 VC).
+	b.runJoinPrewarm(guildID, 14)
+	b.runJoinPrewarm(guildID, 14)
 	mu.Lock()
-	if len(calls) != 1 || !calls[0].Unclaimed || calls[0].StyleIDs[0] != 14 {
+	if len(calls) != 1 || calls[0].Unclaimed || calls[0].StyleIDs[0] != 14 {
 		mu.Unlock()
-		t.Fatalf("M-1: expected retry after failed prewarm rollback to succeed, got %+v", calls)
+		t.Fatalf("M-1: expected retry after failed prewarm rollback to succeed with unclaimed=false, got %+v", calls)
 	}
 	mu.Unlock()
 
-	// M-2: Closing DB causes settings lookup error for uncached entries -> resolveUserSynthesisRequest returns err and TYPING_START skips prewarm.
+	// M-2: Closing DB causes settings lookup error for uncached entries -> resolveUserSynthesisRequest returns err and /join prewarm skips.
 	b.invalidateGuildSettings(guildID.String())
 	b.invalidateUserPref("", userVV.String())
 	_ = st.Close(ctx)
-	if _, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userVV.String()); err == nil {
+	fallbackReq, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userVV.String())
+	if err == nil {
 		t.Fatal("M-2: expected error from resolveUserSynthesisRequest when store is closed")
 	}
+	if fallbackReq.Provider != speech.DefaultProvider || fallbackReq.StyleID != speech.DefaultStyleID {
+		t.Fatalf("M-2: expected error fallback to preserve DefaultProvider and DefaultStyleID, got %+v", fallbackReq)
+	}
 	callsBefore := verHits.Load()
-	b.handleTypingStart(guildID, tcID, userVV, false)
+	b.handleJoinPrewarm(guildID, userVV)
 	time.Sleep(50 * time.Millisecond)
 	if verHits.Load() != callsBefore {
-		t.Fatal("M-2: expected TYPING_START skipped on DB lookup error")
+		t.Fatal("M-2: expected /join prewarm skipped on DB lookup error")
 	}
 }
 
-func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
+func TestTTSSettingsCacheWarmAndInvalidation(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	guildID := snowflake.ID(600)
-	vcID := snowflake.ID(601)
-	tcID := snowflake.ID(602)
 	userID := snowflake.ID(603)
 
 	_ = st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
@@ -647,24 +638,8 @@ func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
 		GuildID: guildID.String(), UserID: userID.String(), Provider: speech.ProviderVoicevox, StyleID: 21, SpeedScale: 1.1,
 	})
 
-	var prewarmHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/version":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`"0.17.1"`))
-		case "/v1/prewarm":
-			prewarmHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"results":[]}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
 	now := time.Unix(1750000000, 0).UTC()
-	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: srv.URL}}, st, nil, nil)
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote, URL: "http://127.0.0.1:1"}}, st, nil, nil)
 	b.nowFn = func() time.Time { return now }
 	b.pipeline.SetVoiceManager(fakeVoiceMgr{}, snowflake.ID(999))
 	defer func() { _ = b.Shutdown(ctx) }()
@@ -693,28 +668,6 @@ func TestTTSSettingsCacheWarmAndTypingPreGate(t *testing.T) {
 	if _, _, _, err := b.resolveUserSynthesisRequest(ctx, guildID.String(), userID.String()); err == nil {
 		t.Fatal("expected DB error after global user invalidation with closed reader")
 	}
-
-	// Typing pre-gate: suppresses duplicate checks within 30s and resets after invalidation or rollback.
-	if !b.claimTypingGate(guildID, userID) {
-		t.Fatal("expected initial claimTypingGate allowed")
-	}
-	if b.claimTypingGate(guildID, userID) {
-		t.Fatal("expected duplicate claimTypingGate blocked within 30s")
-	}
-	b.rollbackTypingGate(guildID, userID)
-	if !b.claimTypingGate(guildID, userID) {
-		t.Fatal("expected claimTypingGate allowed after rollback")
-	}
-	b.invalidateUserPref(guildID.String(), userID.String())
-	if !b.claimTypingGate(guildID, userID) {
-		t.Fatal("expected claimTypingGate allowed after user invalidation")
-	}
-	now = now.Add(31 * time.Second)
-	if !b.claimTypingGate(guildID, userID) {
-		t.Fatal("expected claimTypingGate allowed after 30s cooldown")
-	}
-	_ = vcID
-	_ = tcID
 	_ = st.Close(ctx)
 }
 
@@ -875,9 +828,14 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	}
 	defer st.Close(ctx)
 
+	type prewarmReq struct {
+		StyleIDs  []int `json:"style_ids"`
+		Unclaimed bool  `json:"unclaimed"`
+	}
 	var (
-		totalHits   atomic.Int32
-		prewarmHits atomic.Int32
+		totalHits    atomic.Int32
+		prewarmMu    sync.Mutex
+		prewarmCalls []prewarmReq
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		totalHits.Add(1)
@@ -886,7 +844,11 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`"0.17.1"`))
 		case "/v1/prewarm":
-			prewarmHits.Add(1)
+			var req prewarmReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			prewarmMu.Lock()
+			prewarmCalls = append(prewarmCalls, req)
+			prewarmMu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
 		default:
@@ -900,6 +862,7 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 	defer func() { _ = b.Shutdown(ctx) }()
 
 	guildID := snowflake.ID(100)
+	guildID2 := snowflake.ID(101)
 	vcID := snowflake.ID(200)
 	tcID := snowflake.ID(300)
 	userVV := snowflake.ID(2)
@@ -912,46 +875,45 @@ func TestDelayedPrewarmSkippedWhenDisconnectedAndRollsBackLease(t *testing.T) {
 		GuildID: guildID.String(), UserID: userVV.String(), Provider: speech.ProviderVoicevox, StyleID: 14, SpeedScale: 1.0,
 	})
 
-	// 1. Disconnected delayed typing prewarm must skip HTTP and roll back the cooldown lease.
-	lease, ok := b.prewarm.TryAcquirePrewarm(14)
-	if !ok {
-		t.Fatal("expected initial TryAcquirePrewarm(14) to succeed")
-	}
-	if _, locked := b.prewarm.TryAcquirePrewarm(14); locked {
-		t.Fatal("expected style 14 cooldown to be held while lease is active")
-	}
-	b.runTypingPrewarm(guildID, 14, lease)
-	if got := totalHits.Load(); got != 0 {
-		t.Fatalf("expected 0 HTTP hits when disconnected during runTypingPrewarm, got %d", got)
-	}
-	probeLease, ok := b.prewarm.TryAcquirePrewarm(14)
-	if !ok {
-		t.Fatal("expected prewarm cooldown rolled back after disconnected runTypingPrewarm")
-	}
-	b.prewarm.Rollback(probeLease)
-
-	// 2. Disconnected delayed /join prewarm must skip HTTP and leave cooldown unlocked.
+	// 1. Disconnected delayed /join prewarm must skip HTTP and leave cooldown unlocked.
 	b.runJoinPrewarm(guildID, 14)
 	b.handleJoinPrewarm(guildID, userVV)
 	time.Sleep(50 * time.Millisecond)
 	if got := totalHits.Load(); got != 0 {
 		t.Fatalf("expected 0 HTTP hits when disconnected during join prewarm, got %d", got)
 	}
-	probeLease2, ok := b.prewarm.TryAcquirePrewarm(14)
+	probeLease, ok := b.prewarm.TryAcquirePrewarm(14)
 	if !ok {
 		t.Fatal("expected prewarm cooldown unlocked after disconnected join prewarm")
 	}
-	b.prewarm.Rollback(probeLease2)
+	b.prewarm.Rollback(probeLease)
 
-	// 3. Connected sanity check: runJoinPrewarm sends /v1/prewarm.
+	// 2. Single active VC: runJoinPrewarm sends unclaimed=false.
 	ready := make(chan error, 1)
 	if err := b.pipeline.Join(ctx, guildID, vcID, tcID, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { ready <- err }); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	<-ready
 	b.runJoinPrewarm(guildID, 14)
-	if got := prewarmHits.Load(); got != 1 {
-		t.Fatalf("expected 1 /v1/prewarm hit when connected, got %d", got)
+
+	// 3. Multi-VC (activeVCs > 1): runJoinPrewarm sends unclaimed=true so joining never evicts MinDwell slots.
+	ready2 := make(chan error, 1)
+	if err := b.pipeline.Join(ctx, guildID2, vcID+1, tcID+1, map[snowflake.ID]struct{}{userVV: {}}, func(err error) { ready2 <- err }); err != nil {
+		t.Fatalf("Join guild 2: %v", err)
+	}
+	<-ready2
+	b.runJoinPrewarm(guildID2, 22)
+
+	prewarmMu.Lock()
+	defer prewarmMu.Unlock()
+	if len(prewarmCalls) != 2 {
+		t.Fatalf("expected 2 /v1/prewarm calls, got %+v", prewarmCalls)
+	}
+	if prewarmCalls[0].Unclaimed || prewarmCalls[0].StyleIDs[0] != 14 {
+		t.Fatalf("expected single-VC join prewarm unclaimed=false style=14, got %+v", prewarmCalls[0])
+	}
+	if !prewarmCalls[1].Unclaimed || prewarmCalls[1].StyleIDs[0] != 22 {
+		t.Fatalf("expected multi-VC join prewarm unclaimed=true style=22, got %+v", prewarmCalls[1])
 	}
 }
 
@@ -1014,14 +976,10 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 	<-r1
 	<-r2
 
-	lease1, ok := b.prewarm.TryAcquirePrewarm(11)
-	if !ok {
-		t.Fatal("TryAcquirePrewarm(11) failed")
-	}
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		b.runTypingPrewarm(g1, 11, lease1)
+		b.runJoinPrewarm(g1, 11)
 	}()
 	done2 := make(chan struct{})
 	go func() {
@@ -1040,7 +998,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 		t.Fatal("timed out waiting for guild 2 prewarm start")
 	}
 
-	// Leaving guild 1 cancels ONLY guild 1's prewarm and rolls back its typing lease.
+	// Leaving guild 1 cancels ONLY guild 1's prewarm and rolls back its prewarm lease.
 	if !b.pipeline.Leave(ctx, g1) {
 		t.Fatal("Leave(g1) returned false")
 	}
@@ -1052,7 +1010,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 	select {
 	case <-done1:
 	case <-time.After(time.Second):
-		t.Fatal("expected runTypingPrewarm(g1) to return after cancel")
+		t.Fatal("expected runJoinPrewarm(g1) to return after cancel")
 	}
 	select {
 	case <-canceled[22]:
@@ -1060,7 +1018,7 @@ func TestInFlightPrewarmCanceledOnGuildLeaveAndZeroVC(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	if probe, ok := b.prewarm.TryAcquirePrewarm(11); !ok {
-		t.Fatal("expected guild 1 typing lease rolled back after cancel")
+		t.Fatal("expected guild 1 prewarm lease rolled back after cancel")
 	} else {
 		b.prewarm.Rollback(probe)
 	}
@@ -1421,7 +1379,7 @@ func TestChibiTTSComponentsV2AndModals(t *testing.T) {
 	}
 }
 
-func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
+func TestChibiTTSPrewarmSkipsVoicevox(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {
@@ -1486,18 +1444,13 @@ func TestChibiTTSPrewarmSkipsVoicevoxAndRollsBackTypingGate(t *testing.T) {
 	}
 
 	b.handleJoinPrewarm(guildID, userChibi)
-	b.handleTypingStart(guildID, tcID, userChibi, false)
-	// Wait briefly for the async prewarm goroutines to fail on missing local models and roll back the typing gate.
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 
 	if got := vvPrewarmHits.Load(); got != 0 {
 		t.Fatalf("expected 0 voicevox-go prewarm/version hits for Chibi user, got %d", got)
 	}
 	if b.Chibi().IsLoaded() {
 		t.Fatal("expected ChibiProvider to remain unloaded when model files are missing")
-	}
-	if !b.claimTypingGate(guildID, userChibi) {
-		t.Fatal("expected typing gate rolled back after failed Chibi prewarm")
 	}
 
 	// Leaving last VC (0-VC transition) schedules Chibi unload without panicking.
@@ -2241,5 +2194,46 @@ func TestTTSRejectsNaNAndInfParams(t *testing.T) {
 	}
 	if _, _, _, _, err := b.patchUserVoice(ctx, "g1", "u1", nil, &inf); err == nil {
 		t.Fatal("expected Inf speed rejected by patchUserVoice")
+	}
+}
+
+func TestNewGuildDefaultsToVoicevoxWhilePreservingExistingOpenJTalk(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close(ctx)
+
+	b := NewBot(Config{Voicevox: VoicevoxConfig{Mode: speech.VoicevoxModeRemote}}, st, nil, nil)
+	defer func() { _ = b.Shutdown(ctx) }()
+
+	// Unconfigured guild resolves to VOICEVOX StyleID=3 (Zundamon Normal).
+	reqNew, cfgNew, srcNew, err := b.resolveUserSynthesisRequest(ctx, "guild-brand-new", "user-1")
+	if err != nil {
+		t.Fatalf("resolveUserSynthesisRequest new guild: %v", err)
+	}
+	if srcNew != "guild_default" || cfgNew.DefaultProvider != speech.ProviderVoicevox ||
+		reqNew.Provider != speech.ProviderVoicevox || reqNew.StyleID != speech.DefaultStyleID {
+		t.Fatalf("expected new guild VOICEVOX default (style=%d), got req=%+v cfg=%+v src=%q",
+			speech.DefaultStyleID, reqNew, cfgNew, srcNew)
+	}
+	if got := b.resolveAutocompleteProvider(ctx, "guild-brand-new", "user-1", "settings", ""); got != speech.ProviderVoicevox {
+		t.Fatalf("expected autocomplete provider voicevox for new guild, got %q", got)
+	}
+
+	// Existing guild configured as Open JTalk stays Open JTalk untouched.
+	if err := st.UpsertTTSGuildSettings(ctx, store.TTSGuildSettings{
+		GuildID: "guild-legacy-ojt", DefaultProvider: speech.ProviderOpenJTalk, DefaultVoiceID: speech.DefaultOpenJTalkVoiceID,
+		StyleID: speech.DefaultStyleID, SpeedScale: 1.0, VolumePercent: 100, MaxChars: 90, AutoReadTextInVoice: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqOld, _, srcOld, err := b.resolveUserSynthesisRequest(ctx, "guild-legacy-ojt", "user-2")
+	if err != nil {
+		t.Fatalf("resolveUserSynthesisRequest legacy guild: %v", err)
+	}
+	if srcOld != "guild_default" || reqOld.Provider != speech.ProviderOpenJTalk || reqOld.VoiceID != speech.DefaultOpenJTalkVoiceID {
+		t.Fatalf("expected existing Open JTalk guild preserved, got req=%+v src=%q", reqOld, srcOld)
 	}
 }

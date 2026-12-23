@@ -14,8 +14,9 @@ const (
 	// HardMaxChunkRunes enforces the strict <= 100 character cap per /synthesis call.
 	HardMaxChunkRunes = 100
 	// DefaultMaxMessageChunks caps chunks queued per Discord message (appending "以下省略" when exceeded).
-	DefaultMaxMessageChunks = 5
+	DefaultMaxMessageChunks = 3
 	minChunkRunes           = 40
+	maxConsecutiveIdentical = 4
 )
 
 var (
@@ -92,7 +93,71 @@ func SanitizeDiscordText(raw string) string {
 		s = italicAsteriskPat.ReplaceAllString(s, "$1")
 	}
 	s = stripEmojiAndSymbols(s)
-	return collapseWhitespace(s)
+	return collapseDuplicatePlaceholders(collapseWhitespace(s))
+}
+
+func collapseDuplicatePlaceholders(s string) string {
+	if !strings.Contains(s, "URL省略") && !strings.Contains(s, "コード省略") && !strings.Contains(s, "伏せ字") {
+		return s
+	}
+	fields := strings.Fields(s)
+	if len(fields) <= 1 {
+		return s
+	}
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if len(out) > 0 && out[len(out)-1] == f && (f == "URL省略" || f == "コード省略" || f == "伏せ字") {
+			continue
+		}
+		out = append(out, f)
+	}
+	if len(out) == len(fields) {
+		return s
+	}
+	return strings.Join(out, " ")
+}
+
+// capExcessiveRuneRuns caps 5+ consecutive identical non-digit runes to maxConsecutiveIdentical (4)
+// AFTER dictionary substitution so numeric strings (e.g. "100000円") and regex dict rules are never broken.
+func capExcessiveRuneRuns(s string) string {
+	var (
+		b         strings.Builder
+		allocated bool
+		prev      rune
+		runLen    int
+	)
+	for i, r := range s {
+		if r == prev && !unicode.IsDigit(r) {
+			runLen++
+			if runLen > maxConsecutiveIdentical {
+				if !allocated {
+					b.Grow(len(s))
+					b.WriteString(s[:i])
+					allocated = true
+				}
+				continue
+			}
+		} else {
+			prev = r
+			runLen = 1
+		}
+		if allocated {
+			b.WriteRune(r)
+		}
+	}
+	if !allocated {
+		return s
+	}
+	return b.String()
+}
+
+func hasPronounceableRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func collapseWhitespace(s string) string {
@@ -289,6 +354,10 @@ func ChunkTextWithRules(raw string, rules []DictRule, maxRunes int) []string {
 }
 
 func chunkSanitizedText(cleaned string, maxRunes int) []string {
+	cleaned = capExcessiveRuneRuns(cleaned)
+	if !hasPronounceableRune(cleaned) {
+		return nil
+	}
 
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxChunkRunes
@@ -308,7 +377,7 @@ func chunkSanitizedText(cleaned string, maxRunes int) []string {
 
 	flushCurrent := func() {
 		txt := strings.TrimSpace(current.String())
-		if txt != "" {
+		if txt != "" && hasPronounceableRune(txt) {
 			chunks = append(chunks, txt)
 		}
 		current.Reset()
@@ -368,7 +437,7 @@ func chunkSanitizedText(cleaned string, maxRunes int) []string {
 			segRunes := 0
 			for i, r := range clause {
 				if segRunes == maxRunes {
-					if part := strings.TrimSpace(clause[segStart:i]); part != "" {
+					if part := strings.TrimSpace(clause[segStart:i]); part != "" && hasPronounceableRune(part) {
 						chunks = append(chunks, part)
 					}
 					segStart = i
@@ -378,7 +447,7 @@ func chunkSanitizedText(cleaned string, maxRunes int) []string {
 				segRunes++
 			}
 			if segStart < len(clause) {
-				if part := strings.TrimSpace(clause[segStart:]); part != "" {
+				if part := strings.TrimSpace(clause[segStart:]); part != "" && hasPronounceableRune(part) {
 					chunks = append(chunks, part)
 				}
 			}

@@ -124,7 +124,7 @@ static void ojt_voice_close(OjtVoice *v) {
 
 static OpusEncoder *ojt_create_opus_encoder(int sample_rate, int bitrate, int complexity, int *out_err) {
 	int err = OPUS_OK;
-	OpusEncoder *enc = opus_encoder_create((opus_int32)sample_rate, 1, OPUS_APPLICATION_AUDIO, &err);
+	OpusEncoder *enc = opus_encoder_create((opus_int32)sample_rate, 1, OPUS_APPLICATION_VOIP, &err);
 	if (err != OPUS_OK || enc == NULL) {
 		if (out_err != NULL) {
 			*out_err = err;
@@ -335,8 +335,8 @@ import (
 const (
 	ojtSampleRate     = 48000
 	ojtFrameSamples   = 960 // 20ms at 48kHz
-	ojtOpusBitrate    = 64000
-	ojtOpusComplexity = 5
+	ojtOpusBitrate    = 24000
+	ojtOpusComplexity = 3
 	ojtBatchFrames    = 20 // 400ms per batch flush
 	ojtBatchBufBytes  = 32 * 1024
 )

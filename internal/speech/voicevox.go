@@ -24,10 +24,10 @@ import (
 const (
 	maxSynthesisWAVBytes   int64 = 16 * 1024 * 1024
 	maxSynthesisOpusBytes  int64 = 8 * 1024 * 1024
-	defaultVoicevoxBitrate       = 32000
+	defaultVoicevoxBitrate       = 24000
 	defaultCatalogSyncTTL        = 6 * time.Hour
 
-	// DefaultPrewarmCooldown suppresses duplicate TYPING_START prewarms for the same style_id.
+	// DefaultPrewarmCooldown suppresses duplicate prewarms for the same style_id.
 	DefaultPrewarmCooldown = 30 * time.Second
 )
 
@@ -157,6 +157,7 @@ type VoicevoxClient struct {
 	onModelUsed  func(modelKey string)
 	policyWarned atomic.Bool
 	syncSF       singleflight.Group
+	synthSem     chan struct{}
 
 	activityMu   sync.Mutex
 	inFlight     int
@@ -241,6 +242,16 @@ func WithVoicevoxOnModelUsed(fn func(modelKey string)) VoicevoxOption {
 	}
 }
 
+// WithVoicevoxMaxConcurrency bounds concurrent POST /v1/tts synthesis requests sent to voicevox-go
+// so simultaneous ONNX vocoder peak RAM stays bounded and VVM slots remain evictable under multi-VC load.
+func WithVoicevoxMaxConcurrency(maxConc int) VoicevoxOption {
+	return func(c *VoicevoxClient) {
+		if maxConc >= 1 && maxConc <= 8 {
+			c.synthSem = make(chan struct{}, maxConc)
+		}
+	}
+}
+
 // NewVoicevoxClient creates a voicevox-go client backed by WakeupGate and tts_cache.db.
 func NewVoicevoxClient(
 	baseURL string,
@@ -265,6 +276,7 @@ func NewVoicevoxClient(
 		catalogTTL: defaultCatalogSyncTTL,
 		logger:     logger.With(slog.String("component", "speech-voicevox")),
 		nowFn:      time.Now,
+		synthSem:   make(chan struct{}, DefaultVoicevoxMaxConcurrency),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -400,6 +412,15 @@ func (c *VoicevoxClient) SynthesizeRaw(ctx context.Context, req SynthesisRequest
 	}
 	endActivity := c.beginActivity()
 	defer endActivity()
+
+	if c.synthSem != nil {
+		select {
+		case c.synthSem <- struct{}{}:
+			defer func() { <-c.synthSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	var gen uint64
 	if c.supervisor != nil {
@@ -706,6 +727,12 @@ type prewarmRequest struct {
 	Unclaimed bool  `json:"unclaimed"`
 }
 
+type prewarmResponseBody struct {
+	Results []struct {
+		ModelID string `json:"model_id"`
+	} `json:"results"`
+}
+
 // Prewarm requests voicevox-go to preload styleIDs ahead of synthesis.
 func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed bool) error {
 	if len(styleIDs) == 0 {
@@ -734,21 +761,21 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 		}
 	}
 
-	err := c.postPrewarm(ctx, styleIDs, unclaimed)
+	modelIDs, err := c.postPrewarm(ctx, styleIDs, unclaimed)
 	if err != nil {
 		if c.supervisor != nil {
 			if ctx.Err() == nil && isEmbeddedRetryable(err) {
 				if recErr := c.supervisor.RecoverFromError(ctx, gen); recErr != nil {
 					return recErr
 				}
-				err = c.postPrewarm(ctx, styleIDs, unclaimed)
+				modelIDs, err = c.postPrewarm(ctx, styleIDs, unclaimed)
 			}
 		} else if c.wakeup != nil && isRemoteRetryable(err) {
 			c.wakeup.MarkPossiblySleeping()
 			if wakeErr := c.wakeup.EnsureAwake(ctx); wakeErr != nil {
 				return wakeErr
 			}
-			err = c.postPrewarm(ctx, styleIDs, unclaimed)
+			modelIDs, err = c.postPrewarm(ctx, styleIDs, unclaimed)
 		}
 		if err != nil {
 			return err
@@ -763,43 +790,67 @@ func (c *VoicevoxClient) Prewarm(ctx context.Context, styleIDs []int, unclaimed 
 			c.prewarm.RecordActivity(id)
 		}
 	}
-	for _, id := range styleIDs {
-		c.notifyModelUsed("", id)
+	if len(modelIDs) > 0 {
+		for _, mid := range modelIDs {
+			c.notifyModelUsed(mid, 0)
+		}
+	} else {
+		for _, id := range styleIDs {
+			c.notifyModelUsed("", id)
+		}
 	}
 	c.SyncCatalogIfNeeded()
 	return nil
 }
 
-func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclaimed bool) error {
+func (c *VoicevoxClient) postPrewarm(ctx context.Context, styleIDs []int, unclaimed bool) ([]string, error) {
 	bodyBytes, err := json.Marshal(prewarmRequest{
 		StyleIDs:  styleIDs,
 		Unclaimed: unclaimed,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/prewarm", bytes.NewReader(bodyBytes))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.applyAuth(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return &voicevoxTransportError{op: "/v1/prewarm", err: err}
+		return nil, &voicevoxTransportError{op: "/v1/prewarm", err: err}
 	}
 	defer drainAndCloseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return &voicevoxHTTPError{
+		return nil, &voicevoxHTTPError{
 			op:     "/v1/prewarm",
 			status: resp.StatusCode,
 			body:   strings.TrimSpace(string(body)),
 		}
 	}
-	return nil
+
+	var parsed prewarmResponseBody
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&parsed); err != nil {
+		return nil, nil
+	}
+	var modelIDs []string
+	seen := make(map[string]struct{}, len(parsed.Results))
+	for _, r := range parsed.Results {
+		mid := strings.TrimSpace(r.ModelID)
+		if mid == "" {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+		modelIDs = append(modelIDs, mid)
+	}
+	return modelIDs, nil
 }
 
 type unloadRequest struct {
