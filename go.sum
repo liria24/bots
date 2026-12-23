@@ -4,10 +4,6 @@ github.com/disgoorg/disgo v0.21.1-0.20261222031225-0b150d98e480 h1:9oPfiEFSEx8gf
 github.com/disgoorg/disgo v0.21.1-0.20261222031225-0b150d98e480/go.mod h1:JtsyZgKzz8ZFZZ0pxew7hz/BtVzkLnpGccuxFcQaIeA=
 github.com/disgoorg/godave v0.3.0 h1:37F3ZuiMd8/EXeoCtTeE8iP2eT2nWsfEa4/ITwoKfe4=
 github.com/disgoorg/godave v0.3.0/go.mod h1:OreAC3hpabr39bMVA+jwOVDq1EUPXH5A0XUBiZaDI1Y=
-github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca h1:028G6kghUaQCrukw4sAEiijdhnv14vg4IqudJLu1cZs=
-github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca/go.mod h1:X5N0QoCLqX7wmrSMDa2nGoMna47Svv5phmllHYnjMvM=
-github.com/disgoorg/godave/libdave v0.3.1-0.20261121145628-b817bbd1f6ca h1:wcFChAgqEUEa8SOodpDX4cdNE1ZWuukDtbkER1gbc0Y=
-github.com/disgoorg/godave/libdave v0.3.1-0.20261121145628-b817bbd1f6ca/go.mod h1:CxundbQ722MpK3vD31kaOAxbu1+cFnnEKQDqQ7rpxEM=
 github.com/disgoorg/json/v2 v2.0.0 h1:U16yy/ARK7/aEpzjjqK1b/KaqqGHozUdeVw/DViEzQI=
 github.com/disgoorg/json/v2 v2.0.0/go.mod h1:jZTBC0nIE1WeetSEI3/Dka8g+qglb4FPVmp5I5HpEfI=
 github.com/disgoorg/omit v1.0.0 h1:y0LkVUOyUHT8ZlnhIAeOZEA22UYykeysK8bLJ0SfT78=

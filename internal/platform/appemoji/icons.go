@@ -9,12 +9,6 @@ import (
 )
 
 const (
-	// TTS application emoji names.
-	EmojiTTSOpenJTalk = "tts_openjtalk"
-	EmojiTTSChibi     = "tts_chibi"
-	EmojiTTSVoicevox  = "tts_voicevox"
-	EmojiTTSDice      = "tts_dice"
-
 	// vrc-items application emoji names.
 	EmojiVRCBooth = "vrc_booth"
 	EmojiVRCFree  = "vrc_free"
@@ -27,16 +21,6 @@ const (
 type Spec struct {
 	Name string
 	PNG  []byte
-}
-
-// TTSSpecs returns the deterministic branded PNG specs for the TTS bot.
-func TTSSpecs() []Spec {
-	return []Spec{
-		{Name: EmojiTTSOpenJTalk, PNG: renderWaveBadge(color.RGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF})},
-		{Name: EmojiTTSChibi, PNG: renderSparkleBadge(color.RGBA{R: 0x8B, G: 0x5C, B: 0xF6, A: 0xFF})},
-		{Name: EmojiTTSVoicevox, PNG: renderBarsBadge(color.RGBA{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF})},
-		{Name: EmojiTTSDice, PNG: renderDiceBadge(color.RGBA{R: 0x3B, G: 0x82, B: 0xF6, A: 0xFF})},
-	}
 }
 
 // VRCItemsSpecs returns the deterministic branded PNG specs for the vrc-items bot.
@@ -175,75 +159,16 @@ func encodePNG(img *image.RGBA) []byte {
 
 var white = color.RGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
 
-// renderWaveBadge renders a smooth sine wave (Open JTalk).
-func renderWaveBadge(bg color.RGBA) []byte {
-	img := newRoundedBadge(bg)
-	const steps = 28
-	var prevX, prevY float64
-	for i := 0; i <= steps; i++ {
-		t := float64(i) / steps
-		x := 13.0 + t*38.0
-		y := 32.0 - math.Sin(t*2*math.Pi)*12.0
-		if i > 0 {
-			fillSegment(img, prevX, prevY, x, y, 3.0, white)
-		}
-		prevX, prevY = x, y
-	}
-	return encodePNG(img)
-}
-
-// renderSparkleBadge renders a 4-point star sparkle (Chibi-TTS).
-func renderSparkleBadge(bg color.RGBA) []byte {
-	img := newRoundedBadge(bg)
-	const cx, cy = 32.0, 32.0
-	for y := 10; y <= 54; y++ {
-		for x := 10; x <= 54; x++ {
-			dx := math.Abs(float64(x)+0.5-cx) / 19.0
-			dy := math.Abs(float64(y)+0.5-cy) / 19.0
-			// Concave astroid-like star: dx^0.55 + dy^0.55 <= 1.0
-			val := math.Pow(dx, 0.55) + math.Pow(dy, 0.55)
-			if val <= 1.0 {
-				blendPixel(img, x, y, white, 1.0)
-			} else if val < 1.10 {
-				blendPixel(img, x, y, white, (1.10-val)/0.10)
-			}
-		}
-	}
-	return encodePNG(img)
-}
-
-// renderBarsBadge renders 3 symmetric voice level bars (VOICEVOX).
-func renderBarsBadge(bg color.RGBA) []byte {
-	img := newRoundedBadge(bg)
-	fillRoundedRect(img, 14, 24, 22, 40, 3.5, white)
-	fillRoundedRect(img, 28, 13, 36, 51, 3.5, white)
-	fillRoundedRect(img, 42, 21, 50, 43, 3.5, white)
-	return encodePNG(img)
-}
-
-// renderDiceBadge renders a 5-pip die face (random voice reroll).
-func renderDiceBadge(bg color.RGBA) []byte {
-	img := newRoundedBadge(bg)
-	fillRoundedRect(img, 14, 14, 50, 50, 6.0, white)
-	for _, p := range [][2]float64{{23, 23}, {41, 23}, {32, 32}, {23, 41}, {41, 41}} {
-		fillCircle(img, p[0], p[1], 3.3, bg)
-	}
-	return encodePNG(img)
-}
-
 // renderBagBadge renders a shopping bag (BOOTH).
 func renderBagBadge(bg color.RGBA) []byte {
 	img := newRoundedBadge(bg)
-	// Handle arc
 	for i := 0; i <= 20; i++ {
 		ang := math.Pi + (float64(i)/20.0)*math.Pi
 		x := 32.0 + math.Cos(ang)*9.0
 		y := 25.0 + math.Sin(ang)*9.0
 		fillCircle(img, x, y, 2.5, white)
 	}
-	// Bag body
 	fillRoundedRect(img, 16, 24, 48, 50, 4.0, white)
-	// Cutout notch detail
 	fillCircle(img, 25, 30, 2.0, bg)
 	fillCircle(img, 39, 30, 2.0, bg)
 	return encodePNG(img)
@@ -252,7 +177,6 @@ func renderBagBadge(bg color.RGBA) []byte {
 // renderTagBadge renders a price tag (Free item).
 func renderTagBadge(bg color.RGBA) []byte {
 	img := newRoundedBadge(bg)
-	// Diamond-angled tag shape centered nicely
 	fillRoundedRect(img, 16, 20, 48, 44, 5.0, white)
 	fillCircle(img, 23, 32, 3.2, bg)
 	fillRoundedRect(img, 31, 29, 43, 35, 2.5, bg)

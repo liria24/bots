@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/liria24/bots/internal/bots/liria"
-	"github.com/liria24/bots/internal/bots/tts"
 	vrcitemsbot "github.com/liria24/bots/internal/bots/vrcitems"
 	"github.com/liria24/bots/internal/platform"
 	"github.com/liria24/bots/internal/platform/authz"
@@ -25,13 +24,6 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "import-booth-kv" {
 		if err := runImportBoothKV(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "import-booth-kv error: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "smoke-tts" {
-		if err := runSmokeTTS(); err != nil {
-			fmt.Fprintf(os.Stderr, "smoke-tts error: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -55,7 +47,7 @@ func runServer() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Initialize separated SQLite databases (bots.db + tts_cache.db) and run startup migrations
+	// Initialize SQLite database (bots.db) and run startup migrations
 	// AFTER Railway Volume is mounted (never in preDeploy).
 	st, err := store.Open(ctx, cfg.DataDir)
 	if err != nil {
@@ -81,7 +73,6 @@ func runServer() error {
 	// overwrites the synced owner set for that bot's application.
 	az := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 	vrcAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
-	ttsAz := authz.NewAuthorizer(st, cfg.LiriaOwnerUserIDs, nil)
 
 	liriaBot := liria.NewBot(cfg.LiriaToken, st, registry, az, logger)
 
@@ -112,14 +103,11 @@ func runServer() error {
 		SourceRegistry:     vrcSources,
 	}, st, vrcAz, onboarding, alertHook, logger)
 
-	ttsBot := tts.NewBot(cfg.TTSConfig(), st, ttsAz, logger)
-
 	var sup *platform.Supervisor
 	httpMod := httpserver.NewServer(
 		httpserver.Config{
-			Addr:                 cfg.HTTPAddr,
-			PublicBaseURL:        cfg.PublicBaseURL,
-			TelemetryBearerToken: cfg.TelemetryBearerToken,
+			Addr:          cfg.HTTPAddr,
+			PublicBaseURL: cfg.PublicBaseURL,
 		},
 		verifier,
 		az,
@@ -133,13 +121,10 @@ func runServer() error {
 		},
 		logger,
 	)
-	httpMod.SetTelemetryProvider(func(ctx context.Context) (any, error) {
-		return ttsBot.TelemetrySnapshot(ctx)
-	})
 
 	sup = platform.NewSupervisor(
 		logger,
-		[]platform.Module{liriaBot, vrcBot, ttsBot, httpMod},
+		[]platform.Module{liriaBot, vrcBot, httpMod},
 		platform.WithShutdownTimeout(25*time.Second),
 	)
 
