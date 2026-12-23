@@ -4,12 +4,9 @@ go 1.27.5
 
 require (
 	github.com/disgoorg/disgo v0.21.1-0.20261222031225-0b150d98e480
-	github.com/disgoorg/godave v0.3.0
-	github.com/disgoorg/godave/golibdave v0.3.1-0.20261121145628-b817bbd1f6ca
 	github.com/disgoorg/omit v1.0.0
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/gorilla/websocket v1.5.3
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
@@ -18,10 +15,11 @@ require (
 )
 
 require (
-	github.com/disgoorg/godave/libdave v0.3.1-0.20261121145628-b817bbd1f6ca // indirect
+	github.com/disgoorg/godave v0.3.0 // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.2.2 // indirect

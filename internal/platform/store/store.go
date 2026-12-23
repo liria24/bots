@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	sqlite "modernc.org/sqlite"
 )
@@ -27,44 +26,22 @@ type dbPair struct {
 	path   string
 }
 
-type pendingCacheTouch struct {
-	hits         int
-	lastAccessed time.Time
-}
-
 const (
-	botsCacheSizeKB        = -1000 // ~1 MiB per conn
-	botsReaderMaxConns     = 4
-	ttsCacheSizeKB         = -1000 // ~1 MiB per conn
-	ttsCacheReaderMaxConns = 4
+	botsCacheSizeKB    = -1000 // ~1 MiB per conn
+	botsReaderMaxConns = 4
 )
 
-// Store manages two separated SQLite databases (bots.db and tts_cache.db),
-// each split into a single-connection immediate-locking writer pool and a
-// bounded query_only reader pool (up to 4 concurrent readers, 2 idle).
+// Store manages the bots.db SQLite database split into a single-connection
+// immediate-locking writer pool and a bounded query_only reader pool.
 type Store struct {
-	dataDir  string
-	bots     dbPair
-	ttsCache dbPair
-
-	flushMu       sync.Mutex
-	touchMu       sync.Mutex
-	pendingTouch  map[string]pendingCacheTouch
-	lastTouchSync map[[16]byte]time.Time
-	touchFlushCh  chan struct{}
-	touchStopCh   chan struct{}
-	touchDoneCh   chan struct{}
-
-	cacheKeysMu        sync.RWMutex
-	knownCacheKeys     map[[16]byte]uint16
-	knownCacheEntries  int
-	maxTTSCacheEntries int
+	dataDir string
+	bots    dbPair
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Open initializes bots.db and tts_cache.db inside dataDir and runs startup migrations.
+// Open initializes bots.db inside dataDir and runs startup migrations.
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("store: dataDir must not be empty")
@@ -79,52 +56,15 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	_ = os.Chmod(absDir, 0o700)
 
 	botsPath := filepath.Join(absDir, "bots.db")
-	ttsCachePath := filepath.Join(absDir, "tts_cache.db")
-
 	botsPair, err := openPair(ctx, botsPath, migrateBotsDB, botsCacheSizeKB, botsReaderMaxConns)
 	if err != nil {
 		return nil, fmt.Errorf("store: open bots.db: %w", err)
 	}
 
-	ttsPair, err := openPair(ctx, ttsCachePath, migrateTTSCacheDB, ttsCacheSizeKB, ttsCacheReaderMaxConns)
-	if err != nil {
-		_ = closePair(ctx, &botsPair)
-		return nil, fmt.Errorf("store: open tts_cache.db: %w", err)
-	}
-
-	s := &Store{
-		dataDir:            absDir,
-		bots:               botsPair,
-		ttsCache:           ttsPair,
-		pendingTouch:       make(map[string]pendingCacheTouch),
-		lastTouchSync:      make(map[[16]byte]time.Time),
-		touchFlushCh:       make(chan struct{}, 1),
-		touchStopCh:        make(chan struct{}),
-		touchDoneCh:        make(chan struct{}),
-		knownCacheKeys:     make(map[[16]byte]uint16),
-		maxTTSCacheEntries: MaxTTSCacheEntries,
-	}
-	if err := s.loadKnownCacheKeys(ctx); err != nil {
-		_ = closePair(ctx, &ttsPair)
-		_ = closePair(ctx, &botsPair)
-		return nil, fmt.Errorf("store: load tts cache keys: %w", err)
-	}
-	go s.runTouchFlusher()
-	return s, nil
-}
-
-func (s *Store) runTouchFlusher() {
-	defer close(s.touchDoneCh)
-	for {
-		select {
-		case <-s.touchStopCh:
-			return
-		case <-s.touchFlushCh:
-			fCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.flushPendingCacheTouches(fCtx)
-			cancel()
-		}
-	}
+	return &Store{
+		dataDir: absDir,
+		bots:    botsPair,
+	}, nil
 }
 
 func openPair(ctx context.Context, dbPath string, migrateFn func(context.Context, *sql.DB) error, cacheSizeKB, readerMaxConns int) (dbPair, error) {
@@ -205,7 +145,7 @@ func buildSQLiteDSNWithCache(dbPath string, isWriter bool, cacheSizeKB int) stri
 	return u.String() + "?" + q.Encode()
 }
 
-// BotsReader returns the read-only pool for bots.db (intended for read queries/tests).
+// BotsReader returns the read-only pool for bots.db.
 func (s *Store) BotsReader() *sql.DB {
 	return s.bots.reader
 }
@@ -215,35 +155,13 @@ func (s *Store) BotsWriter() *sql.DB {
 	return s.bots.writer
 }
 
-// TTSCacheReader returns the read-only pool for tts_cache.db.
-func (s *Store) TTSCacheReader() *sql.DB {
-	return s.ttsCache.reader
-}
-
-// TTSCacheWriter returns the single-connection writer pool for tts_cache.db.
-func (s *Store) TTSCacheWriter() *sql.DB {
-	return s.ttsCache.writer
-}
-
-// Close flushes pending audio cache hit metadata, closes reader pools,
-// runs PRAGMA wal_checkpoint(TRUNCATE) on both writers, and closes writer pools.
+// Close closes the reader pool, runs PRAGMA wal_checkpoint(TRUNCATE) on the writer,
+// and closes the writer pool.
 func (s *Store) Close(ctx context.Context) error {
 	s.closeOnce.Do(func() {
-		if s.touchStopCh != nil {
-			close(s.touchStopCh)
-			<-s.touchDoneCh
-		}
-		var errs []error
-		if err := s.flushPendingCacheTouches(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("tts_cache.db flush touches: %w", err))
-		}
 		if err := closePair(ctx, &s.bots); err != nil {
-			errs = append(errs, fmt.Errorf("bots.db: %w", err))
+			s.closeErr = fmt.Errorf("bots.db: %w", err)
 		}
-		if err := closePair(ctx, &s.ttsCache); err != nil {
-			errs = append(errs, fmt.Errorf("tts_cache.db: %w", err))
-		}
-		s.closeErr = errors.Join(errs...)
 	})
 	return s.closeErr
 }

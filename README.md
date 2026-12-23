@@ -1,6 +1,8 @@
 # liria24/bots
 
-`liria`・`vrc-items`・`tts` の 3 つの Discord Bot と共有 HTTP サーバーを、単一の Go バイナリ（＋SQLite）で稼働させるモノレポです。
+`liria`・`vrc-items` の 2 つの Discord Bot と共有 HTTP サーバーを、単一の Pure Go バイナリ（＋SQLite）で稼働させるモノレポです。
+
+※ VC 読み上げ Bot は独立リポジトリ [voicett](https://github.com/liria24/voicett) へ分離されました。
 
 ## 含まれる Bot
 
@@ -8,7 +10,6 @@
 | --- | --- | --- |
 | **liria** | 外部サービスからの通知配信・権限同期（非公開） | `/route`, `/status`, `/test`, `/whoami`, `/profile`, `/help` |
 | **vrc-items** | VRChat 新着アイテム（BOOTH）のリアルタイム監視・通知（公開） | `/setup`, `/status`, `/mode`, `/check`, `/unregister`, `/blocklist`, `/profile`, `/help` |
-| **tts** | Open JTalk・Chibi-TTS・VOICEVOX 対応 VC 読み上げ（非公開） | `/join`, `/leave`, `/skip`, `/voice`, `/dict`, `/settings`, `/telemetry`, `/profile`, `/help` |
 
 ※ すべてのスラッシュコマンドはサーバー専用です。設計規約は [AGENTS.md](./AGENTS.md) を参照してください。
 
@@ -21,11 +22,10 @@
 | `GET /oauth/vrc-items/callback` | `vrc-items` の OAuth2 コールバック |
 | `POST /v1/notify` | 外部サービスからの通知登録（OIDC 認証・`202 Accepted`） |
 | `PUT /v1/service/admins` | サービス管理者スナップショット同期（OIDC 認証） |
-| `GET /v1/telemetry` | TTS テレメトリ取得（Bearer / OIDC 認証） |
 
 ## ローカル開発・テスト
 
-- Go 1.27.5 以上（CGO 無効環境でも単体テスト・ビルドが可能。`libdave` / `libopus` / `ojt-worker` / `voicevox-go` を含む CGO ビルドは `Dockerfile` および CI で検証します）
+- Go 1.27.5 以上（完全 Pure Go / `CGO_ENABLED=0`）
 
 ```bash
 # フォーマット確認
@@ -41,18 +41,13 @@ go build ./cmd/bots
 
 ## 主な環境変数
 
-- 共通: `PORT`（既定 `:8080`）, `DATA_DIR`（既定 `./data`）, `PUBLIC_BASE_URL`, `LOG_LEVEL`, `OWNER_GUILD_ID`
-- 認証・外部連携: `OIDC_AUDIENCE`, `OIDC_SERVICES_JSON` / `OIDC_SERVICES_FILE`, `TELEMETRY_BEARER_TOKEN`, `OAUTH_STATE_SECRET`
-- Discord Bot: `LIRIA_DISCORD_TOKEN`, `LIRIA_OWNER_USER_IDS`, `VRCITEMS_DISCORD_TOKEN`, `VRCITEMS_CLIENT_ID`, `VRCITEMS_CLIENT_SECRET`, `TTS_DISCORD_TOKEN`
+- 共通: `PORT`（既定 `8080`）, `DATA_DIR`（既定 `./data`）, `PUBLIC_BASE_URL`, `LOG_LEVEL`
+- 認証・外部連携: `OIDC_AUDIENCE`, `OIDC_SERVICES_JSON` / `OIDC_SERVICES_FILE`, `OAUTH_STATE_SECRET`
+- Discord Bot: `LIRIA_DISCORD_TOKEN`, `LIRIA_OWNER_USER_IDS`, `VRCITEMS_DISCORD_TOKEN`, `VRCITEMS_CLIENT_ID`, `VRCITEMS_CLIENT_SECRET`
 - 運用設定: `VRCITEMS_MODE`（`active` / `dry-run` / `disabled`）, `VRCITEMS_USE_SHARD_MANAGER`, `VRCITEMS_SHARDS`, `VRCITEMS_BLOCKED_SHOPS`, `VRCITEMS_BLOCKED_ITEMS`
-- TTS: `VOICEVOX_VVM_TIER`（`commercial` / `full`）, `VOICEVOX_MAX_RSS_MB`, `VOICEVOX_THREADS`（既定 `1`）, `VOICEVOX_MAX_CONCURRENCY`（既定 `2`）, `TTS_SINGLE_ENGINE_MODE`
 
 ## デプロイ構成
 
-- コンテナビルド: [Dockerfile](./Dockerfile)
+- コンテナビルド: [Dockerfile](./Dockerfile)（Pure Go マルチステージ・Alpine ベース）
 - Railway IaC: [.railway/railway.ts](./.railway/railway.ts)（単一サービス `bots` + 永続ボリューム `/data`）
-- CI: [.github/workflows/ci.yml](./.github/workflows/ci.yml)（`go-test` / `docker-cgo` / `railway-iac`）
-
-## ライセンス・クレジット
-
-サードパーティ製ライブラリ・音声モデル・辞書のライセンス表記は [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) を参照してください。
+- CI: [.github/workflows/ci.yml](./.github/workflows/ci.yml)（`go-test` / `docker-build` / `railway-iac`）
